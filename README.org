@@ -1,4 +1,4 @@
-#+title: orgpaper-core
+#+title: orgpaper
 #+author: Vadym-Valdis Yudaiev
 #+language: en
 
