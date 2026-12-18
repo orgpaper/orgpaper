@@ -1,0 +1,28 @@
+#+title: Changelog
+#+language: en
+
+* Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [[https://keepachangelog.com/en/1.1.0/][Keep a Changelog]], and this project adheres to [[https://semver.org/spec/v2.0.0.html][Semantic Versioning]].
+
+This changelog is written in Org syntax, like the rest of the project's documentation (=README.org=, =DEFERRED.org=); versions are marked as =** [x.y.z] -- date= headings instead of Markdown ones.
+
+** [Unreleased]
+
+** [0.1.0] -- 2026-12-18
+
+*** Added
+
+- Initial release of Org Paper: a WYSIWYG editor for plain =.org= files
+  with an integrated agenda.
+- Org-aware editing through =orgpaper-core= and the lossless =orgcst=
+  parser: heading, list, table, and planning operations with
+  Emacs-compatible semantics.
+- Agenda views, capture templates, table formulas, and spellchecking.
+- Emacs keymap by default, file watching for concurrent Emacs editing,
+  hash-checked safe writes, and a SQLite search index that is only a
+  cache.
+- Packaging for macOS (=.dmg=) and Linux (AppImage, =.deb=, portable
+  =.tar.gz=), plus a Nix flake with a development shell.

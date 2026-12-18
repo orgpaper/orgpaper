@@ -1,0 +1,6389 @@
+//! The Typora-style editor view: a custom GPUI element laying out wrapped,
+//! decorated logical lines, with widgets (checkbox/TODO/priority/table),
+//! folding, inline images for standalone image links, and IME support via
+//! `EntityInputHandler` (patterned on GPUI's own `input.rs` example).
+//!
+//! Layout facts from each paint are cached back into the entity
+//! (`last_layout`), mouse handlers and IME callbacks read them next frame.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    App, AsyncApp, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, GlobalElementId, Hsla,
+    InspectorElementId, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, WeakEntity, Window, actions, div, fill, point, px, size,
+};
+use orgpaper_core::config::CoreConfig;
+use orgpaper_core::date::Date;
+use orgpaper_core::model::Priority;
+use orgpaper_core::spell::Misspelling;
+use orgpaper_service::OrgService;
+use orgcst::{AstNode as OrgAstNode, Document};
+use unicode_width::UnicodeWidthStr;
+
+use crate::buffer::{Buffer, Group, next_grapheme_boundary, prev_grapheme_boundary};
+use crate::decorations::{
+    BlockClass, Decorations, LineDeco, RunStyle, Seg, WidgetKind, build as build_decorations,
+};
+use crate::theme::{Theme, font, mono_font};
+
+actions!(
+    editor,
+    [
+        EditorBackspace,
+        EditorDelete,
+        EditorLeft,
+        EditorRight,
+        EditorUp,
+        EditorDown,
+        EditorSelectLeft,
+        EditorSelectRight,
+        EditorSelectUp,
+        EditorSelectDown,
+        EditorHome,
+        EditorEnd,
+        EditorSelectAll,
+        EditorPaste,
+        EditorCut,
+        EditorCopy,
+        EditorUndo,
+        EditorRedo,
+        EditorPageUp,
+        EditorPageDown,
+        EditorNewline,
+    ]
+);
+
+pub fn bind_editor_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("backspace", EditorBackspace, Some("Editor")),
+        KeyBinding::new("delete", EditorDelete, Some("Editor")),
+        KeyBinding::new("left", EditorLeft, Some("Editor")),
+        KeyBinding::new("right", EditorRight, Some("Editor")),
+        KeyBinding::new("up", EditorUp, Some("Editor")),
+        KeyBinding::new("down", EditorDown, Some("Editor")),
+        KeyBinding::new("shift-left", EditorSelectLeft, Some("Editor")),
+        KeyBinding::new("shift-right", EditorSelectRight, Some("Editor")),
+        KeyBinding::new("shift-up", EditorSelectUp, Some("Editor")),
+        KeyBinding::new("shift-down", EditorSelectDown, Some("Editor")),
+        KeyBinding::new("home", EditorHome, Some("Editor")),
+        KeyBinding::new("end", EditorEnd, Some("Editor")),
+        // No Cmd/Ctrl-C/X/A/V bindings in the Emacs profile: C-a is
+        // beginning-of-line, C-v page-down, C-y yank, M-w copy, C-w
+        // kill — all via the workspace interceptor. (A future
+        // "system" keymap profile can re-add platform bindings.)
+        KeyBinding::new("pageup", EditorPageUp, Some("Editor")),
+        KeyBinding::new("pagedown", EditorPageDown, Some("Editor")),
+        KeyBinding::new("enter", EditorNewline, Some("Editor")),
+        // Shift+Enter is a plain newline (Emacs reserves S-RET for
+        // table copy-down); list items are created with Alt+RET and
+        // headings after the subtree with Ctrl+RET (workspace keys).
+        KeyBinding::new("shift-enter", EditorNewline, Some("Editor")),
+    ]);
+}
+
+const PAGE_PAD_X: f32 = 20.0;
+const PAGE_PAD_TOP: f32 = 28.0;
+const PAGE_MAX_WIDTH: f32 = 780.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableMode {
+    Nav,
+    Edit,
+}
+
+/// Hoverable table zones: outer edges (insert row/column) and the
+/// header separator segments (cycle column cookie).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableHover {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    /// A rule (separator) row in the source, by grid index: clicking
+    /// toggles it away.
+    RuleBand(usize),
+    /// Boundary after grid row `ri` with no rule row: clicking
+    /// inserts a rule row there.
+    RowBoundary(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableNav {
+    pub table_start: usize,
+    pub row: usize, // all-rows index
+    pub col: usize,
+    pub mode: TableMode,
+}
+
+#[derive(Clone)]
+struct VisualRow {
+    disp_start: usize,
+    disp_end: usize,
+    line: Rc<gpui::ShapedLine>,
+    width: f32,
+}
+
+#[derive(Clone)]
+struct TextVisual {
+    line_idx: usize,
+    rows: Vec<Rc<VisualRow>>,
+    line_height: f32,
+    /// display byte -> source byte (len = display.len()+1)
+    disp_to_src: Rc<Vec<usize>>,
+    /// (src, disp) breakpoints at segment boundaries
+    breakpoints: Rc<Vec<(usize, usize)>>,
+    src_start: usize,
+    src_end: usize,
+    /// Total visual height including soft-wrapped sublines
+    /// (`WrappedLine::size`), unlike `wrapped.len()`.
+    height: f32,
+    block: BlockClass,
+    caret_style: Option<RunStyle>,
+}
+
+impl TextVisual {
+    /// (row_idx, x, y_local) for a display byte index.
+    fn position_for_disp(&self, disp: usize) -> (usize, f32, f32) {
+        if self.rows.is_empty() {
+            return (0, 0.0, 0.0);
+        }
+        for (i, row) in self.rows.iter().enumerate() {
+            if disp < row.disp_end {
+                let x = f32::from(row.line.x_for_index(disp - row.disp_start));
+                return (i, x, i as f32 * self.line_height);
+            }
+            if disp == row.disp_end {
+                // Boundary: prefer the next row's start unless this is
+                // the last row or a trimmed-space gap follows.
+                let next_start = self.rows.get(i + 1).map(|r| r.disp_start);
+                if next_start == Some(disp) {
+                    continue;
+                }
+                return (i, row.width, i as f32 * self.line_height);
+            }
+            if let Some(next) = self.rows.get(i + 1) {
+                if disp < next.disp_start {
+                    // In a trimmed-space gap between visual rows.
+                    return (i, row.width, i as f32 * self.line_height);
+                }
+            }
+        }
+        let last = self.rows.len() - 1;
+        (last, self.rows[last].width, last as f32 * self.line_height)
+    }
+
+    /// Display byte index for a point in logical-line coordinates.
+    fn disp_for_position(&self, x: f32, y_local: f32) -> usize {
+        if self.rows.is_empty() {
+            return 0;
+        }
+        let row_idx = ((y_local / self.line_height).floor() as i64)
+            .clamp(0, self.rows.len() as i64 - 1) as usize;
+        let row = &self.rows[row_idx];
+        let local = row.line.closest_index_for_x(px(x.max(0.0)));
+        row.disp_start + local.min(row.disp_end - row.disp_start)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Column cookie from the header separator row (`<l>`, `<15>`,
+/// `<r10>`, …): GUI width cap in chars + forced alignment.
+#[derive(Debug, Clone, Copy, Default)]
+struct ColCookie {
+    width: Option<usize>,
+    align: Option<ColAlign>,
+}
+
+#[derive(Clone)]
+struct TableVisual {
+    table_start: usize,
+    grid: Rc<orgpaper_core::table::TableGrid>,
+    /// Per all-rows-index raw content ranges per cell (None for rules).
+    cell_ranges: Vec<Option<Vec<(usize, usize)>>>,
+    col_widths: Vec<f32>,
+    col_x: Vec<f32>, // relative to content x
+    /// Per-column cookies parsed from the first separator row.
+    cookies: Vec<ColCookie>,
+    /// Effective alignment per column (cookie or numeric auto).
+    aligns: Vec<ColAlign>,
+    /// Row heights in grid-row order (rules 12, data >= 30, taller
+    /// when a cookie-capped cell wraps).
+    row_heights: Vec<f32>,
+}
+
+/// Parse one separator segment into a cookie (`<l>`, `<15>`, `<c10>`…).
+fn parse_cookie_segment(seg: &str) -> ColCookie {
+    let mut out = ColCookie::default();
+    let s = seg.trim().trim_matches('-');
+    let inner = s.trim();
+    let Some(inner) = inner.strip_prefix('<').and_then(|t| t.strip_suffix('>')) else {
+        return out;
+    };
+    let mut chars = inner.chars().peekable();
+    if let Some(&c) = chars.peek() {
+        match c {
+            'l' | 'L' => {
+                out.align = Some(ColAlign::Left);
+                chars.next();
+            }
+            'c' | 'C' => {
+                out.align = Some(ColAlign::Center);
+                chars.next();
+            }
+            'r' | 'R' => {
+                out.align = Some(ColAlign::Right);
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    let digits: String = chars.take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        out.width = digits.parse().ok();
+    }
+    out
+}
+
+/// Word-wrap `text` to at most `max_chars` display columns per line
+/// (cookie `<N>` semantics in the GUI; source text is untouched).
+fn wrap_cell_text(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 || UnicodeWidthStr::width(text) <= max_chars {
+        return vec![text.to_string()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if UnicodeWidthStr::width(word) > max_chars {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+            }
+            // Hard-break an overlong word by display columns.
+            let mut chunk = String::new();
+            let mut w = 0usize;
+            for ch in word.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if w + cw > max_chars && !chunk.is_empty() {
+                    lines.push(std::mem::take(&mut chunk));
+                    w = 0;
+                }
+                chunk.push(ch);
+                w += cw;
+            }
+            cur = chunk;
+            continue;
+        }
+        if cur.is_empty() {
+            cur = word.to_string();
+        } else if UnicodeWidthStr::width(cur.as_str()) + 1 + UnicodeWidthStr::width(word)
+            <= max_chars
+        {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// First valid cookie token (`<l15>` etc.) inside a cell text.
+fn find_cookie_token(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(lt) = rest.find('<') {
+        let after = &rest[lt..];
+        if let Some(gt) = after.find('>') {
+            let tok = &after[..=gt];
+            let c = parse_cookie_segment(tok);
+            if c.align.is_some() || c.width.is_some() {
+                return Some(tok.to_string());
+            }
+            rest = &after[gt + 1..];
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Remove cookie tokens from displayed cell text (source untouched).
+fn strip_cookie_tokens(text: &str) -> String {
+    if !text.contains('<') {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    let mut stripped = false;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after = &rest[lt..];
+        match after.find('>') {
+            Some(gt) => {
+                let tok = &after[..=gt];
+                let c = parse_cookie_segment(tok);
+                if c.align.is_some() || c.width.is_some() {
+                    stripped = true;
+                    rest = &after[gt + 1..];
+                    continue;
+                }
+                out.push('<');
+                rest = &after[1..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    if stripped {
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        out
+    }
+}
+
+/// Split cell text into plain and cookie-token segments (tokens
+/// render faint but visible).
+fn cookie_segments(text: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut rest = text;
+    while let Some(lt) = rest.find('<') {
+        let after = &rest[lt..];
+        let valid = after.find('>').map(|gt| {
+            let tok = &after[..=gt];
+            let c = parse_cookie_segment(tok);
+            c.align.is_some() || c.width.is_some()
+        }).unwrap_or(false);
+        if valid {
+            let gt = after.find('>').unwrap();
+            if lt > 0 {
+                out.push((rest[..lt].to_string(), false));
+            }
+            out.push((after[..=gt].to_string(), true));
+            rest = &after[gt + 1..];
+            continue;
+        }
+        // Not a cookie: emit through the '<' and continue.
+        out.push((rest[..=lt].to_string(), false));
+        rest = &after[1..];
+    }
+    if !rest.is_empty() {
+        out.push((rest.to_string(), false));
+    }
+    if out.is_empty() {
+        out.push((String::new(), false));
+    }
+    out
+}
+
+/// Like `wrap_cell_text` but keeps byte ranges of each visual line
+/// (for caret/selection mapping in the active cell).
+fn wrap_cell_ranges(text: &str, max_chars: usize) -> Vec<(usize, usize)> {
+    if max_chars == 0 {
+        return vec![(0, text.len())];
+    }
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() {
+            if let Some(st) = start.take() {
+                words.push((st, i));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(st) = start {
+        words.push((st, text.len()));
+    }
+    if words.is_empty() {
+        return vec![(0, text.len())];
+    }
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut cur: Option<(usize, usize, usize)> = None; // start, end, width
+    for (ws, we) in words {
+        let word = &text[ws..we];
+        let ww = UnicodeWidthStr::width(word);
+        if ww > max_chars {
+            if let Some((cs, ce, _)) = cur.take() {
+                lines.push((cs, ce));
+            }
+            // Hard-break by display columns.
+            let mut chunk_start = ws;
+            let mut w = 0usize;
+            for (off, ch) in word.char_indices() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if w + cw > max_chars && off > 0 {
+                    lines.push((chunk_start, ws + off));
+                    chunk_start = ws + off;
+                    w = 0;
+                }
+                w += cw;
+            }
+            cur = Some((chunk_start, we, w));
+            continue;
+        }
+        match cur {
+            None => cur = Some((ws, we, ww)),
+            Some((cs, _, cw)) if cw + 1 + ww <= max_chars => {
+                cur = Some((cs, we, cw + 1 + ww));
+            }
+            Some((cs, ce, _)) => {
+                lines.push((cs, ce));
+                cur = Some((ws, we, ww));
+            }
+        }
+    }
+    if let Some((cs, ce, _)) = cur {
+        lines.push((cs, ce));
+    }
+    if lines.is_empty() {
+        lines.push((0, text.len()));
+    }
+    lines
+}
+
+enum LayoutEntry {
+    Text(TextVisual),
+    Table(TableVisual),
+    Image {
+        src_line_start: usize,
+        src_line_end: usize,
+        bounds_h: f32,
+        path: PathBuf,
+    },
+}
+
+impl LayoutEntry {
+    fn src_range(&self) -> (usize, usize) {
+        match self {
+            LayoutEntry::Text(t) => (t.src_start, t.src_end),
+            LayoutEntry::Table(tv) => {
+                let first = tv
+                    .grid
+                    .rows
+                    .first()
+                    .map(|r| r.range.0)
+                    .unwrap_or(tv.table_start);
+                let last = tv
+                    .grid
+                    .rows
+                    .last()
+                    .map(|r| r.range.1)
+                    .unwrap_or(tv.table_start);
+                (first, last)
+            }
+            LayoutEntry::Image {
+                src_line_start,
+                src_line_end,
+                ..
+            } => (*src_line_start, *src_line_end),
+        }
+    }
+
+    fn height(&self, line_height_default: f32) -> f32 {
+        match self {
+            LayoutEntry::Text(t) => t.height,
+            LayoutEntry::Table(tv) => tv.row_heights.iter().sum::<f32>() + 8.0,
+            LayoutEntry::Image { bounds_h, .. } => *bounds_h,
+        }
+        .max(line_height_default * 0.0)
+        .max(0.0)
+    }
+}
+
+struct HitWidget {
+    // content coordinates: x relative to content column, y relative to content top
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    kind: WidgetKind,
+}
+
+struct CellHit {
+    table_start: usize,
+    addr_row: usize,
+    col: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cell_src_start: usize,
+    cell_src_end: usize,
+}
+
+struct LayoutCache {
+    bounds: Bounds<Pixels>,
+    content_x: f32,
+    content_w: f32,
+    /// Width reserved left of the text column for line numbers
+    /// (0 when line numbers are off).
+    gutter_w: f32,
+    entries: Vec<LayoutEntry>,
+    y_tops: Vec<f32>,
+    widgets: Vec<HitWidget>,
+    cells: Vec<CellHit>,
+}
+
+pub struct EditorView {
+    focus_handle: FocusHandle,
+    pub buffer: Buffer,
+    service: Arc<OrgService>,
+    theme: Theme,
+    last_text: String,
+    decorations: Option<Rc<Decorations>>,
+    document: Option<Rc<Document>>,
+    spell: Vec<Misspelling>,
+    /// The misspelling under the caret stays hidden until this
+    /// deadline (typing quiet period after the last edit), so the
+    /// word being typed is not underlined mid-input.
+    spell_quiet_until: Instant,
+    /// Force the next `ensure_decorations` to recompute spell
+    /// ranges even if text/caret/selection are unchanged (set by
+    /// the quiet-period timer when it expires).
+    spell_force: bool,
+    shape_cache: HashMap<(usize, u64, u64, u32), Rc<TextVisual>>,
+    last_caret: usize,
+    last_sel: (usize, usize),
+    last_click: Option<(Instant, usize, u8)>,
+    goal_x: Option<f32>,
+    last_visible_caret: usize,
+    pub context_menu_target: Option<WeakEntity<crate::workspace::WorkspaceView>>,
+    pub scroll_y: f32,
+    last_layout: Option<Rc<LayoutCache>>,
+    selecting: bool,
+    marked_range: Option<(usize, usize)>,
+    pub folds: HashSet<usize>,
+    folds_seeded: bool,
+    pub table_nav: Option<TableNav>,
+    /// (table_start, zone) currently hovered for insert affordances.
+    hover_table: Option<(usize, TableHover)>,
+    core_cfg: CoreConfig,
+    pub source_mode: bool,
+    last_deco_source: Option<bool>,
+    /// Emacs mark mode (C-Space): movement extends the region from
+    /// the anchor instead of collapsing the selection.
+    mark_mode: bool,
+    /// Last command was a kill (consecutive kills append in the ring).
+    last_was_kill: bool,
+    /// (start, end, ring index) of the last yank, for M-y cycling.
+    yank_span: Option<(usize, usize, usize)>,
+    /// Recent edit highlights (minad/goggles-style): (start, end,
+    /// kind 0=insert 1=delete 2=replace, when). Only recorded for
+    /// discrete commands (undo/yank/kill/delete/transpose), never
+    /// for plain typing — `goggle_armed` gates the recording.
+    goggles: Vec<(usize, usize, u8, Instant)>,
+    goggle_armed: bool,
+    /// I-search state for match highlighting: (query, current match).
+    search_highlight: Option<(String, Option<(usize, usize)>)>,
+    /// Show absolute line numbers in the left gutter.
+    pub line_numbers: bool,
+}
+
+impl EditorView {
+    pub fn new(
+        buffer: Buffer,
+        service: Arc<OrgService>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> EditorView {
+        EditorView {
+            focus_handle: cx.focus_handle(),
+            buffer,
+            service,
+            theme,
+            last_text: String::new(),
+            decorations: None,
+            document: None,
+            spell: Vec::new(),
+            // Already expired at birth: a freshly opened buffer
+            // flags its misspellings immediately.
+            spell_quiet_until: Instant::now() - SPELL_QUIET,
+            spell_force: false,
+            shape_cache: HashMap::new(),
+            scroll_y: 0.0,
+            last_layout: None,
+            selecting: false,
+            marked_range: None,
+            folds: HashSet::new(),
+            folds_seeded: false,
+            table_nav: None,
+            hover_table: None,
+            core_cfg: CoreConfig::default(),
+            source_mode: false,
+            last_deco_source: None,
+            mark_mode: false,
+            last_was_kill: false,
+            yank_span: None,
+            goggles: Vec::new(),
+            goggle_armed: false,
+            line_numbers: false,
+            search_highlight: None,
+            last_caret: usize::MAX,
+            last_sel: (usize::MAX, usize::MAX),
+            last_click: None,
+            goal_x: None,
+            last_visible_caret: usize::MAX,
+            context_menu_target: None,
+        }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.shape_cache.clear();
+    }
+
+    pub fn set_source_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.source_mode = on;
+        self.shape_cache.clear();
+        cx.notify();
+    }
+
+    pub fn do_undo(&mut self, cx: &mut Context<Self>) {
+        if self.buffer.undo() {
+            self.arm_goggle();
+            self.after_text_change(cx);
+        }
+    }
+
+    pub fn do_redo(&mut self, cx: &mut Context<Self>) {
+        if self.buffer.redo() {
+            self.arm_goggle();
+            self.after_text_change(cx);
+        }
+    }
+
+    pub fn set_core_config(&mut self, cfg: CoreConfig) {
+        self.core_cfg = cfg;
+        // Re-seed folds under the new settings (fold_drawers etc.).
+        self.folds_seeded = false;
+        self.last_text = String::from("\u{0}invalidate");
+        self.shape_cache.clear();
+    }
+
+    fn today(&self) -> Date {
+        self.service.today()
+    }
+
+    fn ensure_decorations(&mut self) {
+        let (sel_now_start, sel_now_end) = self.buffer.selection_range();
+        if self.buffer.text == self.last_text
+            && self.decorations.is_some()
+            && self.last_deco_source == Some(self.source_mode)
+            && self.last_caret == self.buffer.cursor()
+            && self.last_sel == (sel_now_start, sel_now_end)
+            && !self.spell_force
+        {
+            return;
+        }
+        self.last_caret = self.buffer.cursor();
+        self.last_sel = (sel_now_start, sel_now_end);
+        self.last_deco_source = Some(self.source_mode);
+        // Fold keys are byte offsets: remap them through the edit
+        // since the last render, or every edit above a fold would
+        // silently drop it (retain() below compares against the new
+        // offsets).
+        if !self.last_text.starts_with('\u{0}') && self.last_text != self.buffer.text {
+            if let Some((s, oe, ne)) = changed_range(&self.last_text, &self.buffer.text) {
+                let delta = ne as i64 - oe as i64;
+                self.folds = self
+                    .folds
+                    .iter()
+                    .map(|&k| {
+                        if k < s {
+                            k
+                        } else if k >= oe {
+                            (k as i64 + delta).max(0) as usize
+                        } else {
+                            s
+                        }
+                    })
+                    .collect();
+            }
+        }
+        self.last_text = self.buffer.text.clone();
+        let (start, end) = self.buffer.selection_range();
+        let (dec, doc) = build_decorations(
+            &self.buffer.text,
+            &self.core_cfg,
+            self.buffer.cursor(),
+            (start, end),
+            self.today(),
+            self.source_mode,
+        );
+        if !self.folds_seeded {
+            // Drawers start folded (PROPERTIES included) unless the
+            // fold_drawers setting is off.
+            if self.core_cfg.fold_drawers {
+                for f in &dec.folds {
+                    if f.kind == crate::decorations::FoldKind::Drawer {
+                        self.folds.insert(f.key);
+                    }
+                }
+            }
+            // `:VISIBILITY: folded/children` on an entry folds it (or
+            // its children) initially; headings otherwise start open.
+            for task in doc.tasks() {
+                let Some(outline) = task.as_outline() else {
+                    continue;
+                };
+                let hs = u32::from(
+                    orgcst::AstNode::range(&outline.heading()).start(),
+                ) as usize;
+                let vis = task.property_drawer().and_then(|pd| {
+                    pd.properties()
+                        .find(|p| p.key_eq("VISIBILITY"))
+                        .and_then(|p| p.value())
+                        .map(|v| v.trim().to_lowercase())
+                });
+                match vis.as_deref() {
+                    Some("folded") => {
+                        self.folds.insert(hs);
+                    }
+                    Some("children") => {
+                        for child in outline.children() {
+                            let cs = u32::from(
+                                orgcst::AstNode::range(&child.heading()).start(),
+                            ) as usize;
+                            self.folds.insert(cs);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.folds_seeded = true;
+        }
+        // Drop fold keys that no longer exist.
+        let known: HashSet<usize> = dec.folds.iter().map(|f| f.key).collect();
+        self.folds.retain(|k| known.contains(k));
+        self.spell = spell_visible(
+            self.service.spellcheck_text(&self.buffer.text),
+            self.buffer.cursor(),
+            Instant::now() < self.spell_quiet_until,
+        );
+        self.spell_force = false;
+        self.decorations = Some(Rc::new(dec));
+        self.document = Some(Rc::new(doc));
+        self.clear_stale_table_nav();
+        // shape_cache entries are keyed by line/segment hash and width,
+        // so unchanged lines keep hitting after a rebuild.
+    }
+
+    /// The table widget highlight follows `table_nav`, so a nav record
+    /// must not outlive the caret leaving its table (arrows/clicks out
+    /// of the widget would otherwise keep the old cell lit).
+    fn clear_stale_table_nav(&mut self) {
+        let Some(nav) = self.table_nav.clone() else {
+            return;
+        };
+        let Some(doc) = self.document.clone() else {
+            self.table_nav = None;
+            return;
+        };
+        let caret = self.buffer.cursor();
+        let text = &self.buffer.text;
+        let mut inside = false;
+        for table in doc.tables() {
+            let first = table
+                .rows()
+                .next()
+                .map(|r| u32::from(orgcst::AstNode::range(&r).start()) as usize)
+                .unwrap_or(usize::MAX);
+            if first != nav.table_start {
+                continue;
+            }
+            let last_start = table
+                .rows()
+                .last()
+                .map(|r| u32::from(orgcst::AstNode::range(&r).start()) as usize)
+                .unwrap_or(first);
+            let last_end = text[last_start..]
+                .find('\n')
+                .map(|i| last_start + i)
+                .unwrap_or(text.len());
+            inside = caret >= first && caret <= last_end;
+            break;
+        }
+        if !inside {
+            self.table_nav = None;
+        }
+    }
+
+    fn is_line_hidden(&self, dec: &Decorations, line: &LineDeco) -> bool {
+        for f in &dec.folds {
+            if !self.folds.contains(&f.key) {
+                continue;
+            }
+            if line.src_start >= f.start && line.src_start < f.end {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Show a message in the workspace echo area (deferred: we may
+    /// be inside this editor's own update).
+    fn echo(&self, msg: &'static str, cx: &mut Context<Self>) {
+        if let Some(target) = self.context_menu_target.clone() {
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |ws, cx| ws.echo_message(msg, cx));
+            });
+        }
+    }
+
+    /// Arm a goggles highlight for the next text change (discrete
+    /// commands only: undo, yank, kill, delete, transpose).
+    fn arm_goggle(&mut self) {
+        self.goggle_armed = true;
+    }
+
+    pub fn set_line_numbers(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.line_numbers != on {
+            self.line_numbers = on;
+            cx.notify();
+        }
+    }
+
+    /// 1-based absolute line number containing `src_start`.
+    fn line_number_at(&self, src_start: usize) -> Option<usize> {
+        let dec = self.decorations.as_ref()?;
+        let n = dec.lines.partition_point(|l| l.src_start <= src_start);
+        if n == 0 { None } else { Some(n) }
+    }
+
+    /// Current pane size in px (from the last layout), for split
+    /// size limits in the workspace.
+    pub fn pane_size(&self) -> Option<(f32, f32)> {
+        self.last_layout
+            .as_ref()
+            .map(|c| (f32::from(c.bounds.right() - c.bounds.left()), f32::from(c.bounds.bottom() - c.bounds.top())))
+    }
+
+    /// (Re)start the typing quiet period: the word under the caret
+    /// stays unflagged until `SPELL_QUIET` after the last edit.
+    /// Each keystroke spawns a timer; only the last one's expiry
+    /// finds the deadline actually reached (earlier expiries just
+    /// force a recompute that still filters, harmlessly).
+    fn arm_spell_quiet(&mut self, cx: &mut Context<Self>) {
+        self.spell_quiet_until = Instant::now() + SPELL_QUIET;
+        cx.spawn(
+            async move |this: WeakEntity<EditorView>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(SPELL_QUIET).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.spell_force = true;
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    fn after_text_change(&mut self, cx: &mut Context<Self>) {
+        self.arm_spell_quiet(cx);
+        if self.goggle_armed {
+            self.goggle_armed = false;
+            self.record_goggle(cx);
+        }
+        self.goal_x = None;
+        // Same-buffer splits: mirror the text into other windows
+        // showing this buffer (workspace syncs the peer panes).
+        // Deferred like the context-menu callback: we are inside
+        // this editor's own update.
+        if let Some(target) = self.context_menu_target.clone() {
+            let id = self.buffer.id;
+            let text = self.buffer.text.clone();
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |ws, cx| ws.sync_buffer_text(id, text, cx));
+            });
+        }
+        // Shape cache is keyed by line content hash, so edited lines
+        // miss and rebuild while untouched lines keep hitting.
+        cx.notify();
+    }
+
+    /// Adopt text edited in a peer pane of the same buffer.
+    pub fn sync_text_from_peer(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.buffer.text == text {
+            return;
+        }
+        self.buffer.sync_text(text);
+        self.table_nav = None;
+        self.yank_span = None;
+        cx.notify();
+    }
+
+    pub fn sync_saved_from_peer(&mut self, hash: u64) {
+        self.buffer.mark_saved(hash);
+    }
+
+    /// Record the just-made edit for goggles highlighting (diff of
+    /// the pre-edit text in `last_text` against the buffer), and
+    /// schedule a repaint after the highlight lifetime expires.
+    fn record_goggle(&mut self, cx: &mut Context<Self>) {
+        let old = self.last_text.clone();
+        if old.starts_with('\u{0}') {
+            return; // invalidation sentinel from set_core_config
+        }
+        let Some((s, oe, ne)) = changed_range(&old, &self.buffer.text) else {
+            return;
+        };
+        // Single-character edits (plain backspace/typing corrections)
+        // don't flash: only multi-char changes (kills, regions,
+        // yanks, transposes, coalesced undos) highlight. Counted
+        // in characters, not bytes — deleting one Cyrillic letter
+        // (2 bytes) is still a single-character edit.
+        if !goggle_worthy(&old[s..oe], &self.buffer.text[s..ne]) {
+            return;
+        }
+        let kind = if oe == s {
+            0
+        } else if ne == s {
+            1
+        } else {
+            2
+        };
+        self.goggles.push((s, ne, kind, Instant::now()));
+        if self.goggles.len() > 24 {
+            let excess = self.goggles.len() - 24;
+            self.goggles.drain(0..excess);
+        }
+        cx.spawn(
+            async move |this: WeakEntity<EditorView>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(210))
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            },
+        )
+        .detach();
+    }
+
+    pub fn spell_error_count(&self) -> usize {
+        self.spell.len()
+    }
+
+    pub fn set_search_highlight(
+        &mut self,
+        highlight: Option<(String, Option<(usize, usize)>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_highlight = highlight;
+        cx.notify();
+    }
+
+    // -- save -----------------------------------------------------------------
+
+    pub fn save(&mut self) -> Result<Option<u64>, String> {
+        let Some(path) = self.buffer.path.clone() else {
+            return Ok(None);
+        };
+        let hash = self
+            .service
+            .write_file(&path, &self.buffer.text.clone(), self.buffer.saved_hash)
+            .map_err(|e| e.to_string())?;
+        self.buffer.mark_saved(hash);
+        Ok(Some(hash))
+    }
+
+    // -- structural actions -----------------------------------------------------
+
+    fn apply_edited(&mut self, edited: orgpaper_core::ops::Edited, cx: &mut Context<Self>) {
+        self.buffer.apply_edited(&edited, Group::New);
+        self.after_text_change(cx);
+    }
+
+    pub fn cycle_todo_at_caret(&mut self, cx: &mut Context<Self>) {
+        let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
+            return;
+        };
+        match orgpaper_core::ops::cycle_todo(
+            &self.buffer.text,
+            self.buffer
+                .path
+                .as_deref()
+                .unwrap_or(std::path::Path::new("scratch.org")),
+            &self.core_cfg,
+            start,
+            self.service.now(),
+        ) {
+            Ok(e) => self.apply_edited(e, cx),
+            Err(_) => {}
+        }
+    }
+
+    pub fn clock_toggle_at_caret(&mut self, cx: &mut Context<Self>) {
+        let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
+            return;
+        };
+        let now = self.service.now();
+        let res = orgpaper_core::ops::clock_out(&self.buffer.text, &self.core_cfg, start, now)
+            .and_then(|e| {
+                if e.text != self.buffer.text {
+                    Ok(e)
+                } else {
+                    orgpaper_core::ops::clock_in(&self.buffer.text, &self.core_cfg, start, now)
+                }
+            });
+        if let Ok(e) = res {
+            self.apply_edited(e, cx);
+        }
+    }
+
+    /// Entry start when the caret is on a heading line itself.
+    pub fn heading_line_at_caret(&mut self) -> Option<usize> {
+        self.ensure_decorations();
+        let dec = self.decorations.as_ref()?;
+        let caret = self.buffer.cursor();
+        dec.lines.iter().find_map(|l| match l.block {
+            BlockClass::Heading { entry_start, .. }
+                if caret >= l.src_start && caret <= l.src_end =>
+            {
+                Some(entry_start)
+            }
+            _ => None,
+        })
+    }
+
+    pub fn cycle_todo_dir(&mut self, backward: bool, cx: &mut Context<Self>) {
+        if !backward {
+            self.cycle_todo_at_caret(cx);
+            return;
+        }
+        let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
+            return;
+        };
+        let path = self
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
+        let entries = orgpaper_core::model::parse_entries(&self.buffer.text, &path, &self.core_cfg);
+        let Some(entry) = entries.iter().find(|e| e.start == start) else {
+            return;
+        };
+        let seqs = CoreConfig::sequences_from_orgcst(
+            self.document
+                .as_ref()
+                .map(|d| d.config().todo_sequences())
+                .unwrap_or(&[]),
+        );
+        let all: Vec<String> = match &entry.todo {
+            Some(kw) => match CoreConfig::sequence_of(&seqs, kw) {
+                Some((_, seq)) => seq.all_keywords(),
+                None => return,
+            },
+            None => match seqs.first() {
+                Some(seq) => seq.all_keywords(),
+                None => return,
+            },
+        };
+        let prev: Option<String> = match &entry.todo {
+            None => all.last().cloned(),
+            Some(kw) => {
+                let idx = all.iter().position(|k| k == kw).unwrap_or(0);
+                if idx == 0 {
+                    None
+                } else {
+                    Some(all[idx - 1].clone())
+                }
+            }
+        };
+        match orgpaper_core::ops::set_todo(
+            &self.buffer.text,
+            &path,
+            &self.core_cfg,
+            start,
+            prev.as_deref(),
+            self.service.now(),
+        ) {
+            Ok(e) => self.apply_edited(e, cx),
+            Err(_) => {}
+        }
+    }
+
+    /// Shift+Up/Down on a heading: cycle priority A->B->C->none->A
+    /// (down = next, up = previous).
+    pub fn cycle_priority(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
+            return;
+        };
+        let path = self
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
+        let entries = orgpaper_core::model::parse_entries(&self.buffer.text, &path, &self.core_cfg);
+        let cur = entries
+            .iter()
+            .find(|e| e.start == start)
+            .and_then(|e| e.priority);
+        let order: [Option<Priority>; 4] = [
+            Some(Priority::Letter('A')),
+            Some(Priority::Letter('B')),
+            Some(Priority::Letter('C')),
+            None,
+        ];
+        let idx = order.iter().position(|p| *p == cur).unwrap_or(3);
+        let next = if down {
+            order[(idx + 1) % order.len()]
+        } else {
+            order[(idx + order.len() - 1) % order.len()]
+        };
+        match orgpaper_core::ops::set_priority(&self.buffer.text, &self.core_cfg, start, next) {
+            Ok(e) => self.apply_edited(e, cx),
+            Err(_) => {}
+        }
+    }
+
+    pub fn entry_start_at(&mut self, offset: usize) -> Option<usize> {
+        self.ensure_decorations();
+        let dec = self.decorations.as_ref()?;
+        let mut current: Option<usize> = None;
+        for line in &dec.lines {
+            if let BlockClass::Heading { entry_start, .. } = line.block {
+                if entry_start <= offset {
+                    current = Some(entry_start);
+                }
+            }
+        }
+        current
+    }
+
+    fn widget_action(&mut self, widget: &WidgetKind, shift: bool, cx: &mut Context<Self>) {
+        let path = self
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("scratch.org"));
+        let now = self.service.now();
+        let run = |text: &str, cfg: &CoreConfig| -> Option<orgpaper_core::ops::Edited> {
+            match widget {
+                WidgetKind::Checkbox { item_start } => {
+                    // GUI click is binary: [ ] <-> [X] on the clicked
+                    // item itself (parents may still become [-]);
+                    // Shift+click toggles the partial state instead:
+                    // [ ]/[X] -> [-] <-> [ ].
+                    if shift {
+                        orgpaper_core::ops::toggle_checkbox_partial(text, cfg, *item_start).ok()
+                    } else {
+                        orgpaper_core::ops::toggle_checkbox_binary(text, cfg, *item_start).ok()
+                    }
+                }
+                WidgetKind::TodoBadge { entry_start } => {
+                    orgpaper_core::ops::cycle_todo(text, &path, cfg, *entry_start, now).ok()
+                }
+                WidgetKind::Priority { entry_start } => {
+                    // A -> B -> C -> none
+                    let entries = orgpaper_core::model::parse_entries(text, &path, cfg);
+                    let cur = entries
+                        .iter()
+                        .find(|e| e.start == *entry_start)
+                        .and_then(|e| e.priority);
+                    let next = match cur {
+                        Some(Priority::Letter('A')) => Some(Priority::Letter('B')),
+                        Some(Priority::Letter('B')) => Some(Priority::Letter('C')),
+                        _ => None,
+                    };
+                    orgpaper_core::ops::set_priority(text, cfg, *entry_start, next).ok()
+                }
+            }
+        };
+        if let Some(e) = run(&self.buffer.text.clone(), &self.core_cfg) {
+            self.arm_goggle();
+            self.apply_edited(e, cx);
+        }
+    }
+
+    pub fn toggle_fold_at_caret(&mut self, cx: &mut Context<Self>) {
+        self.ensure_decorations();
+        let Some(dec) = self.decorations.clone() else {
+            return;
+        };
+        let caret = self.buffer.cursor();
+        // Foldable whose header line contains the caret: subtree folds are
+        // keyed by heading start (header line itself visible).
+        let mut candidate: Option<usize> = None;
+        for f in &dec.folds {
+            let header_start = f.key;
+            let header_line_end = dec
+                .lines
+                .iter()
+                .find(|l| l.src_start == header_start)
+                .map(|l| l.src_end)
+                .unwrap_or(header_start);
+            if caret >= header_start && caret <= header_line_end {
+                candidate = Some(f.key);
+                break;
+            }
+        }
+        if let Some(key) = candidate {
+            if self.folds.contains(&key) {
+                self.folds.remove(&key);
+            } else {
+                self.folds.insert(key);
+            }
+            self.shape_cache.clear();
+            cx.notify();
+        }
+    }
+
+    // -- movement ---------------------------------------------------------------
+
+    fn move_left(&mut self, cx: &mut Context<Self>) {
+        self.goal_x = None;
+        self.yank_span = None;
+        if self.buffer.anchor != self.buffer.head {
+            let (s, _) = self.buffer.selection_range();
+            self.buffer.collapse(s);
+        } else {
+            let prev = prev_grapheme_boundary(&self.buffer.text, self.buffer.head);
+            self.buffer.collapse(prev);
+        }
+        cx.notify();
+    }
+
+    fn move_right(&mut self, cx: &mut Context<Self>) {
+        self.goal_x = None;
+        self.yank_span = None;
+        if self.buffer.anchor != self.buffer.head {
+            let (_, e) = self.buffer.selection_range();
+            self.buffer.collapse(e);
+        } else {
+            let next = next_grapheme_boundary(&self.buffer.text, self.buffer.head);
+            self.buffer.collapse(next);
+        }
+        cx.notify();
+    }
+
+    fn select_left(&mut self, cx: &mut Context<Self>) {
+        let prev = prev_grapheme_boundary(&self.buffer.text, self.buffer.head);
+        self.buffer.head = prev;
+        cx.notify();
+    }
+
+    fn select_right(&mut self, cx: &mut Context<Self>) {
+        let next = next_grapheme_boundary(&self.buffer.text, self.buffer.head);
+        self.buffer.head = next;
+        cx.notify();
+    }
+
+    fn offset_for_visual(&self, entry_idx: usize, disp: usize) -> Option<usize> {
+        let cache = self.last_layout.as_ref()?;
+        let LayoutEntry::Text(t) = cache.entries.get(entry_idx)? else {
+            return None;
+        };
+        let d = disp.min(t.disp_to_src.len().saturating_sub(1));
+        Some(t.disp_to_src[d])
+    }
+
+    /// Visual `(x, y)` of the caret inside a table widget: the cell
+    /// containing it (or the nearest cell boundary for pipe offsets),
+    /// in content coordinates.
+    fn table_visual_pos(
+        &self,
+        cache: &LayoutCache,
+        table_start: usize,
+        caret: usize,
+        window: &mut Window,
+    ) -> Option<(f32, f32)> {
+        let cell = cache
+            .cells
+            .iter()
+            .filter(|c| c.table_start == table_start)
+            .min_by_key(|c| {
+                if caret >= c.cell_src_start && caret <= c.cell_src_end {
+                    0
+                } else if caret < c.cell_src_start {
+                    c.cell_src_start - caret
+                } else {
+                    caret - c.cell_src_end
+                }
+            })?;
+        let raw = &self.buffer.text[cell.cell_src_start..cell.cell_src_end];
+        let run = TextRun {
+            len: raw.len(),
+            font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+            color: self.theme.ink,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(
+            SharedString::from(raw.to_string()),
+            px(14.5),
+            &[run],
+            None,
+        );
+        let local = caret.clamp(cell.cell_src_start, cell.cell_src_end) - cell.cell_src_start;
+        let x = cell.x + 8.0 + f32::from(shaped.x_for_index(local.min(raw.len())));
+        Some((x, cell.y + 7.0))
+    }
+
+    fn move_vertical(
+        &mut self,
+        dir: i32,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.yank_span = None;
+        self.ensure_decorations();
+        let caret = self.buffer.cursor();
+        let Some(cache) = self.last_layout.clone() else {
+            return;
+        };
+        // Current visual position (content coordinates).
+        let mut cur_pos: Option<(f32, f32, f32)> = None; // (x, y, line_height)
+        for (ei, entry) in cache.entries.iter().enumerate() {
+            let top = cache.y_tops[ei];
+            match entry {
+                LayoutEntry::Text(t) if caret >= t.src_start && caret <= t.src_end => {
+                    let disp = src_to_disp(t, caret);
+                    let (_row, x, y_local) = t.position_for_disp(disp);
+                    let (x, y) = (x, top + y_local);
+                    cur_pos = Some((x, y, t.line_height));
+                    break;
+                }
+                LayoutEntry::Text(_) => continue,
+                LayoutEntry::Table(tv) => {
+                    let (s0, mut e0) = entry.src_range();
+                    // Exclude the trailing newline after the last row:
+                    // the line below the table is not inside it.
+                    if e0 > s0 && self.buffer.text.as_bytes().get(e0 - 1) == Some(&b'\n') {
+                        e0 -= 1;
+                    }
+                    if caret >= s0 && caret <= e0 {
+                        cur_pos = self
+                            .table_visual_pos(&cache, tv.table_start, caret, window)
+                            .map(|(x, y)| (x, y, 30.0))
+                            .or(Some((0.0, top + 14.0, 28.0)));
+                        break;
+                    }
+                }
+                LayoutEntry::Image { .. } => {
+                    let (s0, e0) = entry.src_range();
+                    if caret >= s0 && caret <= e0 {
+                        cur_pos = Some((0.0, top + 14.0, 28.0));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((cur_x, y, step)) = cur_pos else {
+            return;
+        };
+        let x = self.goal_x.unwrap_or(cur_x);
+        self.goal_x = Some(x);
+        let target_y = y + dir as f32 * step;
+        // Hard clamps: above the first line -> buffer start; below the
+        // last line -> buffer end.
+        let first_top = cache.y_tops.first().copied().unwrap_or(0.0);
+        let last_bottom = cache
+            .entries
+            .last()
+            .map(|e| cache.y_tops.last().copied().unwrap_or(0.0) + e.height(28.0))
+            .unwrap_or(0.0);
+        if target_y < first_top {
+            let off = 0usize;
+            if extend {
+                self.buffer.set_head(off);
+            } else {
+                self.buffer.collapse(off);
+            }
+            cx.notify();
+            return;
+        }
+        if target_y >= last_bottom {
+            let off = crate::buffer::clamp_boundary(&self.buffer.text, self.buffer.text.len());
+            if extend {
+                self.buffer.set_head(off);
+            } else {
+                self.buffer.collapse(off);
+            }
+            cx.notify();
+            return;
+        }
+        // Find target entry by y (clamped to first/last).
+        let mut target_entry = cache.entries.len().saturating_sub(1);
+        for (ei, entry) in cache.entries.iter().enumerate() {
+            let top = cache.y_tops[ei];
+            if target_y >= top && target_y < top + entry.height(28.0) {
+                target_entry = ei;
+                break;
+            }
+            if top > target_y {
+                target_entry = ei.saturating_sub(1);
+                break;
+            }
+        }
+        let top = cache.y_tops.get(target_entry).copied().unwrap_or(0.0);
+        let mut entered_nav: Option<TableNav> = None;
+        let new_offset = match cache.entries.get(target_entry) {
+            Some(LayoutEntry::Text(t)) => {
+                let disp = t.disp_for_position(x, (target_y - top).max(0.0));
+                self.offset_for_visual(target_entry, disp).unwrap_or(caret)
+            }
+            Some(LayoutEntry::Table(tv)) => {
+                // Land in the cell nearest the goal point (entering the
+                // widget from the line above/below), preserving the
+                // intra-cell offset when possible.
+                let mut chosen: Option<(usize, usize, f32, f32, f32, (usize, usize))> = None;
+                let mut best = f32::MAX;
+                for c in cache
+                    .cells
+                    .iter()
+                    .filter(|c| c.table_start == tv.table_start && c.col == 0)
+                {
+                    let dy = if target_y < c.y {
+                        c.y - target_y
+                    } else if target_y >= c.y + c.h {
+                        target_y - (c.y + c.h)
+                    } else {
+                        0.0
+                    };
+                    let dx = if x < c.x {
+                        c.x - x
+                    } else if x >= c.x + c.w {
+                        x - (c.x + c.w)
+                    } else {
+                        0.0
+                    };
+                    let score = dy * 1000.0 + dx;
+                    if score < best {
+                        best = score;
+                        chosen = Some((
+                            c.addr_row,
+                            c.col,
+                            c.x,
+                            c.y,
+                            c.w,
+                            (c.cell_src_start, c.cell_src_end),
+                        ));
+                    }
+                }
+                match chosen {
+                    Some((row, col, cx0, _cy0, _cw, (crs, cre))) => {
+                        let raw = &self.buffer.text[crs..cre];
+                        let run = TextRun {
+                            len: raw.len(),
+                            font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+                            color: self.theme.ink,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(raw.to_string()),
+                            px(14.5),
+                            &[run],
+                            None,
+                        );
+                        let local_x = (x - cx0 - 8.0).max(0.0);
+                        let local = shaped.closest_index_for_x(px(local_x)).min(cre - crs);
+                        entered_nav = Some(TableNav {
+                            table_start: tv.table_start,
+                            row,
+                            col,
+                            mode: TableMode::Edit,
+                        });
+                        crs + local
+                    }
+                    None => tv.grid.rows.first().map(|r| r.range.0).unwrap_or(caret),
+                }
+            }
+            Some(entry) => entry.src_range().0,
+            None => caret,
+        };
+        if extend {
+            self.buffer.set_head(new_offset);
+        } else {
+            self.buffer.collapse(new_offset);
+            if let Some(nav) = entered_nav {
+                self.table_nav = Some(nav);
+            }
+        }
+        cx.notify();
+    }
+
+    fn scroll_by_lines(&mut self, lines: i32, cx: &mut Context<Self>) {
+        self.scroll_y = (self.scroll_y + lines as f32 * 40.0).max(0.0);
+        cx.notify();
+    }
+
+    // -- actions ----------------------------------------------------------------
+
+    /// Backspace/Delete in Nav mode clears the selected cell instead
+    /// of eating the raw pipes around the (stale) text caret.
+    fn clear_nav_cell(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(nav) = self.table_nav.clone() else {
+            return false;
+        };
+        if nav.mode != TableMode::Nav {
+            return false;
+        }
+        let Some((rs, re)) = self.table_cell_raw(nav.table_start, nav.row, nav.col) else {
+            return false;
+        };
+        self.buffer.replace_range(rs, re, "", Group::New);
+        self.table_nav = Some(TableNav {
+            mode: TableMode::Edit,
+            ..nav
+        });
+        self.after_text_change(cx);
+        true
+    }
+
+    fn on_backspace(&mut self, _: &EditorBackspace, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.clear_nav_cell(cx) {
+            return;
+        }
+        self.last_was_kill = false;
+        self.yank_span = None;
+        self.mark_mode = false;
+        self.arm_goggle();
+        self.buffer.backspace();
+        self.after_text_change(cx);
+    }
+
+    fn on_delete(&mut self, _: &EditorDelete, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.clear_nav_cell(cx) {
+            return;
+        }
+        self.last_was_kill = false;
+        self.yank_span = None;
+        self.mark_mode = false;
+        self.arm_goggle();
+        self.buffer.delete_forward();
+        self.after_text_change(cx);
+    }
+
+    fn on_left(&mut self, _: &EditorLeft, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.table_nav.as_ref().map(|t| t.mode) == Some(TableMode::Nav) {
+            self.table_move(0, -1, cx);
+            return;
+        }
+        if self.mark_mode {
+            self.yank_span = None;
+            self.select_left(cx);
+            return;
+        }
+        // At the very start of a cell's text, Left crosses into the
+        // previous cell (Obsidian/Excel behavior); at the first cell
+        // it leaves the widget to the end of the previous line.
+        if let Some((ts, row, col, (rs, _re))) = self.table_cell_at_caret() {
+            if self.buffer.cursor() == rs {
+                if let Some((prow, pcol)) = self.table_neighbor(ts, row, col, false) {
+                    if let Some((_, pre)) = self.table_cell_raw(ts, prow, pcol) {
+                        self.buffer.collapse(pre);
+                        self.table_nav = Some(TableNav {
+                            table_start: ts,
+                            row: prow,
+                            col: pcol,
+                            mode: TableMode::Edit,
+                        });
+                        cx.notify();
+                        return;
+                    }
+                }
+                let off = if ts > 0 && self.buffer.text.as_bytes().get(ts - 1) == Some(&b'\n') {
+                    ts - 1
+                } else {
+                    ts
+                };
+                self.table_nav = None;
+                self.buffer.collapse(off);
+                cx.notify();
+                return;
+            }
+        }
+        if self.enter_table_step(false, cx) {
+            return;
+        }
+        self.move_left(cx);
+    }
+
+    fn on_right(&mut self, _: &EditorRight, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.table_nav.as_ref().map(|t| t.mode) == Some(TableMode::Nav) {
+            self.table_move(0, 1, cx);
+            return;
+        }
+        if self.mark_mode {
+            self.yank_span = None;
+            self.select_right(cx);
+            return;
+        }
+        if let Some((ts, row, col, (_rs, re))) = self.table_cell_at_caret() {
+            if self.buffer.cursor() == re {
+                if let Some((nrow, ncol)) = self.table_neighbor(ts, row, col, true) {
+                    if let Some((nrs, _)) = self.table_cell_raw(ts, nrow, ncol) {
+                        self.buffer.collapse(nrs);
+                        self.table_nav = Some(TableNav {
+                            table_start: ts,
+                            row: nrow,
+                            col: ncol,
+                            mode: TableMode::Edit,
+                        });
+                        cx.notify();
+                        return;
+                    }
+                }
+                // At the last cell's end: leave to the next line start.
+                let off = self.buffer.text[re..]
+                    .find('\n')
+                    .map(|i| re + i + 1)
+                    .unwrap_or(self.buffer.text.len());
+                self.table_nav = None;
+                self.buffer.collapse(off);
+                cx.notify();
+                return;
+            }
+        }
+        if self.enter_table_step(true, cx) {
+            return;
+        }
+        self.move_right(cx);
+    }
+
+    fn on_up(&mut self, _: &EditorUp, w: &mut Window, cx: &mut Context<Self>) {
+        if self.table_nav.as_ref().map(|t| t.mode) == Some(TableMode::Nav) {
+            self.table_move(-1, 0, cx);
+            return;
+        }
+        if self.mark_mode {
+            self.yank_span = None;
+            self.move_vertical(-1, true, w, cx);
+            return;
+        }
+        if self.table_vertical(-1, cx) {
+            return;
+        }
+        if self.buffer.cursor() == 0 {
+            self.echo("Beginning of buffer", cx);
+            cx.notify();
+            return;
+        }
+        self.move_vertical(-1, false, w, cx);
+    }
+
+    /// If the table is the last thing in the buffer (no following
+    /// line), append an empty line below it and put the caret there.
+    /// Returns `false` when a following line already exists.
+    fn create_line_below_table(&mut self, table_start: usize, cx: &mut Context<Self>) -> bool {
+        let Some((_, last_end)) = self.table_bounds(table_start) else {
+            return false;
+        };
+        if last_end != self.buffer.text.len() {
+            return false;
+        }
+        self.buffer
+            .replace_range(last_end, last_end, "\n", Group::New);
+        self.buffer.collapse(last_end + 1);
+        self.table_nav = None;
+        self.after_text_change(cx);
+        true
+    }
+
+    /// Hover zone of a table at a mouse position (content coords):
+    /// outer left/right/bottom edges and header separator segments.
+    fn table_hover_at(&self, pos: Point<Pixels>) -> Option<(usize, TableHover)> {
+        let cache = self.last_layout.as_ref()?;
+        let rel_x = f32::from(pos.x - cache.bounds.left()) - cache.content_x;
+        let rel_y = f32::from(pos.y - cache.bounds.top()) + self.scroll_y;
+        for (ei, entry) in cache.entries.iter().enumerate() {
+            let LayoutEntry::Table(tv) = entry else { continue };
+            let top = cache.y_tops[ei];
+            let w: f32 = tv.col_widths.iter().sum();
+            let paint_h: f32 = tv.row_heights.iter().sum();
+            let bottom = top + paint_h;
+            if rel_y < top - 2.0 || rel_y > bottom + 2.0 || rel_x < -10.0 || rel_x > w + 10.0 {
+                continue;
+            }
+            // Horizontal lines first: rule bands hover whole-width;
+            // boundaries between data rows hover on the separator.
+            let mut acc = top;
+            for (ri, row) in tv.grid.rows.iter().enumerate() {
+                let rh = tv.row_heights.get(ri).copied().unwrap_or(30.0);
+                if row.rule && rel_y >= acc && rel_y < acc + rh {
+                    return Some((tv.table_start, TableHover::RuleBand(ri)));
+                }
+                acc += rh;
+                let next_is_rule = tv.grid.rows.get(ri + 1).map(|r| r.rule).unwrap_or(false);
+                if !row.rule
+                    && ri + 1 < tv.grid.rows.len()
+                    && !next_is_rule
+                    && (rel_y - acc).abs() <= 3.0
+                {
+                    return Some((tv.table_start, TableHover::RowBoundary(ri)));
+                }
+            }
+            if rel_x < 8.0 {
+                return Some((tv.table_start, TableHover::Left));
+            }
+            if rel_x > w - 8.0 {
+                return Some((tv.table_start, TableHover::Right));
+            }
+            if rel_y < top + 8.0 {
+                return Some((tv.table_start, TableHover::Top));
+            }
+            if rel_y > bottom - 6.0 {
+                return Some((tv.table_start, TableHover::Bottom));
+            }
+        }
+        None
+    }
+
+    /// Click below a table that ends the buffer: create the line
+    /// after the table (when missing) and place the caret there.
+    fn table_below_click(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some(cache) = self.last_layout.clone() else {
+            return false;
+        };
+        let rel_x = f32::from(pos.x - cache.bounds.left()) - cache.content_x;
+        let rel_y = f32::from(pos.y - cache.bounds.top()) + self.scroll_y;
+        let Some((ei, entry)) = cache.entries.iter().enumerate().last() else {
+            return false;
+        };
+        let LayoutEntry::Table(tv) = entry else {
+            return false;
+        };
+        let bottom = cache.y_tops[ei] + tv.row_heights.iter().sum::<f32>();
+        let w: f32 = tv.col_widths.iter().sum();
+        if rel_y > bottom + 2.0 && rel_y < bottom + 56.0 && rel_x >= -12.0 && rel_x <= w + 12.0 {
+            let ts = tv.table_start;
+            return self.create_line_below_table(ts, cx);
+        }
+        false
+    }
+
+    fn apply_table_text(&mut self, new_text: String, cx: &mut Context<Self>) {
+        let edited = orgpaper_core::ops::Edited::from_texts(&self.buffer.text.clone(), new_text);
+        self.apply_edited(edited, cx);
+    }
+
+    fn table_edge_action(&mut self, ts: usize, hover: TableHover, cx: &mut Context<Self>) {
+        let text = self.buffer.text.clone();
+        let cfg = self.core_cfg.clone();
+        let res = match hover {
+            TableHover::Left => orgpaper_core::table::insert_column(&text, &cfg, ts, 0),
+            TableHover::Right => {
+                let cols = self.table_grid(ts).map(|g| g.cols).unwrap_or(0);
+                orgpaper_core::table::insert_column(&text, &cfg, ts, cols)
+            }
+            TableHover::Bottom => {
+                let (cols, last_row) = match self.table_grid(ts) {
+                    Some(g) => (
+                        g.cols,
+                        g.rows.iter().filter(|r| !r.rule).last().map(|r| r.addr_row),
+                    ),
+                    None => (0, None),
+                };
+                orgpaper_core::table::insert_row(
+                    &text,
+                    &cfg,
+                    ts,
+                    last_row,
+                    vec![String::new(); cols],
+                )
+            }
+            TableHover::Top => {
+                // New row above the title (header) row.
+                let cols = self.table_grid(ts).map(|g| g.cols).unwrap_or(0);
+                orgpaper_core::table::insert_row(&text, &cfg, ts, None, vec![String::new(); cols])
+            }
+            TableHover::RuleBand(ri) => {
+                // Clicking a rule line removes it (GUI keeps a thin
+                // separator there).
+                let addr = self
+                    .table_grid(ts)
+                    .and_then(|g| g.rows.get(ri).map(|r| r.addr_row));
+                match addr {
+                    Some(a) => orgpaper_core::table::delete_row(&text, &cfg, ts, a),
+                    None => return,
+                }
+            }
+            TableHover::RowBoundary(ri) => {
+                // Clicking a thin boundary inserts a rule row there.
+                let addr = self
+                    .table_grid(ts)
+                    .and_then(|g| g.rows.get(ri).map(|r| r.addr_row));
+                match addr {
+                    Some(a) => orgpaper_core::table::insert_rule_row(&text, &cfg, ts, a),
+                    None => return,
+                }
+            }
+        };
+        match res {
+            Ok(edited) => {
+                // Keep the source aligned (canonical Org output).
+                let aligned = orgpaper_core::table::align_table(&edited.text, &cfg, ts)
+                    .map(|a| a.text)
+                    .unwrap_or(edited.text.clone());
+                self.apply_table_text(aligned, cx);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Up/Down inside a table cell: same column, row ±1, preserving the
+    /// intra-cell offset (clamped). At the table edge, jump to the
+    /// cell's start/end first; the next press leaves the table.
+    fn table_vertical(&mut self, dir: i32, cx: &mut Context<Self>) -> bool {
+        let Some((ts, row, col, (rs, _re))) = self.table_cell_at_caret() else {
+            return false;
+        };
+        let rows = self.table_data_rows(ts);
+        let Some(idx) = rows.iter().position(|(r, _)| *r == row) else {
+            return false;
+        };
+        let local = self.buffer.cursor().saturating_sub(rs);
+        let target_idx = idx as i32 + dir;
+        if target_idx < 0 {
+            // Straight column walk (Obsidian-like): leaving the table
+            // upwards lands on the line above at the same column
+            // offset — no extra press to the cell start first.
+            let text = self.buffer.text.clone();
+            let line_start = text[..rs].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let prev_end = line_start.saturating_sub(1);
+            let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let off = prev_start + local.min(prev_end - prev_start);
+            self.table_nav = None;
+            self.buffer.collapse(off);
+            cx.notify();
+            return true;
+        }
+        if target_idx as usize >= rows.len() {
+            // At the last row: leave the table downwards in one press
+            // (creating the line below at EOF when needed). When
+            // no line exists below yet (table at EOF), create it;
+            // otherwise land on the following line directly — the
+            // generic vertical move would land in the widget's bottom
+            // padding and snap back into the last cell.
+            if self.create_line_below_table(ts, cx) {
+                return true;
+            }
+            let Some((_, last_end)) = self.table_bounds(ts) else {
+                return false;
+            };
+            let text = &self.buffer.text;
+            let line_start = if last_end < text.len() && text.as_bytes()[last_end] == b'\n' {
+                last_end + 1
+            } else {
+                last_end
+            };
+            let line_end = text[line_start..]
+                .find('\n')
+                .map(|i| line_start + i)
+                .unwrap_or(text.len());
+            let off = line_start + local.min(line_end - line_start);
+            self.table_nav = None;
+            self.buffer.collapse(off);
+            cx.notify();
+            return true;
+        }
+        let (trow, _) = rows[target_idx as usize];
+        if let Some((trs, tre)) = self.table_cell_raw(ts, trow, col) {
+            let off = trs + local.min(tre - trs);
+            self.buffer.collapse(off);
+            self.table_nav = Some(TableNav {
+                table_start: ts,
+                row: trow,
+                col,
+                mode: TableMode::Edit,
+            });
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn on_down(&mut self, _: &EditorDown, w: &mut Window, cx: &mut Context<Self>) {
+        if self.table_nav.as_ref().map(|t| t.mode) == Some(TableMode::Nav) {
+            // Down past the last row leaves the widget — creating the
+            // line below when the table ends the buffer.
+            let at_last_row = self.table_nav.as_ref().map(|nav| {
+                let rows = self.table_data_rows(nav.table_start);
+                rows.last().map(|(r, _)| *r) == Some(nav.row)
+            });
+            if at_last_row == Some(true) {
+                let nav = self.table_nav.as_ref().unwrap().clone();
+                let ts = nav.table_start;
+                if !self.create_line_below_table(ts, cx) {
+                    if let Some((_, last_end)) = self.table_bounds(ts) {
+                        let off = if last_end < self.buffer.text.len()
+                            && self.buffer.text.as_bytes()[last_end] == b'\n'
+                        {
+                            last_end + 1
+                        } else {
+                            last_end
+                        };
+                        self.table_nav = None;
+                        self.buffer.collapse(off);
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            self.table_move(1, 0, cx);
+            return;
+        }
+        if self.mark_mode {
+            self.yank_span = None;
+            self.move_vertical(1, true, w, cx);
+            return;
+        }
+        if self.table_vertical(1, cx) {
+            return;
+        }
+        if self.buffer.cursor() >= self.buffer.text.len() {
+            self.echo("End of buffer", cx);
+            cx.notify();
+            return;
+        }
+        self.move_vertical(1, false, w, cx);
+    }
+
+    fn on_select_left(&mut self, _: &EditorSelectLeft, _w: &mut Window, cx: &mut Context<Self>) {
+        self.select_left(cx);
+    }
+
+    fn on_select_right(&mut self, _: &EditorSelectRight, _w: &mut Window, cx: &mut Context<Self>) {
+        self.select_right(cx);
+    }
+
+    fn on_select_up(&mut self, _: &EditorSelectUp, w: &mut Window, cx: &mut Context<Self>) {
+        self.move_vertical(-1, true, w, cx);
+    }
+
+    fn on_select_down(&mut self, _: &EditorSelectDown, w: &mut Window, cx: &mut Context<Self>) {
+        self.move_vertical(1, true, w, cx);
+    }
+
+    fn on_home(&mut self, _: &EditorHome, _w: &mut Window, cx: &mut Context<Self>) {
+        let col_start = self.buffer.text[..self.buffer.head]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if self.mark_mode {
+            self.buffer.set_head(col_start);
+        } else {
+            self.buffer.collapse(col_start);
+        }
+        self.yank_span = None;
+        cx.notify();
+    }
+
+    fn on_end(&mut self, _: &EditorEnd, _w: &mut Window, cx: &mut Context<Self>) {
+        let end = self.buffer.text[self.buffer.head..]
+            .find('\n')
+            .map(|i| self.buffer.head + i)
+            .unwrap_or(self.buffer.text.len());
+        if self.mark_mode {
+            self.buffer.set_head(end);
+        } else {
+            self.buffer.collapse(end);
+        }
+        self.yank_span = None;
+        cx.notify();
+    }
+
+    fn on_select_all(&mut self, _: &EditorSelectAll, _w: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.anchor = 0;
+        self.buffer.head = self.buffer.text.len();
+        cx.notify();
+    }
+
+    // -- Emacs command surface (called from the workspace interceptor) -------
+
+    pub fn cmd_left(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_left(&EditorLeft, w, cx);
+    }
+    pub fn cmd_right(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_right(&EditorRight, w, cx);
+    }
+    pub fn cmd_up(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_up(&EditorUp, w, cx);
+    }
+    pub fn cmd_down(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_down(&EditorDown, w, cx);
+    }
+    pub fn cmd_home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_home(&EditorHome, w, cx);
+    }
+    pub fn cmd_end(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_end(&EditorEnd, w, cx);
+    }
+    pub fn cmd_delete_forward(&mut self, cx: &mut Context<Self>) {
+        self.buffer.delete_forward();
+        self.mark_mode = false;
+        self.last_was_kill = false;
+        self.yank_span = None;
+        self.after_text_change(cx);
+    }
+    /// M-</M->: jump to buffer start/end (extending the region in mark mode).
+    pub fn move_to_buffer_start(&mut self, cx: &mut Context<Self>) {
+        if self.mark_mode {
+            self.buffer.set_head(0);
+        } else {
+            self.buffer.collapse(0);
+        }
+        self.yank_span = None;
+        cx.notify();
+    }
+    pub fn move_to_buffer_end(&mut self, cx: &mut Context<Self>) {
+        let end = self.buffer.text.len();
+        if self.mark_mode {
+            self.buffer.set_head(end);
+        } else {
+            self.buffer.collapse(end);
+        }
+        self.yank_span = None;
+        cx.notify();
+    }
+
+    pub fn cmd_page_down(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_page_down(&EditorPageDown, w, cx);
+    }
+    pub fn cmd_page_up(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_page_up(&EditorPageUp, w, cx);
+    }
+
+    pub fn mark_active(&self) -> bool {
+        self.mark_mode
+    }
+
+    /// C-Space: set the mark at the caret; movement extends the region.
+    pub fn set_mark(&mut self, cx: &mut Context<Self>) {
+        self.buffer.anchor = self.buffer.cursor();
+        self.mark_mode = true;
+        self.yank_span = None;
+        cx.notify();
+    }
+
+    /// Clear mark mode, collapsing the selection to the caret.
+    pub fn clear_mark(&mut self, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
+        self.mark_mode = false;
+        self.buffer.collapse(caret);
+        cx.notify();
+    }
+
+    pub fn select_all_cmd(&mut self, cx: &mut Context<Self>) {
+        self.mark_mode = false;
+        self.buffer.anchor = 0;
+        self.buffer.head = self.buffer.text.len();
+        cx.notify();
+    }
+
+    /// C-x C-x: exchange point and mark.
+    pub fn exchange_mark(&mut self, cx: &mut Context<Self>) {
+        std::mem::swap(&mut self.buffer.anchor, &mut self.buffer.head);
+        self.mark_mode = true;
+        cx.notify();
+    }
+
+    /// Set a search selection (anchor at one end, point at the other).
+    pub fn set_search_selection(&mut self, a: usize, b: usize, point_at_end: bool) {
+        let (anchor, head) = if point_at_end { (a, b) } else { (b, a) };
+        self.buffer.set_selection(anchor, head);
+        self.mark_mode = false;
+        self.yank_span = None;
+    }
+
+    pub fn move_word(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
+        let target = if forward {
+            word_forward_pos(&self.buffer.text, caret)
+        } else {
+            word_backward_pos(&self.buffer.text, caret)
+        };
+        if self.mark_mode {
+            self.buffer.set_head(target);
+        } else {
+            self.buffer.collapse(target);
+        }
+        self.last_was_kill = false;
+        self.yank_span = None;
+        cx.notify();
+    }
+
+    /// C-l: center the caret line in the viewport.
+    pub fn center_caret(&mut self, cx: &mut Context<Self>) {
+        let Some(cache) = self.last_layout.clone() else {
+            return;
+        };
+        let bh = f32::from(cache.bounds.bottom() - cache.bounds.top());
+        let caret = self.buffer.cursor();
+        let mut caret_y: Option<f32> = None;
+        for (ei, entry) in cache.entries.iter().enumerate() {
+            let top = cache.y_tops[ei];
+            match entry {
+                LayoutEntry::Text(t) if caret >= t.src_start && caret <= t.src_end => {
+                    let disp = src_to_disp(t, caret);
+                    caret_y = Some(top + t.position_for_disp(disp).2);
+                    break;
+                }
+                LayoutEntry::Table(tv) => {
+                    let mut acc = top;
+                    for row in &tv.grid.rows {
+                        let rh = if row.rule { 12.0 } else { 30.0 };
+                        if caret >= row.range.0 && caret <= row.range.1 {
+                            caret_y = Some(acc);
+                            break;
+                        }
+                        acc += rh;
+                    }
+                    if caret_y.is_some() {
+                        break;
+                    }
+                }
+                _ => continue,
+            }
+        }
+        if let Some(cy) = caret_y {
+            self.scroll_y = (cy - bh / 2.0).max(0.0);
+        }
+        cx.notify();
+    }
+
+    fn kill_range(&mut self, start: usize, end: usize, cx: &mut Context<Self>) {
+        if end <= start {
+            return;
+        }
+        let killed = self.buffer.text[start..end].to_string();
+        let append = self.last_was_kill;
+        self.arm_goggle();
+        self.buffer.replace_range(start, end, "", Group::New);
+        ring_push(killed.clone(), append);
+        set_clipboard(cx, &killed);
+        self.last_was_kill = true;
+        self.yank_span = None;
+        self.mark_mode = false;
+        self.after_text_change(cx);
+    }
+
+    /// C-k: kill to end of line (or the newline itself at line end).
+    pub fn kill_line(&mut self, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
+        let line_end = self.buffer.text[caret..]
+            .find('\n')
+            .map(|i| caret + i)
+            .unwrap_or(self.buffer.text.len());
+        if caret < line_end {
+            self.kill_range(caret, line_end, cx);
+        } else if line_end < self.buffer.text.len() {
+            self.kill_range(caret, line_end + 1, cx);
+        }
+    }
+
+    pub fn kill_word(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
+        if forward {
+            let end = word_forward_pos(&self.buffer.text, caret);
+            self.kill_range(caret, end, cx);
+        } else {
+            let start = word_backward_pos(&self.buffer.text, caret);
+            self.kill_range(start, caret, cx);
+        }
+    }
+
+    /// C-w: kill the current region.
+    pub fn kill_region(&mut self, cx: &mut Context<Self>) {
+        let (a, b) = self.buffer.selection_range();
+        if a < b {
+            self.kill_range(a, b, cx);
+        }
+    }
+
+    /// M-w: copy the current region to the kill ring (and clipboard),
+    /// then deactivate the mark (selection collapses to point).
+    pub fn copy_region(&mut self, cx: &mut Context<Self>) {
+        let (a, b) = self.buffer.selection_range();
+        if a < b {
+            let text = self.buffer.text[a..b].to_string();
+            ring_push(text.clone(), false);
+            set_clipboard(cx, &text);
+            self.last_was_kill = false;
+            self.yank_span = None;
+            self.mark_mode = false;
+            let head = self.buffer.cursor();
+            self.buffer.collapse(head);
+            cx.notify();
+        }
+    }
+
+    /// C-y: yank the most recent kill-ring entry.
+    pub fn yank(&mut self, cx: &mut Context<Self>) {
+        sync_external_clipboard(cx);
+        let Some(text) = ring_snapshot().into_iter().next() else {
+            return;
+        };
+        let (a, _) = self.buffer.selection_range();
+        let len = text.len();
+        self.arm_goggle();
+        self.buffer.insert_at_cursor(&text, Group::New);
+        self.yank_span = Some((a, a + len, 0));
+        self.mark_mode = false;
+        self.last_was_kill = false;
+        self.after_text_change(cx);
+    }
+
+    /// M-y: replace the just-yanked text with the next older ring entry.
+    pub fn yank_pop(&mut self, cx: &mut Context<Self>) {
+        let Some((s, e, idx)) = self.yank_span else {
+            return;
+        };
+        let entries = ring_snapshot();
+        if entries.len() <= 1 {
+            return;
+        }
+        let nidx = (idx + 1) % entries.len();
+        let text = entries[nidx].clone();
+        let len = text.len();
+        self.arm_goggle();
+        self.buffer.replace_range(s, e, &text, Group::New);
+        self.yank_span = Some((s, s + len, nidx));
+        self.after_text_change(cx);
+    }
+
+    /// C-t: transpose the characters before/after point.
+    pub fn transpose_chars(&mut self, cx: &mut Context<Self>) {
+        // Emacs transpose-chars never crosses a newline: at end of
+        // line it swaps the last two characters of the line; at the
+        // start of a line it swaps the first two characters.
+        let caret = self.buffer.cursor();
+        let text = &self.buffer.text;
+        if text.is_empty() {
+            return;
+        }
+        let line_start = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = text[caret..]
+            .find('\n')
+            .map(|i| caret + i)
+            .unwrap_or(text.len());
+        let (a, b, c) = if caret >= line_end {
+            // End of line: swap the last two graphemes of the line.
+            if caret == line_start {
+                return;
+            }
+            let p1 = prev_grapheme_boundary(text, caret);
+            if p1 <= line_start {
+                return;
+            }
+            let p2 = prev_grapheme_boundary(text, p1);
+            if p2 < line_start {
+                return;
+            }
+            (p2, p1, caret)
+        } else if caret <= line_start {
+            // Start of line: swap the first two graphemes.
+            let n1 = next_grapheme_boundary(text, caret);
+            if n1 >= line_end {
+                return;
+            }
+            let n2 = next_grapheme_boundary(text, n1);
+            (caret, n1, n2)
+        } else {
+            // Middle of line: swap grapheme before and after point.
+            let p1 = prev_grapheme_boundary(text, caret);
+            let n1 = next_grapheme_boundary(text, caret);
+            if n1 > line_end {
+                return;
+            }
+            (p1, caret, n1)
+        };
+        if a >= b || b >= c {
+            return;
+        }
+        let left = text[a..b].to_string();
+        let right = text[b..c].to_string();
+        self.arm_goggle();
+        self.buffer
+            .replace_range(a, c, &format!("{right}{left}"), Group::New);
+        self.buffer.collapse(c);
+        self.last_was_kill = false;
+        self.yank_span = None;
+        self.mark_mode = false;
+        self.after_text_change(cx);
+    }
+
+    /// M-t: transpose the words before/after point.
+    pub fn transpose_words(&mut self, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
+        let text = self.buffer.text.clone();
+        // Emacs: with no word after point (end of line/buffer), the
+        // last two words of the line/buffer are transposed.
+        let Some((ws, we)) = word_range_after(&text, caret).or_else(|| {
+            let last = word_range_before(&text, text.len())?;
+            let prev = word_range_before(&text, last.0)?;
+            Some((last.0, last.1)).map(|w| {
+                let _ = prev;
+                w
+            })
+        }) else {
+            return;
+        };
+        let Some((bs, be)) = word_range_before(&text, ws) else {
+            return;
+        };
+        if bs >= we {
+            return;
+        }
+        let before = text[bs..be].to_string();
+        let middle = text[be..ws].to_string();
+        let after = text[ws..we].to_string();
+        let replacement = format!("{after}{middle}{before}");
+        self.arm_goggle();
+        self.buffer.replace_range(bs, we, &replacement, Group::New);
+        self.buffer.collapse(we);
+        self.last_was_kill = false;
+        self.yank_span = None;
+        self.mark_mode = false;
+        self.after_text_change(cx);
+    }
+
+    /// M-q: fill the current paragraph to ~72 columns (plain text
+    /// paragraphs only; headings/lists/tables/src blocks untouched).
+    pub fn fill_paragraph(&mut self, cx: &mut Context<Self>) {
+        fn fillable(line: &str) -> bool {
+            let t = line.trim_start();
+            if t.is_empty() {
+                return false;
+            }
+            if t.starts_with('*') || t.starts_with('#') || t.starts_with('|') {
+                return false;
+            }
+            if t.starts_with("- ") || t.starts_with("+ ") {
+                return false;
+            }
+            let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty()
+                && (t[digits.len()..].starts_with(". ") || t[digits.len()..].starts_with(") "))
+            {
+                return false;
+            }
+            if t.starts_with(':') || (t.len() >= 3 && t.chars().all(|c| c == '-')) {
+                return false;
+            }
+            true
+        }
+        let caret = self.buffer.cursor();
+        let text = self.buffer.text.clone();
+        let (mut start, mut end) = line_range_at(&text, caret);
+        if !fillable(&text[start..end]) {
+            return;
+        }
+        // Never rewrap inside a src/example block.
+        {
+            let mut in_src = false;
+            for line in text[..start].lines() {
+                let t = line.trim_start().to_lowercase();
+                if t.starts_with("#+begin_src") || t.starts_with("#+begin_example") {
+                    in_src = true;
+                } else if t.starts_with("#+end_src") || t.starts_with("#+end_example") {
+                    in_src = false;
+                }
+            }
+            if in_src {
+                return;
+            }
+        }
+        // Expand over sibling fillable lines.
+        loop {
+            if start == 0 {
+                break;
+            }
+            let prev_end = start - 1;
+            let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            if !fillable(&text[prev_start..prev_end]) {
+                break;
+            }
+            start = prev_start;
+        }
+        loop {
+            if end >= text.len() {
+                break;
+            }
+            let next_start = end + 1;
+            let next_end = text[next_start..]
+                .find('\n')
+                .map(|i| next_start + i)
+                .unwrap_or(text.len());
+            if !fillable(&text[next_start..next_end]) {
+                break;
+            }
+            end = next_end;
+        }
+        let para = &text[start..end];
+        let indent_len = para.len() - para.trim_start_matches([' ', '\t']).len();
+        let indent = &para[..indent_len];
+        let words = fill_tokens(para);
+        if words.len() < 2 {
+            return;
+        }
+        let width = 72usize;
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::from(indent);
+        for w in &words {
+            if cur.trim().is_empty() {
+                cur.push_str(w);
+            } else if cur.chars().count() + 1 + w.chars().count() > width {
+                lines.push(cur);
+                cur = format!("{indent}{w}");
+            } else {
+                cur.push(' ');
+                cur.push_str(w);
+            }
+        }
+        if !cur.trim().is_empty() {
+            lines.push(cur);
+        }
+        let replacement = lines.join("\n");
+        let new_caret = caret.min(start + replacement.len());
+        self.buffer
+            .replace_range(start, end, &replacement, Group::New);
+        self.buffer.collapse(new_caret);
+        self.last_was_kill = false;
+        self.yank_span = None;
+        self.mark_mode = false;
+        self.after_text_change(cx);
+    }
+
+    fn on_paste(&mut self, _: &EditorPaste, _w: &mut Window, cx: &mut Context<Self>) {
+        self.last_was_kill = false;
+        self.yank_span = None;
+        self.mark_mode = false;
+        if let Some(item) = cx.read_from_clipboard() {
+            if let Some(s) = item.text() {
+                if !s.contains('\n') && self.typing_in_nav_replaces_cell(&s) {
+                    self.after_text_change(cx);
+                    return;
+                }
+                self.buffer.insert_at_cursor(&s, Group::New);
+                self.after_text_change(cx);
+            }
+        }
+    }
+
+    fn on_copy(&mut self, _: &EditorCopy, _w: &mut Window, cx: &mut Context<Self>) {
+        let (a, b) = self.buffer.selection_range();
+        if a < b {
+            let copied = self.buffer.text[a..b].to_string();
+            set_clipboard(cx, &copied);
+        }
+    }
+
+    fn on_cut(&mut self, _: &EditorCut, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_copy(&EditorCopy, w, cx);
+        if self.buffer.delete_selection(Group::New) {
+            self.arm_goggle();
+            self.after_text_change(cx);
+        }
+    }
+
+    fn on_undo(&mut self, _: &EditorUndo, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.buffer.undo() {
+            self.arm_goggle();
+            self.after_text_change(cx);
+        }
+    }
+
+    fn on_redo(&mut self, _: &EditorRedo, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.buffer.redo() {
+            self.arm_goggle();
+            self.after_text_change(cx);
+        }
+    }
+
+    fn on_page_up(&mut self, _: &EditorPageUp, w: &mut Window, cx: &mut Context<Self>) {
+        // Emacs C-v/M-v: scroll a page AND move point with it.
+        self.scroll_by_lines(-10, cx);
+        for _ in 0..10 {
+            self.move_vertical(-1, false, w, cx);
+        }
+    }
+
+    fn on_newline(&mut self, _: &EditorNewline, _w: &mut Window, cx: &mut Context<Self>) {
+        self.newline_impl(cx);
+    }
+
+    /// Plain RET in a list continues the item on an indented line (Org
+    /// `org-return` paragraph continuation). On an empty item, RET ends
+    /// the list (bullet removed). Starting the next item is Alt+RET
+    /// ([`Self::insert_next_list_item`]); Shift+RET is a plain newline.
+    fn newline_impl(&mut self, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
+        let text = self.buffer.text.clone();
+        let direct = list_item_at(&text, caret);
+        let info = direct.clone().or_else(|| list_parent_item(&text, caret));
+        let Some(info) = info else {
+            self.buffer.insert_at_cursor("\n", Group::New);
+            self.after_text_change(cx);
+            return;
+        };
+        if direct.is_none() || !info.content_empty {
+            // RET on an item line (or its continuation): continue the
+            // item text at its text column on the next line.
+            let insert = format!("\n{}", " ".repeat(info.text_col));
+            self.buffer.insert_at_cursor(&insert, Group::New);
+        } else {
+            // End the list: drop the bullet, newline at base indent.
+            let bullet_start = info.line_start + info.indent.len();
+            self.buffer
+                .replace_range(bullet_start, caret, "", Group::New);
+            self.buffer
+                .insert_at_cursor(&format!("\n{}", info.indent), Group::New);
+        }
+        self.after_text_change(cx);
+    }
+
+    /// Alt+RET (`org-meta-return` on a list item): start the next item
+    /// at the caret, using the enclosing item when the caret is on a
+    /// continuation line. Returns `false` outside lists.
+    pub fn insert_next_list_item(&mut self, cx: &mut Context<Self>) -> bool {
+        let caret = self.buffer.cursor();
+        let text = self.buffer.text.clone();
+        let Some(info) = list_item_at(&text, caret).or_else(|| list_parent_item(&text, caret))
+        else {
+            return false;
+        };
+        let insert = info.next_item_prefix();
+        self.table_nav = None;
+        self.buffer.insert_at_cursor(&insert, Group::New);
+        self.after_text_change(cx);
+        true
+    }
+
+    /// Ctrl+RET (`org-insert-heading-respect-content`): insert a new
+    /// heading with the current entry's level at the end of its
+    /// subtree — after the whole body, before the next heading (or at
+    /// the end of the buffer when there is none).
+    pub fn insert_heading_after_subtree(&mut self, cx: &mut Context<Self>) {
+        self.ensure_decorations();
+        let caret = self.buffer.cursor();
+        let (insert_at, insert) =
+            heading_insert_after_subtree(&self.buffer.text, &self.core_cfg, caret);
+        self.table_nav = None;
+        self.buffer
+            .replace_range(insert_at, insert_at, &insert, Group::New);
+        // Caret after `*…* `, before the trailing newline (if any).
+        let caret_at = insert_at + insert.len() - usize::from(insert.ends_with('\n'));
+        self.buffer.collapse(caret_at);
+        self.after_text_change(cx);
+    }
+
+    fn on_page_down(&mut self, _: &EditorPageDown, w: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_by_lines(10, cx);
+        for _ in 0..10 {
+            self.move_vertical(1, false, w, cx);
+        }
+    }
+
+    // -- table navigation ---------------------------------------------------------
+
+    pub fn table_grid_pub(&self, table_start: usize) -> Option<Rc<orgpaper_core::table::TableGrid>> {
+        self.table_grid(table_start)
+    }
+
+    fn table_grid(&self, table_start: usize) -> Option<Rc<orgpaper_core::table::TableGrid>> {
+        let doc = self.document.as_ref()?;
+        let table = doc.tables().find(|t| {
+            t.rows()
+                .next()
+                .map(|r| u32::from(r.range().start()) as usize == table_start)
+                .unwrap_or(false)
+        })?;
+        Some(Rc::new(orgpaper_core::table::grid_of(doc, &table)))
+    }
+
+    pub fn sync_table_nav_from_caret(&mut self) {
+        if self.table_nav.is_some() {
+            return;
+        }
+        let Some((table_start, _row)) = self.table_at_caret() else {
+            return;
+        };
+        let caret = self.buffer.cursor();
+        let col = self
+            .document
+            .as_ref()
+            .and_then(|doc| {
+                doc.tables().find(|t| {
+                    t.rows()
+                        .next()
+                        .map(|r| {
+                            u32::from(orgcst::AstNode::range(&r).start()) as usize == table_start
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .and_then(|t| t.cell_at(orgcst::TextSize::from(caret as u32)))
+            .map(|c| c.address().col())
+            .unwrap_or(0);
+        let row = self.table_at_caret().map(|(_, r)| r).unwrap_or(0);
+        self.table_nav = Some(TableNav {
+            table_start,
+            row,
+            col,
+            mode: TableMode::Edit,
+        });
+    }
+
+    pub fn table_move(&mut self, drow: i32, dcol: i32, cx: &mut Context<Self>) {
+        let Some(mut nav) = self.table_nav.clone() else {
+            return;
+        };
+        let Some(grid) = self.table_grid(nav.table_start) else {
+            return;
+        };
+        let data_rows: Vec<usize> = grid
+            .rows
+            .iter()
+            .filter(|r| !r.rule)
+            .map(|r| r.addr_row)
+            .collect();
+        if data_rows.is_empty() {
+            return;
+        }
+        let cur_idx = data_rows.iter().position(|r| *r == nav.row).unwrap_or(0);
+        let mut idx = (cur_idx as i32 + drow).clamp(0, data_rows.len() as i32 - 1) as usize;
+        let mut col = (nav.col as i32 + dcol).clamp(0, grid.cols.saturating_sub(1) as i32) as usize;
+        if drow > 0 && idx == data_rows.len() - 1 && cur_idx == idx {
+            // RET/Down past the last row: add a new row (handled by caller
+            // via table_next_row semantics in RET; arrows just stop).
+            let _ = &mut idx;
+            let _ = &mut col;
+            return;
+        }
+        nav.row = data_rows[idx];
+        nav.col = col;
+        nav.mode = TableMode::Nav;
+        self.table_nav = Some(nav);
+        cx.notify();
+    }
+
+    /// TAB (next cell) / RET (next row, same column) from Nav mode.
+    pub fn table_tab(&mut self, cx: &mut Context<Self>) {
+        self.sync_table_nav_from_caret();
+        let Some(nav) = self.table_nav.clone() else {
+            return;
+        };
+        let Some(grid) = self.table_grid(nav.table_start) else {
+            return;
+        };
+        if nav.col + 1 < grid.cols {
+            self.table_move(0, 1, cx);
+        } else {
+            // Wrap to next row first column; create row handled by RET path.
+            self.table_move(1, -(nav.col as i32), cx);
+        }
+    }
+
+    pub fn table_ret(&mut self, cx: &mut Context<Self>) {
+        self.sync_table_nav_from_caret();
+        let Some(nav) = self.table_nav.clone() else {
+            return;
+        };
+        let Some(grid) = self.table_grid(nav.table_start) else {
+            return;
+        };
+        let data_rows: Vec<usize> = grid
+            .rows
+            .iter()
+            .filter(|r| !r.rule)
+            .map(|r| r.addr_row)
+            .collect();
+        let cur_idx = data_rows.iter().position(|r| *r == nav.row).unwrap_or(0);
+        if cur_idx + 1 < data_rows.len() {
+            self.table_move(1, 0, cx);
+        } else {
+            // Create a new row below and move into it.
+            let empty: Vec<String> = vec![String::new(); grid.cols];
+            match orgpaper_core::table::insert_row(
+                &self.buffer.text,
+                &self.core_cfg,
+                nav.table_start,
+                Some(nav.row),
+                empty,
+            ) {
+                Ok(e) => {
+                    self.apply_edited(e, cx);
+                    self.table_nav = Some(TableNav {
+                        table_start: nav.table_start,
+                        row: nav.row + 1,
+                        col: nav.col,
+                        mode: TableMode::Nav,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    pub fn table_exit(&mut self, cx: &mut Context<Self>) {
+        if let Some(nav) = &self.table_nav {
+            if nav.mode == TableMode::Edit {
+                // Commit: align the table.
+                if let Ok(e) = orgpaper_core::table::align_table(
+                    &self.buffer.text,
+                    &self.core_cfg,
+                    nav.table_start,
+                ) {
+                    self.apply_edited(e, cx);
+                }
+            }
+        }
+        self.table_nav = None;
+        cx.notify();
+    }
+
+    // -- mouse ----------------------------------------------------------------------
+
+    fn offset_for_point(&self, pos: Point<Pixels>, window: &mut Window) -> Option<usize> {
+        let cache = self.last_layout.as_ref()?;
+        let cx_rel = f32::from(pos.x) - f32::from(cache.bounds.left()) - cache.content_x;
+        let cy = f32::from(pos.y) - f32::from(cache.bounds.top()) + self.scroll_y;
+        // Above the first line: buffer start (not end!).
+        if let Some(first_top) = cache.y_tops.first() {
+            if cy < *first_top {
+                return Some(0);
+            }
+        }
+        // Find entry by y.
+        for (ei, entry) in cache.entries.iter().enumerate() {
+            let top = cache.y_tops[ei];
+            let h = entry.height(28.0);
+            if cy >= top && cy < top + h {
+                return match entry {
+                    LayoutEntry::Text(t) => {
+                        let y_in_line = cy - top;
+                        let disp = t.disp_for_position(cx_rel, y_in_line);
+                        Some(crate::buffer::clamp_boundary(
+                            &self.buffer.text,
+                            t.disp_to_src[disp.min(t.disp_to_src.len() - 1)],
+                        ))
+                    }
+                    LayoutEntry::Table(tv) => {
+                        let col = tv
+                            .col_x
+                            .iter()
+                            .rposition(|x| cx_rel >= *x)
+                            .unwrap_or(0)
+                            .min(tv.col_widths.len().saturating_sub(1));
+                        let grid_row_y = cy - top;
+                        let mut acc = 0.0f32;
+                        for (ri, row) in tv.grid.rows.iter().enumerate() {
+                            let rh = if row.rule { 12.0 } else { 30.0 };
+                            if grid_row_y >= acc && grid_row_y < acc + rh {
+                                if row.rule {
+                                    // Click on a rule row: land in the
+                                    // nearest data cell, never on a pipe.
+                                    let target =
+                                        tv.grid.rows.iter().skip(ri + 1).find(|r| !r.rule).or_else(
+                                            || tv.grid.rows.iter().take(ri).rev().find(|r| !r.rule),
+                                        );
+                                    if let Some(trow) = target {
+                                        if let Some(ranges) = tv
+                                            .cell_ranges
+                                            .get(trow.addr_row)
+                                            .and_then(|v| v.as_ref())
+                                        {
+                                            if let Some((rs, _)) =
+                                                ranges.get(col.min(ranges.len().saturating_sub(1)))
+                                            {
+                                                return Some(crate::buffer::clamp_boundary(
+                                                    &self.buffer.text,
+                                                    *rs,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    return Some(row.range.0);
+                                }
+                                let raw_range = tv
+                                    .cell_ranges
+                                    .get(row.addr_row)
+                                    .and_then(|v| v.as_ref())
+                                    .and_then(|ranges| {
+                                        ranges.get(col.min(ranges.len().saturating_sub(1)))
+                                    })
+                                    .copied();
+                                if let Some((rs, re)) = raw_range {
+                                    let raw = &self.buffer.text[rs..re];
+                                    let run = TextRun {
+                                        len: raw.len(),
+                                        font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+                                        color: self.theme.ink,
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    let shaped = window.text_system().shape_line(
+                                        SharedString::from(raw.to_string()),
+                                        px(14.5),
+                                        &[run],
+                                        None,
+                                    );
+                                    let local_x = (cx_rel - tv.col_x[col] - 8.0).max(0.0);
+                                    let local = shaped.closest_index_for_x(px(local_x));
+                                    return Some(crate::buffer::clamp_boundary(
+                                        &self.buffer.text,
+                                        rs + local.min(re - rs),
+                                    ));
+                                }
+                                return Some(row.range.0);
+                            }
+                            acc += rh;
+                        }
+                        // Below the last row: end of the last data cell.
+                        tv.grid
+                            .rows
+                            .iter()
+                            .rev()
+                            .find(|r| !r.rule)
+                            .and_then(|r| {
+                                tv.cell_ranges
+                                    .get(r.addr_row)
+                                    .and_then(|v| v.as_ref())
+                                    .and_then(|ranges| ranges.last())
+                            })
+                            .map(|(_, re)| crate::buffer::clamp_boundary(&self.buffer.text, *re))
+                            .or_else(|| Some(tv.grid.rows.first().map(|r| r.range.0).unwrap_or(0)))
+                    }
+                    LayoutEntry::Image { src_line_start, .. } => Some(*src_line_start),
+                };
+            }
+        }
+        // Below the end: end of buffer.
+        Some(self.buffer.text.len())
+    }
+
+    fn widget_at(&self, pos: Point<Pixels>) -> Option<WidgetKind> {
+        let cache = self.last_layout.as_ref()?;
+        let cx_rel = f32::from(pos.x) - f32::from(cache.bounds.left()) - cache.content_x;
+        let cy = f32::from(pos.y) - f32::from(cache.bounds.top()) + self.scroll_y;
+        for w in &cache.widgets {
+            if cx_rel >= w.x && cx_rel < w.x + w.w && cy >= w.y && cy < w.y + w.h {
+                return Some(w.kind.clone());
+            }
+        }
+        None
+    }
+
+    fn cell_at(&self, pos: Point<Pixels>) -> Option<CellHit> {
+        let cache = self.last_layout.as_ref()?;
+        let cx_rel = f32::from(pos.x) - f32::from(cache.bounds.left()) - cache.content_x;
+        let cy = f32::from(pos.y) - f32::from(cache.bounds.top()) + self.scroll_y;
+        for c in &cache.cells {
+            if cx_rel >= c.x && cx_rel < c.x + c.w && cy >= c.y && cy < c.y + c.h {
+                return Some(CellHit {
+                    table_start: c.table_start,
+                    addr_row: c.addr_row,
+                    col: c.col,
+                    x: c.x,
+                    y: c.y,
+                    w: c.w,
+                    h: c.h,
+                    cell_src_start: c.cell_src_start,
+                    cell_src_end: c.cell_src_end,
+                });
+            }
+        }
+        None
+    }
+
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        window.request_virtual_keyboard();
+        if !ev.modifiers.shift {
+            self.mark_mode = false;
+        }
+        if let Some(widget) = self.widget_at(ev.position) {
+            self.widget_action(&widget, ev.modifiers.shift, cx);
+            return;
+        }
+        // Table outer-edge / separator hover zones act on click.
+        if let Some((ts, hover)) = self.table_hover_at(ev.position) {
+            self.table_edge_action(ts, hover, cx);
+            return;
+        }
+        if let Some(cell) = self.cell_at(ev.position) {
+            // Single click enters the cell (Word-like): select + edit
+            // with the caret at the click position. Dragging then
+            // extends the selection (also out of the table); Shift+
+            // click extends from the existing anchor.
+            self.table_nav = Some(TableNav {
+                table_start: cell.table_start,
+                row: cell.addr_row,
+                col: cell.col,
+                mode: TableMode::Edit,
+            });
+            if let Some(off) = self.offset_for_point(ev.position, window) {
+                if ev.modifiers.shift {
+                    self.buffer.head = off;
+                } else {
+                    self.buffer.collapse(off);
+                }
+                self.selecting = true;
+                self.last_click = None;
+            }
+            cx.notify();
+            return;
+        }
+        // Clicking just below a table that ends the buffer creates
+        // the line after the table and puts the caret there.
+        if self.table_below_click(ev.position, cx) {
+            return;
+        }
+        if self.table_nav.as_ref().map(|n| n.mode) == Some(TableMode::Edit) {
+            self.table_exit(cx);
+        }
+        self.table_nav = None;
+        let Some(off) = self.offset_for_point(ev.position, window) else {
+            return;
+        };
+        if !ev.modifiers.shift {
+            let now = Instant::now();
+            let clicks = match self.last_click {
+                Some((t, last_off, count))
+                    if now.duration_since(t) < Duration::from_millis(450) && last_off == off =>
+                {
+                    (count + 1).min(3)
+                }
+                _ => 1,
+            };
+            self.last_click = Some((now, off, clicks));
+            if clicks == 2 {
+                let (ws, we) = word_range_at(&self.buffer.text, off);
+                self.buffer.anchor = ws;
+                self.buffer.head = we;
+                self.selecting = false;
+                cx.notify();
+                return;
+            }
+            if clicks == 3 {
+                let (ls, le) = line_range_at(&self.buffer.text, off);
+                self.buffer.anchor = ls;
+                self.buffer.head = le;
+                self.selecting = false;
+                cx.notify();
+                return;
+            }
+        }
+        if ev.modifiers.shift {
+            self.buffer.head = off;
+        } else {
+            self.buffer.collapse(off);
+        }
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting {
+            // Track table edge hover (insert affordances).
+            let hover = self.table_hover_at(ev.position);
+            if hover != self.hover_table {
+                self.hover_table = hover;
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(off) = self.offset_for_point(ev.position, window) {
+            self.buffer.head = off;
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        self.selecting = false;
+        cx.notify();
+    }
+
+    fn on_mouse_down_right(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if let Some(off) = self.offset_for_point(ev.position, window) {
+            let (a, b) = self.buffer.selection_range();
+            if !(a <= off && off <= b && a != b) {
+                self.buffer.collapse(off);
+            }
+        }
+        if let Some(target) = self.context_menu_target.clone() {
+            let buffer_id = self.buffer.id;
+            let pos = ev.position;
+            // Deferred: we are inside this editor's own update (listener);
+            // GPUI panics on read/update of another entity that reads us
+            // back reentrantly. Run after the current effect cycle.
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |ws, cx| {
+                    ws.open_editor_context_menu(pos, buffer_id, cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_copy(&EditorCopy, window, cx);
+    }
+
+    pub fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_cut(&EditorCut, window, cx);
+    }
+
+    pub fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_paste(&EditorPaste, window, cx);
+    }
+
+    pub fn apply_core_edited(&mut self, edited: orgpaper_core::ops::Edited, cx: &mut Context<Self>) {
+        self.apply_edited(edited, cx);
+    }
+
+    /// `(table_start, row_index)` of the table around the caret, if any.
+    /// (table_start, addr_row, col, raw_range) of the cell containing
+    /// the caret, if any.
+    pub fn table_cell_at_caret(&mut self) -> Option<(usize, usize, usize, (usize, usize))> {
+        self.ensure_decorations();
+        let doc = self.document.as_ref()?;
+        let caret = self.buffer.cursor();
+        for table in doc.tables() {
+            let Some(cell) = table.cell_at(orgcst::TextSize::from(caret as u32)) else {
+                continue;
+            };
+            let r = cell.content_range();
+            let raw = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
+            if caret < raw.0 || caret > raw.1 {
+                continue;
+            }
+            // orgcst clamps cell_at at EOF to the last cell; require
+            // the caret to be on that cell's source line so the line
+            // below the table isn't mistaken for inside it.
+            let addr = cell.address();
+            if let Some(row) = table.rows().nth(addr.row()) {
+                let row_start = u32::from(row.range().start()) as usize;
+                let line_end = self.buffer.text[row_start..]
+                    .find('\n')
+                    .map(|i| row_start + i)
+                    .unwrap_or(self.buffer.text.len());
+                if caret < row_start || caret > line_end {
+                    continue;
+                }
+            }
+            let start = table
+                .rows()
+                .next()
+                .map(|row| u32::from(row.range().start()) as usize)
+                .unwrap_or(0);
+            return Some((start, addr.row(), addr.col(), raw));
+        }
+        None
+    }
+
+    fn table_data_rows(&self, table_start: usize) -> Vec<(usize, usize)> {
+        match self.table_grid(table_start) {
+            Some(grid) => grid
+                .rows
+                .iter()
+                .filter(|r| !r.rule)
+                .map(|r| (r.addr_row, r.cells.len()))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    fn table_cell_raw(
+        &mut self,
+        table_start: usize,
+        addr_row: usize,
+        col: usize,
+    ) -> Option<(usize, usize)> {
+        self.ensure_decorations();
+        let doc = self.document.as_ref()?;
+        let table = doc.tables().find(|t| {
+            t.rows()
+                .next()
+                .map(|r| u32::from(r.range().start()) as usize == table_start)
+                .unwrap_or(false)
+        })?;
+        let cell = table.rows().nth(addr_row)?.cells().nth(col)?;
+        let r = cell.content_range();
+        Some((u32::from(r.start()) as usize, u32::from(r.end()) as usize))
+    }
+
+    /// Every data cell of a table as `(addr_row, col, raw_range)`.
+    /// `addr_row` counts rule rows too (the grid's all-rows index).
+    fn table_all_cells(&mut self, table_start: usize) -> Vec<(usize, usize, (usize, usize))> {
+        self.ensure_decorations();
+        let Some(doc) = self.document.clone() else {
+            return Vec::new();
+        };
+        let Some(table) = doc.tables().find(|t| {
+            t.rows()
+                .next()
+                .map(|r| u32::from(r.range().start()) as usize == table_start)
+                .unwrap_or(false)
+        }) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (addr_row, row) in table.rows().enumerate() {
+            if row.is_rule() {
+                continue;
+            }
+            for (col, cell) in row.cells().enumerate() {
+                let r = cell.content_range();
+                out.push((
+                    addr_row,
+                    col,
+                    (u32::from(r.start()) as usize, u32::from(r.end()) as usize),
+                ));
+            }
+        }
+        out
+    }
+
+    /// `(first_row_start, last_row_end_excl_newline)` for a table.
+    fn table_bounds(&mut self, table_start: usize) -> Option<(usize, usize)> {
+        self.ensure_decorations();
+        let doc = self.document.clone()?;
+        let table = doc.tables().find(|t| {
+            t.rows()
+                .next()
+                .map(|r| u32::from(orgcst::AstNode::range(&r).start()) as usize == table_start)
+                .unwrap_or(false)
+        })?;
+        let last_start = table
+            .rows()
+            .last()
+            .map(|r| u32::from(orgcst::AstNode::range(&r).start()) as usize)?;
+        let text = &self.buffer.text;
+        let last_end = text[last_start..]
+            .find('\n')
+            .map(|i| last_start + i)
+            .unwrap_or(text.len());
+        Some((table_start, last_end))
+    }
+
+    fn set_table_edit_caret(
+        &mut self,
+        table_start: usize,
+        row: usize,
+        col: usize,
+        offset: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.buffer.collapse(crate::buffer::clamp_boundary(
+            &self.buffer.text.clone(),
+            offset,
+        ));
+        self.table_nav = Some(TableNav {
+            table_start,
+            row,
+            col,
+            mode: TableMode::Edit,
+        });
+        cx.notify();
+    }
+
+    /// Horizontal arrow handling at table edges (preview widget only):
+    /// stepping left/right from just outside the widget — or from a
+    /// raw pipe/space offset inside it — lands in the nearest cell
+    /// instead of traversing invisible punctuation. Returns `true`
+    /// when the keystroke was consumed.
+    fn enter_table_step(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        if self.source_mode {
+            return false;
+        }
+        self.ensure_decorations();
+        let caret = self.buffer.cursor();
+        let text = self.buffer.text.clone();
+        let doc = match self.document.clone() {
+            Some(d) => d,
+            None => return false,
+        };
+        // Candidate tables: caret inside the table's line span, or on
+        // the line directly above (forward) / below (backward).
+        for table in doc.tables() {
+            let Some(first_row) = table.rows().next() else {
+                continue;
+            };
+            let tstart = u32::from(orgcst::AstNode::range(&first_row).start()) as usize;
+            let Some(last_row) = table.rows().last() else {
+                continue;
+            };
+            let last_start = u32::from(orgcst::AstNode::range(&last_row).start()) as usize;
+            let last_end = text[last_start..]
+                .find('\n')
+                .map(|i| last_start + i)
+                .unwrap_or(text.len());
+            let inside = caret >= tstart && caret <= last_end;
+            let above = forward
+                && caret + 1 < text.len()
+                && text.as_bytes().get(caret) == Some(&b'\n')
+                && tstart == caret + 1;
+            let below = !forward
+                && caret > 0
+                && text.as_bytes().get(caret - 1) == Some(&b'\n')
+                && last_end + 1 == caret;
+            if !inside && !above && !below {
+                continue;
+            }
+            let cells = self.table_all_cells(tstart);
+            if cells.is_empty() {
+                return false;
+            }
+            if forward {
+                // First cell boundary at or after the caret.
+                if let Some((row, col, (rs, _))) =
+                    cells.iter().find(|(_, _, (rs, _))| *rs >= caret).copied()
+                {
+                    // Already inside a cell: let the normal handler run.
+                    if cells
+                        .iter()
+                        .any(|(_, _, (rs, re))| caret >= *rs && caret <= *re)
+                    {
+                        return false;
+                    }
+                    self.set_table_edit_caret(tstart, row, col, rs, cx);
+                    return true;
+                }
+                if inside {
+                    // Past the last cell: exit to the next line start.
+                    let off = text[caret..]
+                        .find('\n')
+                        .map(|i| caret + i + 1)
+                        .unwrap_or(text.len());
+                    self.table_nav = None;
+                    self.buffer.collapse(off);
+                    cx.notify();
+                    return true;
+                }
+                return false;
+            } else {
+                if let Some((row, col, (_, re))) = cells
+                    .iter()
+                    .rev()
+                    .find(|(_, _, (_, re))| *re <= caret)
+                    .copied()
+                {
+                    if cells
+                        .iter()
+                        .any(|(_, _, (rs, re))| caret >= *rs && caret <= *re)
+                    {
+                        return false;
+                    }
+                    self.set_table_edit_caret(tstart, row, col, re, cx);
+                    return true;
+                }
+                if inside {
+                    // Before the first cell: exit to the previous line end.
+                    let off = if tstart > 0 && text.as_bytes()[tstart - 1] == b'\n' {
+                        tstart - 1
+                    } else {
+                        tstart
+                    };
+                    self.table_nav = None;
+                    self.buffer.collapse(off);
+                    cx.notify();
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Previous/next (addr_row, col) in table reading order.
+    fn table_neighbor(
+        &self,
+        table_start: usize,
+        row: usize,
+        col: usize,
+        forward: bool,
+    ) -> Option<(usize, usize)> {
+        let rows = self.table_data_rows(table_start);
+        let idx = rows.iter().position(|(r, _)| *r == row)?;
+        let cols = rows[idx].1;
+        if forward {
+            if col + 1 < cols {
+                Some((row, col + 1))
+            } else {
+                rows.get(idx + 1).map(|(r, _)| (*r, 0))
+            }
+        } else if col > 0 {
+            Some((row, col - 1))
+        } else {
+            rows.get(idx.wrapping_sub(1))
+                .filter(|_| idx > 0)
+                .map(|(r, c)| (*r, c.saturating_sub(1)))
+        }
+    }
+
+    /// Obsidian-style: typing while a cell is merely selected (Nav)
+    /// replaces the cell's contents and enters editing.
+    fn typing_in_nav_replaces_cell(&mut self, new_text: &str) -> bool {
+        let Some(nav) = self.table_nav.clone() else {
+            return false;
+        };
+        if nav.mode != TableMode::Nav || new_text.is_empty() || new_text == "\n" {
+            return false;
+        }
+        let Some((rs, re)) = self.table_cell_raw(nav.table_start, nav.row, nav.col) else {
+            return false;
+        };
+        self.buffer.replace_range(rs, re, new_text, Group::New);
+        self.table_nav = Some(TableNav {
+            mode: TableMode::Edit,
+            ..nav
+        });
+        true
+    }
+
+    /// Shift+Tab: previous cell (wrapping to the previous row).
+    pub fn table_tab_prev(&mut self, cx: &mut Context<Self>) {
+        self.sync_table_nav_from_caret();
+        let Some(nav) = self.table_nav.clone() else {
+            return;
+        };
+        let Some((prow, pcol)) = self.table_neighbor(nav.table_start, nav.row, nav.col, false)
+        else {
+            return;
+        };
+        self.table_nav = Some(TableNav {
+            table_start: nav.table_start,
+            row: prow,
+            col: pcol,
+            mode: TableMode::Edit,
+        });
+        if let Some((rs, _)) = self.table_cell_raw(nav.table_start, prow, pcol) {
+            self.buffer.collapse(rs);
+        }
+        cx.notify();
+    }
+
+    pub fn table_at_caret(&mut self) -> Option<(usize, usize)> {
+        self.ensure_decorations();
+        let doc = self.document.as_ref()?;
+        let caret = self.buffer.cursor();
+        for table in doc.tables() {
+            let ts = {
+                let r = table.range();
+                u32::from(r.start()) as usize
+            };
+            // In-table means on an actual grid-row line: the orgcst
+            // table range also spans trailing blank lines, and a
+            // caret there is NOT in the table (RET must make a plain
+            // newline, not a table row).
+            let start = table
+                .rows()
+                .next()
+                .map(|r| u32::from(r.range().start()) as usize)
+                .unwrap_or(ts);
+            let mut row_idx = 0usize;
+            for row in table.rows() {
+                let r = row.range();
+                let row_start = u32::from(r.start()) as usize;
+                let line_end = self.buffer.text[row_start..]
+                    .find('\n')
+                    .map(|i| row_start + i)
+                    .unwrap_or(self.buffer.text.len());
+                if caret >= row_start && caret <= line_end {
+                    return Some((start, row_idx));
+                }
+                row_idx += 1;
+            }
+        }
+        None
+    }
+
+    fn on_scroll(&mut self, ev: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        // Precise deltas (trackpad) follow the platform's natural
+        // scrolling convention via the platform sign (macOS reads
+        // the system preference; Linux/libinput is already
+        // positive-down). Wheel lines (mouse) are normalized by
+        // the platform wheel sign: traditional direction on Linux
+        // (GPUI's Linux axis sign is opposite to macOS's), and on
+        // macOS left as GPUI delivers them.
+        let dy = match ev.delta {
+            ScrollDelta::Pixels(p) => f32::from(p.y) * self.service.scroll_delta_sign(),
+            ScrollDelta::Lines(p) => f32::from(p.y) * 40.0 * self.service.scroll_wheel_sign(),
+        };
+        self.scroll_y = (self.scroll_y + dy).max(0.0);
+        cx.notify();
+    }
+
+    // -- line building --------------------------------------------------------------
+
+    fn font_size_for(&self, line: &LineDeco) -> (f32, f32) {
+        match line.block {
+            BlockClass::Heading { level, .. } => {
+                let s = match level {
+                    1 => 26.0,
+                    2 => 21.0,
+                    3 => 18.0,
+                    4 => 16.5,
+                    _ => 16.0,
+                };
+                (s, s * 1.35)
+            }
+            BlockClass::SrcBody
+            | BlockClass::DrawerBody
+            | BlockClass::DrawerHeader
+            | BlockClass::SrcHeader => (13.5, 20.0),
+            BlockClass::Keyword => (13.5, 20.0),
+            BlockClass::Planning { .. } => (15.0, 22.0),
+            BlockClass::HorizontalRule => (13.0, 18.0),
+            _ => (16.0, 24.0),
+        }
+    }
+
+    fn run_style(
+        &self,
+        style: RunStyle,
+        block: BlockClass,
+    ) -> (gpui::Font, Hsla, Option<Hsla>, Option<UnderlineStyle>, bool) {
+        let t = &self.theme;
+        // Source mode renders everything in the monospace font.
+        let mono = self.source_mode
+            || matches!(
+                style,
+                RunStyle::Mono
+                    | RunStyle::MonoMuted
+                    | RunStyle::MonoString
+                    | RunStyle::MonoComment
+                    | RunStyle::MonoNumber
+                    | RunStyle::MonoKeyword
+                    | RunStyle::Code
+            ) || matches!(block, BlockClass::SrcBody | BlockClass::DrawerBody);
+        let base_font = if mono {
+            mono_font(FontWeight::NORMAL)
+        } else {
+            match style {
+                RunStyle::Heading(_) | RunStyle::Bold => {
+                    font(crate::theme::DOC_FONT, FontWeight::BOLD)
+                }
+                _ => font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+            }
+        };
+        let italic = matches!(style, RunStyle::Italic);
+        let mut f = base_font;
+        if italic {
+            f.style = gpui::FontStyle::Italic;
+        }
+        let (color, bg, underline, strike) = match style {
+            RunStyle::Body | RunStyle::Heading(_) => (t.ink, None, None, false),
+            RunStyle::Bold => (t.ink, None, None, false),
+            RunStyle::Italic => (t.ink, None, None, false),
+            RunStyle::Underline => (
+                t.ink,
+                None,
+                Some(UnderlineStyle {
+                    color: None,
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                false,
+            ),
+            RunStyle::Strike => (t.ink, None, None, true),
+            RunStyle::Muted | RunStyle::SrcHeader => (t.muted, None, None, false),
+            RunStyle::Faint => (t.faint, None, None, false),
+            RunStyle::Mono => (t.ink, Some(t.code_bg), None, false),
+            RunStyle::MonoMuted => (t.muted, Some(t.code_bg), None, false),
+            RunStyle::MonoString => (t.accent, Some(t.code_bg), None, false),
+            RunStyle::MonoComment => (t.faint, Some(t.code_bg), None, false),
+            RunStyle::MonoNumber => (t.accent, Some(t.code_bg), None, false),
+            RunStyle::MonoKeyword => (t.todo_active, Some(t.code_bg), None, false),
+            RunStyle::Code => (t.ink, Some(t.code_bg), None, false),
+            RunStyle::TodoActive => (t.accent_contrast, Some(t.accent), None, false),
+            RunStyle::TodoDone => (t.accent_contrast, Some(t.todo_done), None, false),
+            RunStyle::PriorityChip | RunStyle::PlanningChip | RunStyle::TimestampChip => {
+                (t.accent, Some(t.chip_bg), None, false)
+            }
+            RunStyle::TagChip | RunStyle::CookieChip => (t.ink, Some(t.chip_bg), None, false),
+            RunStyle::LinkText => (
+                t.accent,
+                None,
+                Some(UnderlineStyle {
+                    color: Some(t.accent),
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                false,
+            ),
+            RunStyle::LinkPathRaw => (t.muted, None, None, false),
+            RunStyle::Checkbox => (t.accent, Some(t.chip_bg), None, false),
+        };
+        (f, color, bg, underline, strike)
+    }
+
+    fn build_text_visual(
+        &mut self,
+        line_idx: usize,
+        line: &LineDeco,
+        window: &mut Window,
+        content_w: f32,
+    ) -> Rc<TextVisual> {
+        let cache_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.buffer.text[line.src_start..line.src_end].hash(&mut h);
+            let text_hash = h.finish();
+            // The cache key must capture the *per-element* reveal state,
+            // not just "caret somewhere on this line": moving the caret
+            // from the title onto the TODO keyword (or a tag) changes the
+            // segment display strings while the old bool stayed `true`,
+            // so stale chip visuals were reused indefinitely.
+            let mut sh = std::collections::hash_map::DefaultHasher::new();
+            line.src_start.hash(&mut sh);
+            line.src_end.hash(&mut sh);
+            line.block.hash(&mut sh);
+            for seg in &line.segs {
+                seg.src_start.hash(&mut sh);
+                seg.src_end.hash(&mut sh);
+                seg.display.hash(&mut sh);
+                seg.style.hash(&mut sh);
+                seg.widget.hash(&mut sh);
+            }
+            self.buffer.cursor().hash(&mut sh);
+            let (sel_a, sel_b) = self.buffer.selection_range();
+            sel_a.hash(&mut sh);
+            sel_b.hash(&mut sh);
+            self.source_mode.hash(&mut sh);
+            for m in &self.spell {
+                if m.start >= line.src_start && m.end <= line.src_end {
+                    m.start.hash(&mut sh);
+                    m.end.hash(&mut sh);
+                }
+            }
+            (line_idx, text_hash, sh.finish(), content_w.to_bits())
+        };
+        if let Some(v) = self.shape_cache.get(&cache_key) {
+            return v.clone();
+        }
+        let (font_size, line_height) = self.font_size_for(line);
+        // Build display text + runs + mapping from segments.
+        let mut display = String::new();
+        let mut runs: Vec<TextRun> = Vec::new();
+        let mut disp_points: Vec<(usize, usize)> = Vec::new();
+        let mut breakpoints: Vec<(usize, usize)> = Vec::new();
+        let spell_ranges: Vec<(usize, usize)> = self
+            .spell
+            .iter()
+            .filter(|m| m.start >= line.src_start && m.end <= line.src_end)
+            .map(|m| (m.start, m.end))
+            .collect();
+        for seg in &line.segs {
+            breakpoints.push((seg.src_start, display.len()));
+            let expanded = expand_tabs(&seg.display);
+            let seg_disp_start = display.len();
+            // Per-display-BYTE source mapping points (char starts);
+            // expanded to a byte-indexed table after the loop. Indexing
+            // by char ordinal instead shifts the caret right on
+            // multi-byte (e.g. Ukrainian) text.
+            for (di, _ch) in expanded.char_indices() {
+                let frac = if expanded.len() == 0 {
+                    0
+                } else {
+                    di * (seg.src_end - seg.src_start) / expanded.len().max(1)
+                };
+                disp_points.push((seg_disp_start + di, seg.src_start + frac));
+            }
+            display.push_str(&expanded);
+            if expanded.is_empty() {
+                // Zero-length runs disturb GPUI shaping (phantom offset
+                // at line start); hidden segments contribute no glyphs.
+                continue;
+            }
+            // Runs (split at spell ranges for plain body/code segments).
+            let (font, color, bg, underline, strike) = self.run_style(seg.style, line.block);
+            let spell_parts = spell_splits(seg, &spell_ranges);
+            if spell_parts.is_empty() {
+                runs.push(TextRun {
+                    len: expanded.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: bg,
+                    underline,
+                    strikethrough: if strike {
+                        Some(gpui::StrikethroughStyle {
+                            color: None,
+                            thickness: px(1.0),
+                        })
+                    } else {
+                        None
+                    },
+                });
+            } else {
+                // Byte-accurate version: spell ranges are source ranges;
+                // map proportionally through this segment.
+                let seg_src_len = (seg.src_end - seg.src_start).max(1);
+                let mut points: Vec<(usize, bool)> = vec![(seg.src_start, false)];
+                for (s, e) in &spell_ranges {
+                    let (s, e) = (*s.max(&seg.src_start), *e.min(&seg.src_end));
+                    if e > s && s >= seg.src_start && e <= seg.src_end {
+                        points.push((s, true));
+                        points.push((e, false));
+                    }
+                }
+                points.push((seg.src_end, false));
+                points.sort();
+                points.dedup();
+                for w in points.windows(2) {
+                    let (a_src, on) = w[0];
+                    let (b_src, _) = w[1];
+                    if b_src <= a_src {
+                        continue;
+                    }
+                    let a_disp =
+                        seg_disp_start + (a_src - seg.src_start) * expanded.len() / seg_src_len;
+                    let b_disp =
+                        seg_disp_start + (b_src - seg.src_start) * expanded.len() / seg_src_len;
+                    runs.push(TextRun {
+                        len: b_disp.saturating_sub(a_disp),
+                        font: font.clone(),
+                        color,
+                        background_color: bg,
+                        underline: if on {
+                            Some(UnderlineStyle {
+                                color: Some(self.theme.error),
+                                thickness: px(1.0),
+                                wavy: true,
+                            })
+                        } else {
+                            underline
+                        },
+                        strikethrough: if strike {
+                            Some(gpui::StrikethroughStyle {
+                                color: None,
+                                thickness: px(1.0),
+                            })
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+        }
+        breakpoints.push((line.src_end, display.len()));
+        disp_points.push((display.len(), line.src_end));
+        let mut disp_to_src: Vec<usize> = vec![line.src_start; display.len() + 1];
+        {
+            let mut pi = 0usize;
+            for d in 0..=display.len() {
+                while pi + 1 < disp_points.len() && disp_points[pi + 1].0 <= d {
+                    pi += 1;
+                }
+                if let Some(&(_, src)) = disp_points.get(pi) {
+                    disp_to_src[d] = src;
+                }
+            }
+            if let Some(&(_, last_src)) = disp_points.last() {
+                disp_to_src[display.len()] = last_src;
+            }
+        }
+        // Marked (IME) range underline is applied by splitting runs after
+        // the fact is complex; the marked text is painted with underline
+        // via a quad in paint instead (see EditorElement::paint).
+        let rows: Vec<Rc<VisualRow>> = if display.is_empty() {
+            Vec::new()
+        } else {
+            let full = window.text_system().shape_line(
+                SharedString::from(display.clone()),
+                px(font_size),
+                &runs,
+                None,
+            );
+            // Own soft-wrap over glyph x positions: explicit fragments
+            // make caret/selection/click math exact (GPUI WrappedLine
+            // position semantics fought us at every wrap boundary).
+            let len = display.len();
+            let x_at = |b: usize| f32::from(full.x_for_index(b));
+            let total_w = x_at(len);
+            let mut specs: Vec<(usize, usize)> = Vec::new();
+            let mut row_start = 0usize;
+            while row_start < len {
+                if total_w - x_at(row_start) <= content_w {
+                    specs.push((row_start, len));
+                    break;
+                }
+                let mut best: Option<usize> = None;
+                let mut hard: Option<usize> = None;
+                let mut prev_was_space = false;
+                for (bi, ch) in display[row_start..].char_indices() {
+                    let abs = row_start + bi + ch.len_utf8();
+                    if x_at(abs) - x_at(row_start) <= content_w {
+                        hard = Some(abs);
+                        if (ch == ' ' || ch == '-') && !prev_was_space {
+                            best = Some(abs);
+                        }
+                        prev_was_space = ch == ' ';
+                    } else {
+                        break;
+                    }
+                }
+                let brk = best.or(hard).unwrap_or_else(|| {
+                    let n = display[row_start..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    row_start + n
+                });
+                specs.push((row_start, brk));
+                row_start = brk;
+                while row_start < len && display.as_bytes()[row_start] == b' ' {
+                    row_start += 1;
+                }
+                if row_start >= len {
+                    break;
+                }
+            }
+            if specs.is_empty() {
+                specs.push((0, len));
+            }
+            let mut rows: Vec<Rc<VisualRow>> = Vec::new();
+            let mut rest: Option<gpui::ShapedLine> = Some(full);
+            let mut consumed = 0usize;
+            for (rs, re) in specs {
+                let Some(mut cur) = rest.take() else { break };
+                if rs > consumed {
+                    let (_discard, r) = cur.split_at(rs - consumed);
+                    consumed = rs;
+                    cur = r;
+                }
+                let (frag, r) = cur.split_at(re - consumed);
+                let width = f32::from(frag.width());
+                rows.push(Rc::new(VisualRow {
+                    disp_start: rs,
+                    disp_end: re,
+                    line: Rc::new(frag),
+                    width,
+                }));
+                consumed = re;
+                rest = Some(r);
+            }
+            rows
+        };
+        let caret_style = {
+            let caret = self.buffer.cursor();
+            line.segs
+                .iter()
+                .find(|seg| caret >= seg.src_start && caret <= seg.src_end)
+                .map(|seg| seg.style)
+        };
+        let height = if rows.is_empty() {
+            line_height
+        } else {
+            rows.len() as f32 * line_height
+        };
+        let visual = Rc::new(TextVisual {
+            line_idx,
+            rows,
+            line_height,
+            disp_to_src: Rc::new(disp_to_src),
+            breakpoints: Rc::new(breakpoints),
+            src_start: line.src_start,
+            src_end: line.src_end,
+            height,
+            block: line.block,
+            caret_style,
+        });
+        self.shape_cache.insert(cache_key, visual.clone());
+        visual
+    }
+
+    fn image_line_path(&self, line: &LineDeco) -> Option<PathBuf> {
+        let doc = self.document.as_ref()?;
+        let source = self
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("scratch.org"));
+        for link in doc.links() {
+            let (s, e) = {
+                let r = link.range();
+                (u32::from(r.start()) as usize, u32::from(r.end()) as usize)
+            };
+            if s >= line.src_start && e <= line.src_end {
+                // Standalone: link covers the whole trimmed line.
+                let line_text = &self.buffer.text[line.src_start..line.src_end];
+                if line_text.trim() == &self.buffer.text[s..e] {
+                    return orgpaper_core::link::image_preview_path(&source, &link);
+                }
+            }
+        }
+        None
+    }
+
+    fn table_visual(&self, table_start: usize, content_w: f32) -> Option<Rc<TableVisual>> {
+        let grid = self.table_grid(table_start)?;
+        let cols = grid.cols.max(1);
+        // Column cookies from the first separator (rule) row.
+        let mut cookies = vec![ColCookie::default(); cols];
+        if let Some(rule) = grid.rows.iter().find(|r| r.rule) {
+            let line = &self.buffer.text[rule.range.0..rule.range.1];
+            let body = line.trim().trim_start_matches('|').trim_end_matches('|');
+            for (ci, seg) in body.split('+').enumerate() {
+                if ci < cols {
+                    cookies[ci] = parse_cookie_segment(seg);
+                }
+            }
+        }
+        // Cookies may live in any cell (top cookie row, header cell,
+        // …): fill columns the separator didn't specify, first wins.
+        for row in &grid.rows {
+            if row.rule {
+                continue;
+            }
+            for (ci, cell) in row.cells.iter().enumerate() {
+                if ci < cols
+                    && cookies[ci].align.is_none()
+                    && cookies[ci].width.is_none()
+                {
+                    if let Some(tok) = find_cookie_token(cell) {
+                        cookies[ci] = parse_cookie_segment(&tok);
+                    }
+                }
+            }
+        }
+        // Effective alignment: cookie wins; otherwise numeric-majority
+        // columns right-align (org-table-align rule).
+        let mut aligns = Vec::with_capacity(cols);
+        for c in 0..cols {
+            if let Some(a) = cookies[c].align {
+                aligns.push(a);
+                continue;
+            }
+            let mut numeric = 0usize;
+            let mut nonempty = 0usize;
+            // Header row (first data row when a rule follows) doesn't
+            // vote on numeric alignment (mirrors org-table-align).
+            let header_addr = grid
+                .rows
+                .iter()
+                .position(|r| !r.rule)
+                .filter(|&i| grid.rows.get(i + 1).map(|r| r.rule).unwrap_or(false))
+                .map(|i| grid.rows[i].addr_row);
+            for row in &grid.rows {
+                if row.rule || Some(row.addr_row) == header_addr {
+                    continue;
+                }
+                if let Some(v) = row.cells.get(c) {
+                    let t = v.trim().trim_end_matches('%');
+                    if !t.is_empty() {
+                        nonempty += 1;
+                        if t.replace(',', "").parse::<f64>().is_ok() {
+                            numeric += 1;
+                        }
+                    }
+                }
+            }
+            aligns.push(if nonempty > 0 && numeric * 2 >= nonempty {
+                ColAlign::Right
+            } else {
+                ColAlign::Left
+            });
+        }
+        // Desired widths in px: a width cookie fixes its column at
+        // N chars (the vertical line lands there); other columns
+        // wish for their widest cell and share the leftover space.
+        const CHAR_W: f32 = 8.2;
+        let mut desired = vec![48.0f32; cols];
+        for c in 0..cols {
+            if let Some(n) = cookies[c].width {
+                desired[c] = (n as f32) * CHAR_W + 16.0;
+                continue;
+            }
+            let mut w = 8.0f32;
+            for row in &grid.rows {
+                if let Some(cell) = row.cells.get(c) {
+                    w = w.max(
+                        UnicodeWidthStr::width(strip_cookie_tokens(cell).as_str()) as f32,
+                    );
+                }
+            }
+            desired[c] = (w * CHAR_W + 16.0).max(48.0);
+        }
+        // Row heights: wrapped cookie-capped cells grow the row.
+        let row_heights: Vec<f32> = grid
+            .rows
+            .iter()
+            .map(|row| {
+                if row.rule {
+                    12.0
+                } else {
+                    let mut lines = 1usize;
+                    for (ci, cell) in row.cells.iter().enumerate() {
+                        if let Some(n) = cookies.get(ci).and_then(|k| k.width) {
+                            lines =
+                                lines.max(wrap_cell_text(&strip_cookie_tokens(cell), n).len());
+                        }
+                    }
+                    (lines as f32 * 19.0 + 11.0).max(30.0)
+                }
+            })
+            .collect();
+        let available = content_w.max(cols as f32 * 48.0);
+        let total_desired: f32 = desired.iter().sum();
+        let cookie_sum: f32 = (0..cols)
+            .filter(|&c| cookies[c].width.is_some())
+            .map(|c| desired[c])
+            .sum();
+        let flex_sum: f32 = (0..cols)
+            .filter(|&c| cookies[c].width.is_none())
+            .map(|c| desired[c])
+            .sum();
+        let mut col_widths = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let cw = if total_desired <= available {
+                if cookies[c].width.is_some() {
+                    desired[c]
+                } else if flex_sum > 0.0 {
+                    (available - cookie_sum) * desired[c] / flex_sum
+                } else {
+                    desired[c]
+                }
+            } else {
+                desired[c] * available / total_desired
+            };
+            col_widths.push(cw.max(48.0));
+        }
+        let mut col_x = Vec::with_capacity(cols);
+        let mut acc = 0.0f32;
+        for cw in &col_widths {
+            col_x.push(acc);
+            acc += cw;
+        }
+        let cell_ranges: Vec<Option<Vec<(usize, usize)>>> = {
+            let doc = self.document.as_ref()?;
+            let table = doc.tables().find(|t| {
+                t.rows()
+                    .next()
+                    .map(|r| u32::from(orgcst::AstNode::range(&r).start()) as usize == table_start)
+                    .unwrap_or(false)
+            })?;
+            table
+                .rows()
+                .map(|row| {
+                    if row.is_rule() {
+                        None
+                    } else {
+                        Some(
+                            row.cells()
+                                .map(|c| {
+                                    let r = c.content_range();
+                                    (u32::from(r.start()) as usize, u32::from(r.end()) as usize)
+                                })
+                                .collect(),
+                        )
+                    }
+                })
+                .collect()
+        };
+        Some(Rc::new(TableVisual {
+            table_start,
+            grid,
+            cell_ranges,
+            col_widths,
+            col_x,
+            cookies,
+            aligns,
+            row_heights,
+        }))
+    }
+}
+
+fn expand_tabs(s: &str) -> String {
+    if s.contains('\t') {
+        s.replace('\t', "    ")
+    } else {
+        s.to_string()
+    }
+}
+
+/// How long after the last edit the word under the caret stays
+/// unflagged, so a word is only underlined once its input looks
+/// finished (pause, space, or caret moved away).
+const SPELL_QUIET: Duration = Duration::from_millis(600);
+
+/// Misspellings to display: while the typing quiet period runs,
+/// the one containing the caret (start..=end — caret at the word
+/// end means its last letter was just typed) is hidden.
+fn spell_visible(spell: Vec<Misspelling>, caret: usize, quiet: bool) -> Vec<Misspelling> {
+    if !quiet {
+        return spell;
+    }
+    spell
+        .into_iter()
+        .filter(|m| !(m.start <= caret && caret <= m.end))
+        .collect()
+}
+
+fn spell_splits(seg: &Seg, ranges: &[(usize, usize)]) -> Vec<(usize, usize, bool)> {
+    // Overlapping source ranges for this segment, clamped to it.
+    // Non-empty means the caller must take the byte-accurate
+    // run-splitting path (which paints misspellings with a wavy
+    // underline); the per-piece flags are informational there.
+    ranges
+        .iter()
+        .filter(|&&(s, e)| e > seg.src_start && s < seg.src_end)
+        .map(|&(s, e)| (s.max(seg.src_start), e.min(seg.src_end), true))
+        .collect()
+}
+
+fn src_to_disp(t: &TextVisual, offset: usize) -> usize {
+    // Find segment breakpoint at or before offset, interpolate to next.
+    let bp = &t.breakpoints;
+    if bp.is_empty() {
+        return 0;
+    }
+    let mut idx = 0;
+    for (i, (s, _)) in bp.iter().enumerate() {
+        if *s <= offset {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    let (s0, d0) = bp[idx];
+    if idx + 1 >= bp.len() {
+        return d0 + (offset - s0).min(t.disp_to_src.len());
+    }
+    let (s1, d1) = bp[idx + 1];
+    if s1 == s0 {
+        return d0;
+    }
+    let frac = (offset - s0) as f64 / (s1 - s0) as f64;
+    d0 + ((d1 - d0) as f64 * frac) as usize
+}
+
+/// Parsed plain-list item on the caret's line (Org `org-return` input).
+#[derive(Debug, Clone)]
+pub struct ListInfo {
+    pub line_start: usize,
+    pub indent: String,
+    /// Byte column (within the line) where item text starts.
+    pub text_col: usize,
+    pub checkbox: bool,
+    pub content_empty: bool,
+    numbered: Option<(u64, String)>,
+    bullet: Option<char>,
+}
+
+impl ListInfo {
+    fn next_item_prefix(&self) -> String {
+        let marker = match (&self.numbered, self.bullet) {
+            (Some((n, term)), _) => format!("{}{} ", n + 1, term),
+            (_, Some(b)) => format!("{b} "),
+            _ => String::new(),
+        };
+        let checkbox = if self.checkbox { "[ ] " } else { "" };
+        format!("\n{}{}{}", self.indent, marker, checkbox)
+    }
+}
+
+/// Compute the insertion for Ctrl+RET: a same-level heading at the end
+/// of the caret entry's subtree. Returns `(byte offset, text to insert)`
+/// with the caret landing right after the inserted `*…* `.
+pub fn heading_insert_after_subtree(text: &str, cfg: &CoreConfig, caret: usize) -> (usize, String) {
+    let caret = caret.min(text.len());
+    let path = std::path::Path::new("scratch.org");
+    let entries = orgpaper_core::model::parse_entries(text, path, cfg);
+    let mut current: Option<&orgpaper_core::model::Entry> = None;
+    for e in &entries {
+        if e.start <= caret {
+            current = Some(e);
+        }
+    }
+    let (insert_at, level) = match current {
+        Some(e) => (e.subtree_end.min(text.len()), e.level),
+        None => match entries.first() {
+            // Before the first heading: insert above it at level 1.
+            Some(first) => (first.start, 1),
+            None => {
+                let ls = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                (ls, 1)
+            }
+        },
+    };
+    let stars = "*".repeat(level.max(1));
+    let mut insert = String::new();
+    if insert_at > 0 && !text[..insert_at].ends_with('\n') {
+        insert.push('\n');
+    }
+    insert.push_str(&stars);
+    insert.push(' ');
+    // When content follows on the same logical line (the next
+    // heading), terminate the new heading line; the caller places
+    // the caret before this trailing newline.
+    if insert_at < text.len() {
+        insert.push('\n');
+    }
+    (insert_at, insert)
+}
+
+fn is_heading_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    trimmed.starts_with('*')
+        && trimmed
+            .trim_start_matches('*')
+            .chars()
+            .next()
+            .map(|c| c == ' ' || c == '\t')
+            .unwrap_or(true)
+}
+
+/// Scan upwards for the list item owning a continuation line.
+pub fn list_parent_item(text: &str, caret: usize) -> Option<ListInfo> {
+    let caret = caret.min(text.len());
+    // The caret's own line being a heading cannot be a continuation.
+    {
+        let ls = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let le = text[caret..]
+            .find('\n')
+            .map(|i| caret + i)
+            .unwrap_or(text.len());
+        if is_heading_line(&text[ls..le]) {
+            return None;
+        }
+    }
+    let mut line_end = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    // Start from the previous line.
+    if line_end == 0 {
+        return None;
+    }
+    let cur_indent = {
+        let cur_line_start = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let cur_line = &text[cur_line_start..];
+        cur_line.len() - cur_line.trim_start_matches([' ', '\t']).len()
+    };
+    for _ in 0..200 {
+        if line_end == 0 {
+            return None;
+        }
+        let prev_end = line_end - 1; // the '\n'
+        let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prev_line = &text[prev_start..prev_end];
+        if prev_line.trim().is_empty() {
+            // Blank lines can sit inside an item; keep scanning a bit.
+            line_end = prev_start;
+            continue;
+        }
+        // A heading starts a new entry: the item above it does not
+        // own this line (Alt+RET in a heading must not insert an item
+        // from the previous entry's list).
+        if is_heading_line(prev_line) {
+            return None;
+        }
+        if let Some(info) = list_item_at(text, prev_start) {
+            return Some(info);
+        }
+        let indent = prev_line.len() - prev_line.trim_start_matches([' ', '\t']).len();
+        if indent < cur_indent {
+            return None;
+        }
+        line_end = prev_start;
+    }
+    None
+}
+
+pub fn list_item_at(text: &str, caret: usize) -> Option<ListInfo> {
+    let caret = caret.min(text.len());
+    let line_start = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[caret..]
+        .find('\n')
+        .map(|i| caret + i)
+        .unwrap_or(text.len());
+    let line = &text[line_start..line_end];
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let indent = &line[..i];
+    let rest = &line[i..];
+    let (marker_len, numbered, bullet) = if let Some(r) = rest.strip_prefix("- ") {
+        let _ = r;
+        (2usize, None, Some('-'))
+    } else if rest.starts_with("+ ") {
+        (2usize, None, Some('+'))
+    } else {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let after_d = &rest[digits.len()..];
+        if let Some(term) = after_d.strip_prefix(". ").map(|_| ".") {
+            let n: u64 = digits.parse().ok()?;
+            (digits.len() + 2, Some((n, term.to_string())), None)
+        } else if after_d.starts_with(") ") {
+            let n: u64 = digits.parse().ok()?;
+            (digits.len() + 2, Some((n, ")".to_string())), None)
+        } else {
+            return None;
+        }
+    };
+    let after_marker = &rest[marker_len..];
+    let (checkbox, content) = if let Some(c) = after_marker.strip_prefix("[ ] ") {
+        (true, c)
+    } else if let Some(c) = after_marker.strip_prefix("[X] ") {
+        (true, c)
+    } else if let Some(c) = after_marker.strip_prefix("[-] ") {
+        (true, c)
+    } else {
+        (false, after_marker)
+    };
+    Some(ListInfo {
+        line_start,
+        indent: indent.to_string(),
+        text_col: i + marker_len + if checkbox { 4 } else { 0 },
+        checkbox,
+        content_empty: content.trim().is_empty(),
+        numbered,
+        bullet,
+    })
+}
+
+/// Diff range between two texts: (start, old_end, new_end) of the
+/// first differing region, snapped to char boundaries of `new`.
+fn changed_range(old: &str, new: &str) -> Option<(usize, usize, usize)> {
+    let minlen = old.len().min(new.len());
+    let mut p = 0usize;
+    while p < minlen && old.as_bytes()[p] == new.as_bytes()[p] {
+        p += 1;
+    }
+    while p > 0 && !new.is_char_boundary(p) {
+        p -= 1;
+    }
+    let mut suf = 0usize;
+    while suf < minlen - p
+        && old.as_bytes()[old.len() - 1 - suf] == new.as_bytes()[new.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    while suf > 0 && !new.is_char_boundary(new.len() - suf) {
+        suf -= 1;
+    }
+    let oe = old.len() - suf;
+    let ne = new.len() - suf;
+    if p == oe && p == ne {
+        None
+    } else {
+        Some((p, oe, ne))
+    }
+}
+
+/// Whether a changed region is big enough to goggle-highlight:
+/// more than one character total across the old and new segments
+/// (deleting a single multi-byte letter does not count).
+fn goggle_worthy(old_seg: &str, new_seg: &str) -> bool {
+    old_seg.chars().count() + new_seg.chars().count() > 1
+}
+
+/// Word boundaries around `offset` (alphanumeric + underscore, with
+/// internal apostrophes kept: `don't` is one word).
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Byte offset just past the next word (M-f target): skip non-word
+/// chars, then the word itself.
+pub fn word_forward_pos(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    let mut it = text[pos..].char_indices().peekable();
+    while let Some(&(_, c)) = it.peek() {
+        if is_word_char(c) {
+            break;
+        }
+        it.next();
+    }
+    while let Some(&(_, c)) = it.peek() {
+        if !is_word_char(c) {
+            break;
+        }
+        it.next();
+    }
+    match it.peek() {
+        Some(&(i, _)) => pos + i,
+        None => text.len(),
+    }
+}
+
+/// Byte offset of the start of the previous word (M-b target): skip
+/// non-word chars backward, then the word itself.
+pub fn word_backward_pos(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    let mut idx = pos;
+    // Skip non-word chars backward.
+    while idx > 0 {
+        let prev = text[..idx].chars().next_back().unwrap();
+        if is_word_char(prev) {
+            break;
+        }
+        idx -= prev.len_utf8();
+    }
+    // Skip the word backward.
+    while idx > 0 {
+        let prev = text[..idx].chars().next_back().unwrap();
+        if !is_word_char(prev) {
+            break;
+        }
+        idx -= prev.len_utf8();
+    }
+    idx
+}
+
+/// Word range ending at or before `pos` (for transpose-words).
+fn word_range_before(text: &str, pos: usize) -> Option<(usize, usize)> {
+    let mut idx = pos.min(text.len());
+    while idx > 0 {
+        let prev = text[..idx].chars().next_back()?;
+        if is_word_char(prev) {
+            break;
+        }
+        idx -= prev.len_utf8();
+    }
+    let end = idx;
+    if end == 0 {
+        return None;
+    }
+    let start = word_backward_pos(text, end);
+    if start >= end {
+        None
+    } else {
+        Some((start, end))
+    }
+}
+
+/// Word range starting at or after `pos` (for transpose-words).
+fn word_range_after(text: &str, pos: usize) -> Option<(usize, usize)> {
+    let start = word_forward_pos(text, pos);
+    // word_forward_pos lands past the word; recompute its start by
+    // scanning back from there.
+    let s = word_backward_pos(text, start);
+    if s >= start { None } else { Some((s, start)) }
+}
+
+/// Fill tokens: whitespace-separated words, except Org links
+/// (`[[...]]`, description may contain spaces) and timestamps
+/// (`<...>`, `[...]`) stay whole so fill never breaks inside them.
+fn fill_tokens(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < text.len() {
+        while i < text.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\n') {
+            i += 1;
+        }
+        if i >= text.len() {
+            break;
+        }
+        let rest = &text[i..];
+        let end = if rest.starts_with("[[") {
+            rest.find("]]").map(|j| i + j + 2).unwrap_or(text.len())
+        } else if rest.starts_with('<') {
+            rest.find('>').map(|j| i + j + 1).unwrap_or(text.len())
+        } else if rest.starts_with('[')
+            && rest[1..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        {
+            rest.find(']').map(|j| i + j + 1).unwrap_or(text.len())
+        } else {
+            match rest.find(|c: char| c.is_whitespace()) {
+                Some(j) => i + j,
+                None => text.len(),
+            }
+        };
+        out.push(text[i..end].to_string());
+        i = end;
+    }
+    out
+}
+
+/// Global Emacs kill ring (most recent first), shared across buffers.
+fn kill_ring() -> &'static Mutex<VecDeque<String>> {
+    static RING: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Last text WE wrote to the system clipboard; external changes are
+/// synced into the kill ring on yank (Emacs clipboard integration).
+fn clipboard_snapshot() -> &'static Mutex<Option<String>> {
+    static SNAP: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    SNAP.get_or_init(|| Mutex::new(None))
+}
+
+fn set_clipboard(cx: &mut Context<EditorView>, text: &str) {
+    if let Ok(mut snap) = clipboard_snapshot().lock() {
+        *snap = Some(text.to_string());
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+}
+
+/// If the system clipboard holds text we didn't put there, push it
+/// onto the kill ring so C-y yanks it (paste from other apps).
+fn sync_external_clipboard(cx: &mut Context<EditorView>) {
+    let Some(item) = cx.read_from_clipboard() else {
+        return;
+    };
+    let Some(text) = item.text() else { return };
+    if text.is_empty() {
+        return;
+    }
+    let ours = clipboard_snapshot()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or(None);
+    if ours.as_deref() == Some(text.as_str()) {
+        return;
+    }
+    if let Ok(mut snap) = clipboard_snapshot().lock() {
+        *snap = Some(text.clone());
+    }
+    ring_push(text, false);
+}
+
+fn ring_push(text: String, append: bool) {
+    if text.is_empty() {
+        return;
+    }
+    let mut ring = kill_ring().lock().unwrap_or_else(|p| p.into_inner());
+    if append {
+        if let Some(front) = ring.front_mut() {
+            front.push_str(&text);
+            return;
+        }
+    }
+    ring.push_front(text);
+    while ring.len() > 60 {
+        ring.pop_back();
+    }
+}
+
+fn ring_snapshot() -> Vec<String> {
+    kill_ring()
+        .lock()
+        .map(|r| r.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub fn word_range_at(text: &str, offset: usize) -> (usize, usize) {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let idx = chars
+        .iter()
+        .position(|(i, _)| *i >= offset)
+        .unwrap_or(chars.len());
+    let mut start = offset.min(text.len());
+    let mut end = start;
+    let mut i = idx;
+    while i > 0 {
+        let (pos, c) = chars[i - 1];
+        if is_word(c) || (c == '\'' && i >= 2 && is_word(chars[i - 2].1)) {
+            start = pos;
+            i -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut j = idx;
+    while j < chars.len() {
+        let (pos, c) = chars[j];
+        if is_word(c)
+            || (c == '\'' && j + 1 < chars.len() && is_word(chars[j + 1].1) && j > idx)
+        {
+            end = pos + c.len_utf8();
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    // Clicking just past a word (on its trailing boundary) selects it;
+    // but never recurse when the neighbour is not a word char (that
+    // would loop on spaces/punctuation — stack overflow in src blocks).
+    if start == end {
+        let next_is_word = text[end..]
+            .chars()
+            .next()
+            .map(|c| is_word(c))
+            .unwrap_or(false);
+        if next_is_word && end < text.len() {
+            return word_range_at(text, end);
+        }
+        let prev_is_word = start > 0
+            && text[..start]
+                .chars()
+                .next_back()
+                .map(|c| is_word(c))
+                .unwrap_or(false);
+        if prev_is_word && start > 0 {
+            return word_range_at(text, start - 1);
+        }
+    }
+    (start, end)
+}
+
+/// Logical line range (excluding the newline) containing `offset`.
+pub fn line_range_at(text: &str, offset: usize) -> (usize, usize) {
+    let start = text[..offset.min(text.len())]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let end = text[offset.min(text.len())..]
+        .find('\n')
+        .map(|i| offset + i)
+        .unwrap_or(text.len());
+    (start, end)
+}
+
+impl Focusable for EditorView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom element
+// ---------------------------------------------------------------------------
+
+struct EditorElement {
+    view: Entity<EditorView>,
+}
+
+struct EditorPrepaint {
+    cache: Rc<LayoutCache>,
+}
+
+impl Element for EditorElement {
+    type RequestLayoutState = ();
+    type PrepaintState = EditorPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = gpui::Length::Definite(gpui::DefiniteLength::Fraction(1.0));
+        style.flex_grow = 1.0;
+        style.flex_basis = gpui::Length::Definite(gpui::DefiniteLength::Absolute(
+            gpui::AbsoluteLength::Pixels(px(0.0)),
+        ));
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _req: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> EditorPrepaint {
+        let (cache, scroll) = self.view.update(cx, |view, _cx| {
+            view.ensure_decorations();
+            let scroll = view.scroll_y;
+            let cache = build_layout(view, bounds, window);
+            (cache, scroll)
+        });
+        let _ = scroll;
+        EditorPrepaint { cache }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _req: &mut (),
+        prepaint: &mut EditorPrepaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.view.update(cx, |view, cx| {
+            window.handle_input(
+                &view.focus_handle.clone(),
+                ElementInputHandler::new(bounds, self.view.clone()),
+                cx,
+            );
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                paint_layout(view, &prepaint.cache, bounds, window, cx)
+            });
+            view.last_layout = Some(prepaint.cache.clone());
+        });
+    }
+}
+
+fn build_layout(
+    view: &mut EditorView,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> Rc<LayoutCache> {
+    let dec = view.decorations.clone().expect("decorations ensured");
+    let bw = f32::from(bounds.right() - bounds.left());
+    let bh = f32::from(bounds.bottom() - bounds.top());
+    // Line-number gutter: width grows with the digit count; the
+    // text column shifts right (and narrows) to make room.
+    let gutter_w = if view.line_numbers {
+        let digits = dec.lines.len().max(1).to_string().len() as f32;
+        digits * 8.0 + 20.0
+    } else {
+        0.0
+    };
+    let content_w = (bw - PAGE_PAD_X * 2.0 - gutter_w).min(PAGE_MAX_WIDTH).max(120.0);
+    let content_x = (bw - content_w - gutter_w) / 2.0 + gutter_w;
+    let caret_in_table = view
+        .table_nav
+        .as_ref()
+        .map(|n| n.mode == TableMode::Edit)
+        .unwrap_or(false);
+
+    let mut entries: Vec<LayoutEntry> = Vec::new();
+    let mut y_tops: Vec<f32> = Vec::new();
+    let mut widgets: Vec<HitWidget> = Vec::new();
+    let mut cells: Vec<CellHit> = Vec::new();
+    let mut y = PAGE_PAD_TOP;
+
+    let mut idx = 0usize;
+    while idx < dec.lines.len() {
+        let line = &dec.lines[idx];
+        if view.is_line_hidden(&dec, line) {
+            idx += 1;
+            continue;
+        }
+        // Table widget: consume the whole table at once when not editing it.
+        if let BlockClass::Table { table_start } = line.block {
+            if view.source_mode {
+                // Source mode: raw table lines as text (below).
+            } else {
+                // Tables are always rendered as the widget (Word-like);
+                // the active cell shows its raw text with the caret inside.
+                {
+                    #[allow(unreachable_code)]
+                    let _ = caret_in_table;
+                    if let Some(tv) = view.table_visual(table_start, content_w) {
+                        let table_height: f32 = tv.row_heights.iter().sum::<f32>() + 8.0;
+                        y_tops.push(y);
+                        // Cell hit rects.
+                        let mut cy = y;
+                        for (ri, row) in tv.grid.rows.iter().enumerate() {
+                            let rh = tv.row_heights.get(ri).copied().unwrap_or(30.0);
+                            if row.rule {
+                                cy += rh;
+                                continue;
+                            }
+                            for (ci, _cell) in row.cells.iter().enumerate() {
+                                let (crs, cre) = tv
+                                    .cell_ranges
+                                    .get(row.addr_row)
+                                    .and_then(|v| v.as_ref())
+                                    .and_then(|ranges| ranges.get(ci))
+                                    .copied()
+                                    .unwrap_or((row.range.0, row.range.0));
+                                cells.push(CellHit {
+                                    table_start,
+                                    addr_row: row.addr_row,
+                                    col: ci,
+                                    x: tv.col_x.get(ci).copied().unwrap_or(0.0),
+                                    y: cy,
+                                    w: tv.col_widths.get(ci).copied().unwrap_or(48.0),
+                                    h: rh,
+                                    cell_src_start: crs,
+                                    cell_src_end: cre,
+                                });
+                            }
+                            cy += rh;
+                        }
+                        entries.push(LayoutEntry::Table((*tv).clone()));
+                        y += table_height;
+                        // Skip all remaining lines of this table.
+                        let table_end = tv
+                            .grid
+                            .rows
+                            .last()
+                            .map(|r| r.range.1)
+                            .unwrap_or(line.src_end);
+                        idx += 1;
+                        while idx < dec.lines.len()
+                            && (dec.lines[idx].src_start < table_end
+                                || matches!(
+                                    dec.lines[idx].block,
+                                    BlockClass::Table { table_start: ts } if ts == table_start
+                                ))
+                        {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Standalone image line.
+        if matches!(line.block, BlockClass::Body) {
+            if let Some(path) = view.image_line_path(line) {
+                let (_image, h) = load_image_sized(window, &path, content_w);
+                y_tops.push(y);
+                entries.push(LayoutEntry::Image {
+                    src_line_start: line.src_start,
+                    src_line_end: line.src_end,
+                    bounds_h: h,
+                    path,
+                });
+                y += h + 12.0;
+                idx += 1;
+                continue;
+            }
+        }
+
+        // Normal text line (shaped only when near the viewport would be
+        // ideal; v1 shapes all and relies on the text-system cache).
+        let visual = view.build_text_visual(idx, line, window, content_w);
+        y_tops.push(y);
+        // Widget hit rects for this line.
+        collect_widgets(view, line, &visual, y, content_w, &mut widgets);
+        entries.push(LayoutEntry::Text((*visual).clone()));
+        y += visual.height;
+        idx += 1;
+    }
+
+    // Keep the caret visible when it moved (typing/arrows), without
+    // fighting manual scrolling: only adjust on caret change.
+    {
+        let caret = view.buffer.cursor();
+        if caret != view.last_visible_caret {
+            view.last_visible_caret = caret;
+            let mut caret_y: Option<f32> = None;
+            for (ei, entry) in entries.iter().enumerate() {
+                if let LayoutEntry::Table(tv) = entry {
+                    let rows = &tv.grid.rows;
+                    let first = rows.first().map(|r| r.range.0).unwrap_or(0);
+                    let last = rows.last().map(|r| r.range.1).unwrap_or(0);
+                    if caret >= first && caret <= last {
+                        let mut acc = y_tops[ei];
+                        for (ri, row) in rows.iter().enumerate() {
+                            let rh = tv.row_heights.get(ri).copied().unwrap_or(30.0);
+                            if caret >= row.range.0 && caret <= row.range.1 {
+                                caret_y = Some(acc + rh / 2.0);
+                                break;
+                            }
+                            acc += rh;
+                        }
+                        if caret_y.is_none() {
+                            caret_y = Some(y_tops[ei]);
+                        }
+                        break;
+                    }
+                }
+                if let LayoutEntry::Text(t) = entry {
+                    if caret >= t.src_start && caret <= t.src_end {
+                        let disp = src_to_disp(t, caret);
+                        let local_y = t.position_for_disp(disp).2;
+                        caret_y = Some(y_tops[ei] + local_y);
+                        break;
+                    }
+                }
+            }
+            if let Some(cy) = caret_y {
+                if cy < view.scroll_y + PAGE_PAD_TOP {
+                    view.scroll_y = (cy - PAGE_PAD_TOP).max(0.0);
+                } else if cy > view.scroll_y + bh - 48.0 {
+                    view.scroll_y = cy - bh + 72.0;
+                }
+            }
+        }
+    }
+    let total_height = y + PAGE_PAD_TOP;
+    // Clamp scroll.
+    let max_scroll = (total_height - bh).max(0.0);
+    if view.scroll_y > max_scroll {
+        view.scroll_y = max_scroll;
+    }
+    Rc::new(LayoutCache {
+        bounds,
+        content_x,
+        content_w,
+        gutter_w,
+        entries,
+        y_tops,
+        widgets,
+        cells,
+    })
+}
+
+fn collect_widgets(
+    _view: &EditorView,
+    line: &LineDeco,
+    visual: &TextVisual,
+    y_top: f32,
+    _content_w: f32,
+    out: &mut Vec<HitWidget>,
+) {
+    for seg in &line.segs {
+        let Some(widget) = &seg.widget else { continue };
+        // Display x-span of this segment inside the (unwrapped) line.
+        let disp_start = visual
+            .breakpoints
+            .iter()
+            .find(|(s, _)| *s == seg.src_start)
+            .map(|(_, d)| *d)
+            .unwrap_or(0);
+        let disp_end = visual
+            .breakpoints
+            .iter()
+            .find(|(s, _)| *s == seg.src_end)
+            .map(|(_, d)| *d)
+            .unwrap_or(disp_start);
+        let (row0, x0, wy) = visual.position_for_disp(disp_start);
+        let (row1, x1, _) = visual.position_for_disp(disp_end);
+        let x1 = if row1 == row0 {
+            x1
+        } else {
+            visual.rows.get(row0).map(|r| r.width).unwrap_or(x1)
+        };
+        out.push(HitWidget {
+            x: x0,
+            y: y_top + wy,
+            w: (x1 - x0).max(1.0),
+            h: visual.line_height,
+            kind: widget.clone(),
+        });
+    }
+}
+
+fn load_image_sized(
+    _window: &mut Window,
+    _path: &std::path::Path,
+    content_w: f32,
+) -> (Option<Arc<gpui::RenderImage>>, f32) {
+    // The asset is loaded during paint (needs &mut App there); prepaint
+    // only reserves a placeholder height.
+    (None, (content_w * 0.55).min(340.0))
+}
+
+fn paint_layout(
+    view: &mut EditorView,
+    cache: &LayoutCache,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let origin = bounds.origin;
+    let scroll = view.scroll_y;
+    let viewport_h = f32::from(bounds.bottom() - bounds.top());
+    let caret = view.buffer.cursor();
+    let (sel_start, sel_end) = view.buffer.selection_range();
+    let focused = view.focus_handle.is_focused(window);
+    let theme = &view.theme;
+    // Single caret rect per frame: entries only *propose* a rect;
+    // paint_layout paints it once at the end. (The previous per-entry
+    // painting had a guard flag that was never set, so boundary
+    // offsets could paint twice.)
+    let mut caret_rect: Option<(Bounds<Pixels>, Hsla)> = None;
+    // Lines that head a folded range (subtree/drawer/src block) get a
+    // "…" chip at their end.
+    let folded_lines: std::collections::HashSet<usize> = view
+        .decorations
+        .as_ref()
+        .map(|dec| {
+            dec.folds
+                .iter()
+                .filter(|f| view.folds.contains(&f.key))
+                .filter_map(|f| dec.lines.iter().position(|l| l.src_start == f.key))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for (ei, entry) in cache.entries.iter().enumerate() {
+        let top = cache.y_tops[ei] - scroll;
+        let h = entry.height(24.0);
+        if top + h < 0.0 || top > viewport_h {
+            continue;
+        }
+        let entry_origin = point(origin.x + px(cache.content_x), origin.y + px(top));
+        // Line-number gutter (absolute numbers; caret line accented).
+        if cache.gutter_w > 0.0 {
+            let num = match entry {
+                LayoutEntry::Text(t) => Some(t.line_idx + 1),
+                other => view.line_number_at(other.src_range().0),
+            };
+            if let Some(num) = num {
+                let is_caret_line = view.buffer.line_col().0 == num;
+                let color = if is_caret_line { theme.accent } else { theme.faint };
+                let num_str = num.to_string();
+                let style = window.text_style();
+                let run = TextRun {
+                    len: num_str.len(),
+                    font: style.font(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(SharedString::from(num_str.clone()), px(12.0), &[run], None);
+                let nw = f32::from(shaped.x_for_index(num_str.len()));
+                let gx = entry_origin.x - px(cache.gutter_w)
+                    + px((cache.gutter_w - nw - 8.0).max(2.0));
+                let _ = shaped.paint(
+                    point(gx, entry_origin.y),
+                    px(h.min(30.0)),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+        // Folded-range indicator chip at the end of the header line.
+        if let LayoutEntry::Text(t) = entry {
+            if folded_lines.contains(&t.line_idx) {
+                if let Some(last_row) = t.rows.last() {
+                    let chip_w = 22.0f32;
+                    let chip_h = 16.0f32;
+                    let cxpos = entry_origin.x + px(last_row.width + 8.0);
+                    let cypos = entry_origin.y
+                        + px(
+                            (t.rows.len().saturating_sub(1)) as f32 * t.line_height
+                                + (t.line_height - chip_h) / 2.0,
+                        );
+                    window.paint_quad(fill(
+                        Bounds::new(point(cxpos, cypos), size(px(chip_w), px(chip_h))),
+                        theme.chip_bg,
+                    ));
+                    let estyle = window.text_style();
+                    let run = TextRun {
+                        len: "…".len(),
+                        font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+                        color: theme.muted,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped = window
+                        .text_system()
+                        .shape_line(SharedString::from("…"), px(13.0), &[run], None);
+                    let tw = f32::from(shaped.x_for_index("…".len()));
+                    let _ = shaped.paint(
+                        point(cxpos + px((chip_w - tw) / 2.0), cypos),
+                        px(chip_h),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let _ = estyle;
+                }
+            }
+        }
+        match entry {
+            LayoutEntry::Text(t) => {
+                // Src bodies get one solid block background across the
+                // whole text column (not per-glyph strips).
+                if matches!(t.block, BlockClass::SrcBody) {
+                    window.paint_quad(fill(
+                        Bounds::new(entry_origin, size(px(cache.content_w), px(t.height))),
+                        theme.code_bg,
+                    ));
+                }
+                // Horizontal rule: a neat line in the faint (star) color.
+                // (In source mode the raw `-----` text is shown instead.)
+                if matches!(t.block, BlockClass::HorizontalRule) && !view.source_mode {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(
+                                entry_origin.x,
+                                entry_origin.y + px(t.line_height / 2.0 - 0.5),
+                            ),
+                            size(px(cache.content_w), px(1.0)),
+                        ),
+                        theme.faint,
+                    ));
+                }
+                // Run backgrounds first, so the selection overlay below
+                // stays visible even over chips/code spans.
+                for (wi, row) in t.rows.iter().enumerate() {
+                    let oy = entry_origin.y + px(wi as f32 * t.line_height);
+                    let _ = row.line.paint_background(
+                        point(entry_origin.x, oy),
+                        px(t.line_height),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                // Selection background per visual row (exact disp-range
+                // intersection — correct across soft wraps).
+                if sel_end > sel_start && t.src_end >= sel_start && t.src_start <= sel_end {
+                    let da_all = src_to_disp(t, sel_start.max(t.src_start));
+                    let db_all = src_to_disp(t, sel_end.min(t.src_end));
+                    let mut sel_color = theme.accent;
+                    sel_color.a = 0.45;
+                    for (wi, row) in t.rows.iter().enumerate() {
+                        let a = da_all.max(row.disp_start);
+                        let b = db_all.min(row.disp_end);
+                        if b > a {
+                            let x0 = f32::from(row.line.x_for_index(a - row.disp_start));
+                            let x1 = f32::from(row.line.x_for_index(b - row.disp_start));
+                            let q = Bounds::new(
+                                point(
+                                    entry_origin.x + px(x0),
+                                    entry_origin.y + px(wi as f32 * t.line_height),
+                                ),
+                                size(px((x1 - x0).max(0.0)), px(t.line_height)),
+                            );
+                            window.paint_quad(fill(q, sel_color));
+                        }
+                    }
+                }
+                // I-search: highlight every match in this entry
+                // (current match is covered by the selection overlay).
+                if let Some((query, current)) = &view.search_highlight {
+                    if !query.is_empty() {
+                        let insensitive =
+                            query.chars().all(|c| !c.is_uppercase());
+                        let hay_owned;
+                        let needle_owned;
+                        let hay: &str = if insensitive {
+                            hay_owned =
+                                view.buffer.text[t.src_start..t.src_end].to_lowercase();
+                            &hay_owned
+                        } else {
+                            &view.buffer.text[t.src_start..t.src_end]
+                        };
+                        let needle: &str = if insensitive {
+                            needle_owned = query.to_lowercase();
+                            &needle_owned
+                        } else {
+                            query.as_str()
+                        };
+                        let mut color = theme.accent;
+                        color.a = 0.18;
+                        let mut from = 0usize;
+                        while let Some(i) = hay[from..].find(needle) {
+                            let ms = t.src_start + from + i;
+                            let me = ms + needle.len();
+                            from += i + needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                            if Some((ms, me)) == *current {
+                                continue;
+                            }
+                            let da = src_to_disp(t, ms);
+                            let db = src_to_disp(t, me);
+                            for (wi, row) in t.rows.iter().enumerate() {
+                                let a = da.max(row.disp_start);
+                                let b = db.min(row.disp_end);
+                                if b > a {
+                                    let x0 = f32::from(row.line.x_for_index(a - row.disp_start));
+                                    let x1 = f32::from(row.line.x_for_index(b - row.disp_start));
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(
+                                                entry_origin.x + px(x0),
+                                                entry_origin.y + px(wi as f32 * t.line_height),
+                                            ),
+                                            size(px((x1 - x0).max(0.0)), px(t.line_height)),
+                                        ),
+                                        color,
+                                    ));
+                                }
+                            }
+                            if from > hay.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Goggles: fading highlights of recent edits.
+                view.goggles
+                    .retain(|(_, _, _, t0)| t0.elapsed() < Duration::from_millis(180));
+                for (gs, ge, kind, t0) in view.goggles.iter() {
+                    // A deletion point sitting on a newline is shown
+                    // at the start of the NEXT line (the line that now
+                    // begins where the deleted text used to join).
+                    let (gs, ge) = if *kind == 1 && gs == ge {
+                        let text = &view.buffer.text;
+                        let eff = if text.as_bytes().get(*gs) == Some(&b'\n') {
+                            (*gs + 1).min(text.len())
+                        } else {
+                            *gs
+                        };
+                        (eff, eff)
+                    } else {
+                        (*gs, *ge)
+                    };
+                    let (gs, ge) = (&gs, &ge);
+                    if *ge < t.src_start || *gs > t.src_end {
+                        continue;
+                    }
+                    let age = t0.elapsed().as_millis() as f32 / 180.0;
+                    if age >= 1.0 {
+                        continue;
+                    }
+                    let mut color = match kind {
+                        0 => theme.todo_done,
+                        1 => theme.error,
+                        _ => theme.accent,
+                    };
+                    color.a = (if *kind == 1 { 0.5 } else { 0.35 }) * (1.0 - age);
+                    let (da, db) = if ge > gs {
+                        (
+                            src_to_disp(t, (*gs).max(t.src_start)),
+                            src_to_disp(t, (*ge).min(t.src_end)),
+                        )
+                    } else {
+                        let d = src_to_disp(t, (*gs).clamp(t.src_start, t.src_end));
+                        (d, d)
+                    };
+                    for (wi, row) in t.rows.iter().enumerate() {
+                        let a = da.max(row.disp_start);
+                        let b = db.min(row.disp_end);
+                        if b > a || (a == b && a >= row.disp_start && a <= row.disp_end) {
+                            let x0 = f32::from(row.line.x_for_index(a - row.disp_start));
+                            let x1 = if b > a {
+                                f32::from(row.line.x_for_index(b - row.disp_start))
+                            } else {
+                                // Empty (deletion) point: paint the
+                                // 1-2 graphemes BEFORE the caret (the
+                                // text that used to precede it), so the
+                                // flash is visible in the same frame.
+                                x0
+                            };
+                            let (x0, x1) = if b > a {
+                                (x0, x1)
+                            } else {
+                                let idx = a - row.disp_start;
+                                if idx == 0 {
+                                    (x0, x0 + 3.0)
+                                } else {
+                                    let start_idx = idx.saturating_sub(2);
+                                    (
+                                        f32::from(row.line.x_for_index(start_idx)),
+                                        f32::from(row.line.x_for_index(idx)),
+                                    )
+                                }
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(
+                                        entry_origin.x + px(x0),
+                                        entry_origin.y + px(wi as f32 * t.line_height),
+                                    ),
+                                    size(px((x1 - x0).max(0.0)), px(t.line_height)),
+                                ),
+                                color,
+                            ));
+                        }
+                    }
+                }
+                for (wi, row) in t.rows.iter().enumerate() {
+                    let oy = entry_origin.y + px(wi as f32 * t.line_height);
+                    let _ = row.line.paint(
+                        point(entry_origin.x, oy),
+                        px(t.line_height),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                let caret_color = match t.caret_style {
+                    Some(RunStyle::TodoActive) | Some(RunStyle::TodoDone) => theme.accent_contrast,
+                    Some(
+                        RunStyle::PriorityChip
+                        | RunStyle::PlanningChip
+                        | RunStyle::TimestampChip
+                        | RunStyle::TagChip
+                        | RunStyle::CookieChip
+                        | RunStyle::Checkbox
+                        | RunStyle::Code
+                        | RunStyle::Mono
+                        | RunStyle::MonoMuted
+                        | RunStyle::MonoString
+                        | RunStyle::MonoComment
+                        | RunStyle::MonoNumber
+                        | RunStyle::MonoKeyword,
+                    ) => theme.ink,
+                    _ => theme.accent,
+                };
+                // Caret candidate (painted once after the loop).
+                if focused && caret_rect.is_none() && caret >= t.src_start && caret <= t.src_end {
+                    let disp = src_to_disp(t, caret);
+                    let (_row, x, y_local) = t.position_for_disp(disp);
+                    let quad = Bounds::new(
+                        point(entry_origin.x + px(x), entry_origin.y + px(y_local)),
+                        size(px(2.0), px(t.line_height)),
+                    );
+                    caret_rect = Some((quad, caret_color));
+                }
+                // IME marked range underline (per visual row).
+                if let Some((ms, me)) = view.marked_range {
+                    if me > t.src_start && ms < t.src_end {
+                        let da = src_to_disp(t, ms.max(t.src_start));
+                        let db = src_to_disp(t, me.min(t.src_end));
+                        for (wi, row) in t.rows.iter().enumerate() {
+                            let a = da.max(row.disp_start);
+                            let b = db.min(row.disp_end);
+                            if b > a {
+                                let x0 = f32::from(row.line.x_for_index(a - row.disp_start));
+                                let x1 = f32::from(row.line.x_for_index(b - row.disp_start));
+                                window.paint_underline(
+                                    point(
+                                        entry_origin.x + px(x0),
+                                        entry_origin.y
+                                            + px(wi as f32 * t.line_height + t.line_height - 2.0),
+                                    ),
+                                    px((x1 - x0).max(0.0)),
+                                    &UnderlineStyle {
+                                        color: Some(theme.ink),
+                                        thickness: px(1.0),
+                                        wavy: false,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            LayoutEntry::Table(tv) => {
+                if caret_rect.is_none() {
+                    caret_rect = paint_table(view, tv, entry_origin, cache, window, cx);
+                } else {
+                    paint_table(view, tv, entry_origin, cache, window, cx);
+                }
+            }
+            LayoutEntry::Image {
+                path,
+                bounds_h,
+                src_line_start,
+                src_line_end,
+                ..
+            } => {
+                if focused
+                    && caret_rect.is_none()
+                    && caret >= *src_line_start
+                    && caret <= *src_line_end
+                {
+                    caret_rect = Some((
+                        Bounds::new(entry_origin, size(px(2.0), px(16.0))),
+                        theme.accent,
+                    ));
+                }
+                // Load now (paint phase has App) and paint if ready.
+                let resource = gpui::Resource::Path(Arc::from(path.as_path()));
+                match window.use_asset::<gpui::ImgResourceLoader>(&resource, cx) {
+                    Some(Ok(image)) => {
+                        let img_size = image.size(0);
+                        let aspect = if img_size.width.0 > 0 {
+                            img_size.height.0 as f32 / img_size.width.0 as f32
+                        } else {
+                            0.6
+                        };
+                        let w = cache.content_w.min(720.0);
+                        let h = (w * aspect).min(380.0);
+                        let _ = bounds_h;
+                        let rect = Bounds::new(entry_origin, size(px(w), px(h)));
+                        let _ = window.paint_image(
+                            rect,
+                            rect,
+                            gpui::Corners::default(),
+                            image,
+                            0,
+                            false,
+                        );
+                    }
+                    _ => {
+                        let rect = Bounds::new(
+                            entry_origin,
+                            size(px(cache.content_w.min(720.0)), px((*bounds_h).min(340.0))),
+                        );
+                        window.paint_quad(fill(rect, theme.code_bg));
+                    }
+                }
+            }
+        }
+    }
+    if focused {
+        if let Some((rect, color)) = caret_rect {
+            window.paint_quad(fill(rect, color));
+        }
+    }
+}
+
+fn paint_table(
+    view: &EditorView,
+    tv: &TableVisual,
+    origin: Point<Pixels>,
+    _cache: &LayoutCache,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(Bounds<Pixels>, Hsla)> {
+    let theme = &view.theme;
+    // One highlight source: `table_nav` when present, otherwise the
+    // cell holding the text caret. (Previously both painted, so Tab
+    // lit the old caret cell *and* the new nav cell.)
+    let caret = view.buffer.cursor();
+    let nav_here = view
+        .table_nav
+        .as_ref()
+        .filter(|n| n.table_start == tv.table_start);
+    let first_start = tv
+        .grid
+        .rows
+        .first()
+        .map(|r| r.range.0)
+        .unwrap_or(tv.table_start);
+    let last_end = tv
+        .grid
+        .rows
+        .last()
+        .map(|r| r.range.1)
+        .unwrap_or(tv.table_start);
+    // Row ranges may include the trailing newline; exclude it so a
+    // caret on the line below isn't claimed by the table fallback.
+    let last_end = if last_end > first_start
+        && view.buffer.text.as_bytes().get(last_end - 1) == Some(&b'\n')
+    {
+        last_end - 1
+    } else {
+        last_end
+    };
+    let caret_in_table_range = caret >= first_start && caret <= last_end;
+    // Selection spanning beyond a single cell highlights the whole
+    // table (selecting/deleting/copying a table is the useful unit).
+    let (sel_a, sel_b) = view.buffer.selection_range();
+    let mut within_single_cell = false;
+    for ranges in tv.cell_ranges.iter().flatten() {
+        for (rs, re) in ranges {
+            if sel_a >= *rs && sel_b <= *re {
+                within_single_cell = true;
+            }
+        }
+    }
+    let whole_table_selected = sel_b > sel_a
+        && sel_a < last_end
+        && sel_b > first_start
+        && !within_single_cell;
+    let mut caret_rect: Option<Bounds<Pixels>> = None;
+    let mut caret_in_any_cell = false;
+    let mut fallback: Option<(usize, Bounds<Pixels>)> = None;
+    let mut y = origin.y;
+    let hover_here = view
+        .hover_table
+        .filter(|(ts, _)| *ts == tv.table_start)
+        .map(|(_, h)| h);
+    for (ri, row) in tv.grid.rows.iter().enumerate() {
+        let rh = tv.row_heights.get(ri).copied().unwrap_or(30.0);
+        if row.rule {
+            // Header separator: slightly thicker line under the header.
+            let total_w: f32 = tv.col_widths.iter().sum();
+            if whole_table_selected {
+                window.paint_quad(fill(
+                    Bounds::new(point(origin.x, y), size(px(total_w), px(rh))),
+                    theme.selection,
+                ));
+            }
+            let q = Bounds::new(point(origin.x, y + px(5.0)), size(px(total_w), px(2.0)));
+            window.paint_quad(fill(q, theme.border));
+            if hover_here == Some(TableHover::RuleBand(ri)) {
+                let total_w2: f32 = tv.col_widths.iter().sum();
+                let mut hl = theme.accent;
+                hl.a = 0.4;
+                window.paint_quad(fill(
+                    Bounds::new(point(origin.x, y), size(px(total_w2), px(rh))),
+                    hl,
+                ));
+            }
+            y += px(rh);
+            continue;
+        }
+        let is_header = tv
+            .grid
+            .rows
+            .iter()
+            .filter(|r| !r.rule)
+            .next()
+            .map(|r| r.addr_row)
+            == Some(row.addr_row)
+            && tv
+                .grid
+                .rows
+                .iter()
+                .position(|r| r.addr_row == row.addr_row)
+                .map(|i| {
+                    // Header = first data row when a rule follows it.
+                    let _ = i;
+                    true
+                })
+                .unwrap_or(false)
+            && tv
+                .grid
+                .rows
+                .get(
+                    tv.grid
+                        .rows
+                        .iter()
+                        .position(|r| r.addr_row == row.addr_row)
+                        .unwrap_or(0)
+                        + 1,
+                )
+                .map(|r| r.rule)
+                .unwrap_or(false);
+        let _ = is_header;
+        // Row background.
+        let total_w: f32 = tv.col_widths.iter().sum();
+        window.paint_quad(fill(
+            Bounds::new(point(origin.x, y), size(px(total_w), px(rh))),
+            if whole_table_selected {
+                theme.selection
+            } else if row.addr_row % 2 == 0 {
+                theme.bg
+            } else {
+                theme.table_alt
+            },
+        ));
+        for (ci, cell) in row.cells.iter().enumerate() {
+            let cw = tv.col_widths.get(ci).copied().unwrap_or(48.0);
+            let cx0 = tv.col_x.get(ci).copied().unwrap_or(0.0);
+            let raw_range = tv
+                .cell_ranges
+                .get(row.addr_row)
+                .and_then(|v| v.as_ref())
+                .and_then(|ranges| ranges.get(ci))
+                .copied();
+            // Active = caret within the full pipe-to-pipe segment
+            // (typed trailing spaces stay in the segment even though
+            // the trimmed content range excludes them).
+            let seg_range = raw_range.map(|(rs, re)| {
+                let text = &view.buffer.text;
+                let s0 = text[..rs].rfind('|').map(|i| i + 1).unwrap_or(rs);
+                let e0 = text[re..].find('|').map(|i| re + i).unwrap_or(re);
+                (s0, e0)
+            });
+            let is_active = matches!(seg_range, Some((s0, e0)) if caret >= s0 && caret <= e0);
+            let selected = match nav_here {
+                Some(n) => n.row == row.addr_row && n.col == ci,
+                None => is_active,
+            };
+            if selected {
+                window.paint_quad(fill(
+                    Bounds::new(point(origin.x + px(cx0), y), size(px(cw), px(rh))),
+                    theme.selection,
+                ));
+            }
+            // For the active cell, paint the pipe-to-pipe segment
+            // minus one padding space per side, so spaces typed at
+            // the edges are visible where the caret lands.
+            let raw_range = if is_active {
+                seg_range.map(|(s0, e0)| {
+                    let text = &view.buffer.text;
+                    let mut ds = s0;
+                    let mut de = e0;
+                    if ds < de && text.as_bytes()[ds] == b' ' {
+                        ds += 1;
+                    }
+                    if de > ds && text.as_bytes()[de - 1] == b' ' {
+                        de -= 1;
+                    }
+                    if ds > de {
+                        ds = de;
+                    }
+                    (ds, de)
+                })
+            } else {
+                raw_range
+            };
+            // Inactive cells show the full text; cookie tokens are
+            // painted faint (visible but unobtrusive). The active
+            // cell shows raw text in ink (editing).
+            let display_text: String = if is_active {
+                raw_range
+                    .map(|(rs, re)| view.buffer.text[rs..re].to_string())
+                    .unwrap_or_else(|| cell.clone())
+            } else {
+                cell.clone()
+            };
+            let fnt = font(crate::theme::DOC_FONT, gpui::FontWeight::NORMAL);
+            let runs: Vec<TextRun> = if is_active {
+                vec![TextRun {
+                    len: display_text.len(),
+                    font: fnt.clone(),
+                    color: theme.ink,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }]
+            } else {
+                cookie_segments(&display_text)
+                    .iter()
+                    .map(|(seg, tok)| TextRun {
+                        len: seg.len(),
+                        font: fnt.clone(),
+                        color: if *tok { theme.faint } else { theme.ink },
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    })
+                    .collect()
+            };
+            let line = window.text_system().shape_line(
+                SharedString::from(display_text.clone()),
+                px(14.5),
+                &runs,
+                None,
+            );
+            // Active cell with a width cookie: wrap the raw text the
+            // same way (caret/selection mapped through line ranges).
+            if is_active {
+                if let Some(nw) = tv.cookies.get(ci).and_then(|k| k.width) {
+                    if let Some((rs, re)) = raw_range {
+                        caret_in_any_cell = true;
+                        let raw = &view.buffer.text[rs..re];
+                        let ranges = wrap_cell_ranges(raw, nw);
+                        let nav_mode = nav_here.map(|n| n.mode);
+                        let (sa, sb) = view.buffer.selection_range();
+                        for (li, (ls, le)) in ranges.iter().enumerate() {
+                            let seg_text = &raw[*ls..*le];
+                            let srun = TextRun {
+                                len: seg_text.len(),
+                                font: fnt.clone(),
+                                color: theme.ink,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let seg_line = window.text_system().shape_line(
+                                SharedString::from(seg_text.to_string()),
+                                px(14.5),
+                                &[srun],
+                                None,
+                            );
+                            let ly = y + px(7.0 + li as f32 * 19.0);
+                            if selected {
+                                let ia = sa.max(rs + ls);
+                                let ib = sb.min(rs + le);
+                                if ib > ia {
+                                    let mut sel_color = theme.accent;
+                                    sel_color.a = 0.45;
+                                    let x0 = f32::from(seg_line.x_for_index(ia - rs - ls));
+                                    let x1 = f32::from(seg_line.x_for_index(ib - rs - ls));
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(origin.x + px(cx0 + 8.0 + x0), ly),
+                                            size(px((x1 - x0).max(0.0)), px(19.0)),
+                                        ),
+                                        sel_color,
+                                    ));
+                                }
+                            }
+                            let _ = seg_line.paint(
+                                point(origin.x + px(cx0 + 8.0), ly),
+                                px(16.0),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            if nav_mode != Some(TableMode::Nav) && caret_rect.is_none() {
+                                let local = caret.saturating_sub(rs);
+                                let last = li + 1 == ranges.len();
+                                if local >= *ls && (local < *le || (last && local <= *le)) {
+                                    let cxpos =
+                                        f32::from(seg_line.x_for_index(local - ls));
+                                    caret_rect = Some(Bounds::new(
+                                        point(origin.x + px(cx0 + 8.0 + cxpos), ly),
+                                        size(px(2.0), px(16.0)),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if ci + 1 < row.cells.len() {
+                        window.paint_quad(fill(
+                            Bounds::new(point(origin.x + px(cx0 + cw), y), size(px(1.0), px(rh))),
+                            theme.border,
+                        ));
+                    }
+                    continue;
+                }
+            }
+            if is_active {
+                caret_in_any_cell = true;
+                // Text selection overlay only in the highlighted cell
+                // (in Nav mode the caret may still sit in the old cell).
+                if selected {
+                    if let Some((rs, re)) = raw_range {
+                        let (sa, sb) = view.buffer.selection_range();
+                        let ia = sa.max(rs);
+                        let ib = sb.min(re);
+                        if ib > ia {
+                            let mut sel_color = theme.accent;
+                            sel_color.a = 0.45;
+                            let x0 = f32::from(line.x_for_index(ia - rs));
+                            let x1 = f32::from(line.x_for_index(ib - rs));
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(origin.x + px(cx0 + 8.0 + x0), y),
+                                    size(px((x1 - x0).max(0.0)), px(rh)),
+                                ),
+                                sel_color,
+                            ));
+                        }
+                    }
+                }
+                // Caret rect (painted by paint_layout): suppressed in
+                // Nav mode where the cell selection is the focus cue.
+                let nav_mode = nav_here.map(|n| n.mode);
+                if nav_mode != Some(TableMode::Nav) && caret_rect.is_none() {
+                    if let Some((rs, re)) = raw_range {
+                        let local = caret.saturating_sub(rs).min(re - rs);
+                        let cxpos = f32::from(line.x_for_index(local));
+                        caret_rect = Some(Bounds::new(
+                            point(origin.x + px(cx0 + 8.0 + cxpos), y + px(7.0)),
+                            size(px(2.0), px(16.0)),
+                        ));
+                    }
+                }
+            } else if caret_in_table_range {
+                // Caret on raw pipes/spaces between cells: remember
+                // the nearest cell boundary so the caret stays visible
+                // instead of vanishing inside the widget.
+                if let Some((rs, re)) = raw_range {
+                    let boundary = if caret < rs { rs } else { re };
+                    let dist = caret.abs_diff(boundary);
+                    let bx = if boundary == rs {
+                        cx0 + 8.0
+                    } else {
+                        cx0 + 8.0 + f32::from(line.width())
+                    };
+                    let rect = Bounds::new(
+                        point(origin.x + px(bx), y + px(7.0)),
+                        size(px(2.0), px(16.0)),
+                    );
+                    if fallback.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
+                        fallback = Some((dist, rect));
+                    }
+                }
+            }
+            // Text placement: the active cell shows raw text flowing
+            // from the left padding (caret math depends on it);
+            // inactive cells follow column alignment and wrap when a
+            // width cookie caps the column.
+            // Header cells stay left-aligned (like org-table-align);
+            // the numeric auto rule applies to data cells.
+            let align = if is_header {
+                ColAlign::Left
+            } else {
+                tv.aligns.get(ci).copied().unwrap_or(ColAlign::Left)
+            };
+            let align_x = |tw: f32| -> f32 {
+                match align {
+                    ColAlign::Right => cx0 + cw - 8.0 - tw,
+                    ColAlign::Center => cx0 + ((cw - tw) / 2.0).max(8.0),
+                    ColAlign::Left => cx0 + 8.0,
+                }
+            };
+            let cookie_w = tv.cookies.get(ci).and_then(|k| k.width);
+            if is_active || cookie_w.is_none() {
+                let tw = f32::from(line.width());
+                let tx = if is_active { cx0 + 8.0 } else { align_x(tw) };
+                let _ = line.paint(
+                    point(origin.x + px(tx), y + px(7.0)),
+                    px(16.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            } else {
+                // Wrap the visible text; cookie tokens ride faintly
+                // after the last wrapped line.
+                let visible = strip_cookie_tokens(&display_text);
+                let wrapped = wrap_cell_text(&visible, cookie_w.unwrap());
+                let mut last_end_x = cx0 + 8.0;
+                let nlines = wrapped.len();
+                for (li, wl) in wrapped.iter().enumerate() {
+                    let lrun = TextRun {
+                        len: wl.len(),
+                        font: fnt.clone(),
+                        color: theme.ink,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let wl_line = window.text_system().shape_line(
+                        SharedString::from(wl.clone()),
+                        px(14.5),
+                        &[lrun],
+                        None,
+                    );
+                    let tw = f32::from(wl_line.width());
+                    let tx = align_x(tw);
+                    if li + 1 == nlines {
+                        last_end_x = tx + tw;
+                    }
+                    let _ = wl_line.paint(
+                        point(origin.x + px(tx), y + px(7.0 + li as f32 * 19.0)),
+                        px(16.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                // Faint cookie tokens after the last line (aligned
+                // into the cell when there is no visible text).
+                let last_y = y + px(7.0 + (nlines.saturating_sub(1)) as f32 * 19.0);
+                let mut token_lines: Vec<(gpui::ShapedLine, f32)> = Vec::new();
+                let mut token_total = 0.0f32;
+                for (seg, tok) in cookie_segments(&display_text) {
+                    if !tok {
+                        continue;
+                    }
+                    let trun = TextRun {
+                        len: seg.len(),
+                        font: fnt.clone(),
+                        color: theme.faint,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let tline = window
+                        .text_system()
+                        .shape_line(SharedString::from(seg), px(14.5), &[trun], None);
+                    let tw = f32::from(tline.width());
+                    token_total += tw + 4.0;
+                    token_lines.push((tline, tw));
+                }
+                let mut tx = if visible.is_empty() {
+                    align_x(token_total.max(0.0))
+                } else {
+                    last_end_x + 4.0
+                };
+                for (tline, tw) in token_lines {
+                    let _ = tline.paint(
+                        point(origin.x + px(tx), last_y),
+                        px(16.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    tx += tw + 4.0;
+                }
+            }
+            // Cell right border (skipped for the last column: the
+            // outer frame draws that edge, else it doubles thick).
+            if ci + 1 < row.cells.len() {
+                window.paint_quad(fill(
+                    Bounds::new(point(origin.x + px(cx0 + cw), y), size(px(1.0), px(rh))),
+                    theme.border,
+                ));
+            }
+        }
+        // Thin separator under this row (rules draw their own line).
+        let next_is_rule = tv.grid.rows.get(ri + 1).map(|r| r.rule).unwrap_or(false);
+        if ri + 1 < tv.grid.rows.len() && !next_is_rule {
+            let total_w: f32 = tv.col_widths.iter().sum();
+            let (sep_color, sep_h) = if hover_here == Some(TableHover::RowBoundary(ri)) {
+                let mut c = theme.accent;
+                c.a = 0.6;
+                (c, 2.0)
+            } else {
+                (theme.border, 1.0)
+            };
+            window.paint_quad(fill(
+                Bounds::new(point(origin.x, y + px(rh - sep_h)), size(px(total_w), px(sep_h))),
+                sep_color,
+            ));
+        }
+        y += px(rh);
+    }
+    // Outer frame: thin lines on all four sides, like the frame
+    // dividers between windows.
+    let total_w: f32 = tv.col_widths.iter().sum();
+    let total_h = f32::from(y - origin.y);
+    window.paint_quad(fill(
+        Bounds::new(point(origin.x, origin.y), size(px(total_w), px(1.0))),
+        theme.border,
+    ));
+    window.paint_quad(fill(
+        Bounds::new(point(origin.x, y - px(1.0)), size(px(total_w), px(1.0))),
+        theme.border,
+    ));
+    window.paint_quad(fill(
+        Bounds::new(point(origin.x, origin.y), size(px(1.0), px(total_h))),
+        theme.border,
+    ));
+    window.paint_quad(fill(
+        Bounds::new(point(origin.x + px(total_w - 1.0), origin.y), size(px(1.0), px(total_h))),
+        theme.border,
+    ));
+    // Hover affordance on the outer edges (not the top): accent bar
+    // + a "+" at the middle — click inserts a column/row there.
+    if let Some(hover) = hover_here {
+        let mut bar = theme.accent;
+        bar.a = 0.55;
+        let (bx, by, bw, bh) = match hover {
+            TableHover::Left => (origin.x, origin.y, px(3.0), px(total_h)),
+            TableHover::Right => (origin.x + px(total_w - 3.0), origin.y, px(3.0), px(total_h)),
+            TableHover::Top => (origin.x, origin.y, px(total_w), px(3.0)),
+            TableHover::Bottom => (origin.x, y - px(3.0), px(total_w), px(3.0)),
+            TableHover::RuleBand(_) | TableHover::RowBoundary(_) => {
+                (origin.x, origin.y, px(0.0), px(0.0))
+            }
+        };
+        if bw > px(0.0) {
+            window.paint_quad(fill(Bounds::new(point(bx, by), size(bw, bh)), bar));
+            let prun = TextRun {
+                len: 1,
+                font: font(crate::theme::DOC_FONT, gpui::FontWeight::BOLD),
+                color: theme.accent,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let plus = window
+                .text_system()
+                .shape_line(SharedString::from("+"), px(16.0), &[prun], None);
+            let pw = f32::from(plus.width());
+            let (pxx, pyy) = match hover {
+                TableHover::Bottom => (
+                    origin.x + px((total_w - pw) / 2.0),
+                    y - px(26.0),
+                ),
+                TableHover::Top => (
+                    origin.x + px((total_w - pw) / 2.0),
+                    origin.y + px(4.0),
+                ),
+                _ => (
+                    bx + px((f32::from(bw) - pw) / 2.0) - px(1.0),
+                    origin.y + px((total_h - 16.0) / 2.0),
+                ),
+            };
+            let _ = plus.paint(point(pxx, pyy), px(16.0), TextAlign::Left, None, window, cx);
+        }
+    }
+    if let Some(rect) = caret_rect {
+        return Some((rect, theme.accent));
+    }
+    if !caret_in_any_cell {
+        if let Some((_, rect)) = fallback {
+            return Some((rect, theme.accent));
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Render + input handler
+// ---------------------------------------------------------------------------
+
+impl Render for EditorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .key_context("Editor")
+            .track_focus(&self.focus_handle(cx))
+            .cursor(gpui::CursorStyle::IBeam)
+            .size_full()
+            .on_action(cx.listener(Self::on_backspace))
+            .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_left))
+            .on_action(cx.listener(Self::on_right))
+            .on_action(cx.listener(Self::on_up))
+            .on_action(cx.listener(Self::on_down))
+            .on_action(cx.listener(Self::on_select_left))
+            .on_action(cx.listener(Self::on_select_right))
+            .on_action(cx.listener(Self::on_select_up))
+            .on_action(cx.listener(Self::on_select_down))
+            .on_action(cx.listener(Self::on_home))
+            .on_action(cx.listener(Self::on_end))
+            .on_action(cx.listener(Self::on_select_all))
+            .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_cut))
+            .on_action(cx.listener(Self::on_undo))
+            .on_action(cx.listener(Self::on_redo))
+            .on_action(cx.listener(Self::on_page_up))
+            .on_action(cx.listener(Self::on_newline))
+            .on_action(cx.listener(Self::on_page_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down_right))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(EditorElement { view: cx.entity() }),
+            )
+    }
+}
+
+fn offset_from_utf16(text: &str, utf16: usize) -> usize {
+    let mut units = 0usize;
+    for (i, c) in text.char_indices() {
+        if units >= utf16 {
+            return i;
+        }
+        units += c.len_utf16();
+    }
+    text.len()
+}
+
+fn offset_to_utf16(text: &str, offset: usize) -> usize {
+    text[..offset.min(text.len())]
+        .chars()
+        .map(|c| c.len_utf16())
+        .sum()
+}
+
+fn range_to_utf16(text: &str, r: &(usize, usize)) -> std::ops::Range<usize> {
+    offset_to_utf16(text, r.0)..offset_to_utf16(text, r.1)
+}
+
+impl EntityInputHandler for EditorView {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        actual_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.buffer.text.clone();
+        let start = offset_from_utf16(&text, range.start);
+        let end = offset_from_utf16(&text, range.end);
+        *actual_range = Some(range_to_utf16(&text, &(start, end)));
+        Some(text[start..end].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let (a, b) = self.buffer.selection_range();
+        Some(UTF16Selection {
+            range: range_to_utf16(&self.buffer.text, &(a, b)),
+            reversed: self.buffer.anchor > self.buffer.head,
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.buffer.text.clone();
+        let a = offset_from_utf16(&text, range.start);
+        let b = offset_from_utf16(&text, range.end);
+        self.buffer.anchor = a;
+        self.buffer.head = b;
+        cx.notify();
+    }
+
+    fn text_length_utf16(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        Some(offset_to_utf16(&self.buffer.text, self.buffer.text.len()))
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.marked_range
+            .map(|r| range_to_utf16(&self.buffer.text, &r))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_was_kill = false;
+        self.yank_span = None;
+        self.mark_mode = false;
+        if range.is_none() && self.typing_in_nav_replaces_cell(new_text) {
+            self.marked_range = None;
+            window.notify_text_input_changed(&self.focus_handle);
+            self.after_text_change(cx);
+            return;
+        }
+        let (start, end) = match range {
+            Some(r) => (
+                offset_from_utf16(&self.buffer.text.clone(), r.start),
+                offset_from_utf16(&self.buffer.text.clone(), r.end),
+            ),
+            None => self
+                .marked_range
+                .unwrap_or_else(|| self.buffer.selection_range()),
+        };
+        let group = if new_text.chars().count() == 1 && end - start <= 1 {
+            Group::Coalesce
+        } else {
+            Group::New
+        };
+        self.buffer.replace_range(start, end, new_text, group);
+        self.marked_range = None;
+        // Keep table_nav: typing inside a cell must not drop the
+        // widget's Edit state (Tab/ret/exit rely on it; leaving the
+        // table clears it via clear_stale_table_nav).
+        window.notify_text_input_changed(&self.focus_handle);
+        self.after_text_change(cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_was_kill = false;
+        self.yank_span = None;
+        self.mark_mode = false;
+        if range.is_none() && self.typing_in_nav_replaces_cell(new_text) {
+            self.marked_range = None;
+            window.notify_text_input_changed(&self.focus_handle);
+            self.after_text_change(cx);
+            return;
+        }
+        let (start, end) = match range {
+            Some(r) => {
+                let t = self.buffer.text.clone();
+                (offset_from_utf16(&t, r.start), offset_from_utf16(&t, r.end))
+            }
+            None => self
+                .marked_range
+                .unwrap_or_else(|| self.buffer.selection_range()),
+        };
+        self.buffer
+            .replace_range(start, end, new_text, Group::Coalesce);
+        if new_text.is_empty() {
+            self.marked_range = None;
+        } else {
+            self.marked_range = Some((start, start + new_text.len()));
+            if let Some(sel) = new_selected {
+                let base = offset_to_utf16(&self.buffer.text.clone(), start);
+                let a = offset_from_utf16(&self.buffer.text.clone(), base + sel.start);
+                let b = offset_from_utf16(&self.buffer.text.clone(), base + sel.end);
+                self.buffer.anchor = a;
+                self.buffer.head = b;
+            }
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        self.after_text_change(cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let text = self.buffer.text.clone();
+        let start = offset_from_utf16(&text, range.start);
+        let end = offset_from_utf16(&text, range.end);
+        // Fresh layout: platform IME queries arrive synchronously
+        // during key handling, before the next prepaint — answering
+        // from last frame's cache anchors the IME candidate UI (and
+        // its caret underline) at stale positions ("doubled caret"
+        // while typing).
+        self.refresh_layout_for_ime(window);
+        self.rect_for_src_range(start, end, window).map(|mut b| {
+            b.origin.x += bounds.left();
+            b.origin.y += bounds.top();
+            b
+        })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.refresh_layout_for_ime(window);
+        let off = self.offset_for_point(point, window)?;
+        Some(offset_to_utf16(&self.buffer.text.clone(), off))
+    }
+}
+
+impl EditorView {
+    /// Rebuild the layout synchronously so IME/platform queries never
+    /// see a stale (previous-frame) layout.
+    fn refresh_layout_for_ime(&mut self, window: &mut Window) -> Option<Rc<LayoutCache>> {
+        self.ensure_decorations();
+        let bounds = self.last_layout.as_ref()?.bounds;
+        let cache = build_layout(self, bounds, window);
+        self.last_layout = Some(cache.clone());
+        Some(cache)
+    }
+
+    fn rect_for_src_range(
+        &self,
+        start: usize,
+        end: usize,
+        window: &mut Window,
+    ) -> Option<Bounds<Pixels>> {
+        let cache = self.last_layout.as_ref()?;
+        for (ei, entry) in cache.entries.iter().enumerate() {
+            let top = cache.y_tops[ei] - self.scroll_y;
+            match entry {
+                LayoutEntry::Text(t) => {
+                    if end < t.src_start || start > t.src_end {
+                        continue;
+                    }
+                    let da = src_to_disp(t, start.max(t.src_start));
+                    let db = src_to_disp(t, end.min(t.src_end));
+                    let (ra, xa, ya) = t.position_for_disp(da);
+                    let (rb, xb, _) = t.position_for_disp(db);
+                    let _ = (ra, rb);
+                    return Some(Bounds::new(
+                        point(px(cache.content_x + xa), px(top + ya)),
+                        size(px((xb - xa).max(1.0)), px(t.line_height)),
+                    ));
+                }
+                LayoutEntry::Table(tv) => {
+                    let first = tv.grid.rows.first().map(|r| r.range.0).unwrap_or(0);
+                    let last = tv.grid.rows.last().map(|r| r.range.1).unwrap_or(0);
+                    if end < first || start > last {
+                        continue;
+                    }
+                    let mut acc = 0.0f32;
+                    for row in &tv.grid.rows {
+                        let rh = if row.rule { 12.0 } else { 30.0 };
+                        if !row.rule {
+                            if let Some(ranges) =
+                                tv.cell_ranges.get(row.addr_row).and_then(|v| v.as_ref())
+                            {
+                                for (ci, (rs, re)) in ranges.iter().enumerate() {
+                                    if start > *re || end < *rs {
+                                        continue;
+                                    }
+                                    let raw = &self.buffer.text[*rs..*re];
+                                    let run = TextRun {
+                                        len: raw.len(),
+                                        font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+                                        color: self.theme.ink,
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    let shaped = window.text_system().shape_line(
+                                        SharedString::from(raw.to_string()),
+                                        px(14.5),
+                                        &[run],
+                                        None,
+                                    );
+                                    let a = (start.max(*rs) - *rs).min(raw.len());
+                                    let b = (end.min(*re) - *rs).min(raw.len());
+                                    let x0 = f32::from(shaped.x_for_index(a));
+                                    let x1 = f32::from(shaped.x_for_index(b));
+                                    let col_x = tv.col_x.get(ci).copied().unwrap_or(0.0);
+                                    return Some(Bounds::new(
+                                        point(
+                                            px(cache.content_x + col_x + 8.0 + x0),
+                                            px(top + acc + 7.0),
+                                        ),
+                                        size(px((x1 - x0).max(1.0)), px(16.0)),
+                                    ));
+                                }
+                            }
+                        }
+                        acc += rh;
+                    }
+                    return Some(Bounds::new(
+                        point(px(cache.content_x), px(top)),
+                        size(px(1.0), px(16.0)),
+                    ));
+                }
+                LayoutEntry::Image {
+                    src_line_start,
+                    src_line_end,
+                    ..
+                } => {
+                    if start >= *src_line_start && start <= *src_line_end {
+                        return Some(Bounds::new(
+                            point(px(cache.content_x), px(top)),
+                            size(px(1.0), px(16.0)),
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goggle_worthy_counts_characters_not_bytes() {
+        assert!(!goggle_worthy("ї", "")); // one 2-byte letter deleted
+        assert!(!goggle_worthy("", "ї")); // one inserted
+        assert!(!goggle_worthy("a", ""));
+        assert!(!goggle_worthy("", ""));
+        assert!(goggle_worthy("її", "")); // two letters deleted
+        assert!(goggle_worthy("ab", "x")); // region replaced
+        assert!(goggle_worthy("", "ab")); // multi-char yank/insert
+    }
+
+    #[test]
+    fn spell_visible_suppresses_caret_word_only_while_quiet() {
+        let m = |start: usize, end: usize, word: &str| Misspelling {
+            start,
+            end,
+            word: word.to_string(),
+            lang: "en".to_string(),
+        };
+        let all = || vec![m(0, 4, "helo"), m(6, 11, "wrld")];
+        // Quiet (just typed): caret inside/at end of "helo" hides only it.
+        let vis = spell_visible(all(), 4, true);
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].word, "wrld");
+        // Caret just past the word (space typed) shows it right away.
+        assert_eq!(spell_visible(all(), 5, true).len(), 2);
+        // Not quiet (input finished): everything shows.
+        assert_eq!(spell_visible(all(), 2, false).len(), 2);
+    }
+
+    #[test]
+    fn word_range_spaces_and_punct_do_not_recurse() {
+        assert_eq!(word_range_at("a  b", 2), (2, 2));
+        assert_eq!(word_range_at("a = b", 2), (2, 2));
+        assert_eq!(word_range_at("hello world", 7), (6, 11));
+        assert_eq!(word_range_at("", 0), (0, 0));
+    }
+
+    #[test]
+    fn list_item_parsing() {
+        let t = "- apple\n";
+        let info = list_item_at(t, t.len() - 1).unwrap();
+        assert!(!info.content_empty);
+        assert_eq!(info.next_item_prefix(), "\n- ");
+        let t2 = "1. яблуко\n";
+        let info2 = list_item_at(t2, t2.len() - 1).unwrap();
+        assert_eq!(info2.next_item_prefix(), "\n2. ");
+        assert_eq!(info2.text_col, 3);
+        let t3 = "- [X] done\n";
+        let info3 = list_item_at(t3, t3.len() - 1).unwrap();
+        assert!(info3.checkbox);
+        assert_eq!(info3.next_item_prefix(), "\n- [ ] ");
+        let t4 = "- \n";
+        let info4 = list_item_at(t4, 2).unwrap();
+        assert!(info4.content_empty);
+        assert!(list_item_at("plain text\n", 3).is_none());
+    }
+
+    #[test]
+    fn list_parent_stops_at_heading() {
+        // Continuation line still finds its item…
+        let t = "- apple\n  continued\n";
+        assert!(list_parent_item(t, t.len() - 1).is_some());
+        // …but a heading below a list does not inherit the item above.
+        let t2 = "- apple\n* Gamma\n";
+        assert!(list_parent_item(t2, t2.len() - 1).is_none());
+        let t3 = "- apple\ncontinued\n* Gamma\nx\n";
+        assert!(list_parent_item(t3, t3.len() - 1).is_none());
+    }
+
+    #[test]
+    fn word_motion_positions() {
+        let t = "foo bar_baz  qux";
+        assert_eq!(word_forward_pos(t, 0), 3);
+        assert_eq!(word_forward_pos(t, 3), 11); // past space, through bar_baz
+        assert_eq!(word_forward_pos(t, 11), 16);
+        assert_eq!(word_forward_pos(t, 16), 16);
+        assert_eq!(word_backward_pos(t, 16), 13);
+        assert_eq!(word_backward_pos(t, 11), 4);
+        assert_eq!(word_backward_pos(t, 4), 0);
+        assert_eq!(word_backward_pos(t, 0), 0);
+        // Caret mid-word.
+        assert_eq!(word_forward_pos(t, 5), 11);
+        assert_eq!(word_backward_pos(t, 5), 4);
+        // Ukrainian text (multi-byte).
+        let u = "привіт світе";
+        assert_eq!(&u[word_forward_pos(u, 0)..], " світе");
+        assert_eq!(word_backward_pos(u, u.len()), 13);
+    }
+
+    #[test]
+    fn heading_insert_after_subtree_positions() {
+        let cfg = CoreConfig::default();
+        // Caret in A's body: insert before B, at A's level, no leading \n
+        // (subtree end already sits at a line start).
+        let t = "* A\nbody\n* B\n";
+        let (at, ins) = heading_insert_after_subtree(t, &cfg, t.find("body").unwrap());
+        assert_eq!(&t[at..], "* B\n", "insert before next heading");
+        assert_eq!(ins, "* \n");
+        // No next heading and no trailing newline: append on a new line.
+        let t2 = "* A\nbody";
+        let (at2, ins2) = heading_insert_after_subtree(t2, &cfg, t2.find("body").unwrap());
+        assert_eq!(at2, t2.len());
+        assert_eq!(ins2, "\n* ");
+        // Nested entry: same level as the caret's entry, after its subtree.
+        let t3 = "** A\nbody\n*** child\nx\n* B\n";
+        let (at3, ins3) = heading_insert_after_subtree(t3, &cfg, t3.find("child").unwrap());
+        assert_eq!(&t3[at3..], "* B\n");
+        assert_eq!(ins3, "*** \n");
+        // Before the first heading: level 1 above it.
+        let t4 = "intro\n* A\n";
+        let (at4, ins4) = heading_insert_after_subtree(t4, &cfg, 2);
+        assert_eq!(&t4[at4..], "* A\n");
+        assert_eq!(ins4, "* \n");
+    }
+}

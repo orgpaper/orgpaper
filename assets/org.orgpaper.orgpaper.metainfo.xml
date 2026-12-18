@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.orgpaper.orgpaper</id>
+  <name>Org Paper</name>
+  <summary>Typora-style WYSIWYG editor for plain .org files</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer_name>Org Paper</developer_name>
+  <description>
+    <p>
+      Org Paper is a Typora-style WYSIWYG editor for plain Org-mode files with
+      a quiet, Things-like agenda on top. Files on disk are the source of
+      truth; Org Paper keeps its index in SQLite and stays compatible with
+      concurrent Emacs editing.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.orgpaper.orgpaper.desktop</launchable>
+  <provides>
+    <binary>orgpaper</binary>
+  </provides>
+  <url type="homepage">https://github.com/orgpaper/orgpaper</url>
+  <categories>
+    <category>Office</category>
+    <category>TextEditor</category>
+  </categories>
+  <releases>
+    <release version="0.1.0" date="2026-12-16"/>
+  </releases>
+</component>

@@ -1,0 +1,790 @@
+//! Minibuffer (Vertico-style): a single-line prompt at the bottom of the
+//! frame with fuzzy-filtered candidates and marginalia annotations.
+//!
+//! The state machine ([`MiniState`]) is pure and unit-tested; the view
+//! renders it and implements a single-line `EntityInputHandler`.
+
+use std::path::PathBuf;
+
+use gpui::{
+    App, Bounds, Context, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ShapedLine,
+    SharedString, Style, Styled, TextRun, UTF16Selection, Window, actions, div, point, px, size,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::theme::Theme;
+
+actions!(
+    minibuffer,
+    [MbBackspace, MbDelete, MbLeft, MbRight, MbHome, MbEnd,]
+);
+
+pub fn bind_minibuffer_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("backspace", MbBackspace, Some("Minibuffer")),
+        KeyBinding::new("delete", MbDelete, Some("Minibuffer")),
+        KeyBinding::new("left", MbLeft, Some("Minibuffer")),
+        KeyBinding::new("right", MbRight, Some("Minibuffer")),
+        KeyBinding::new("home", MbHome, Some("Minibuffer")),
+        KeyBinding::new("end", MbEnd, Some("Minibuffer")),
+    ]);
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Payload {
+    Command(String),
+    BufferId(usize),
+    FilePath(PathBuf),
+    DirPath(PathBuf),
+    CaptureKey(String),
+    SearchEntry(PathBuf, usize),
+    TextInput,
+    Confirm(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub title: String,
+    pub annotation: String,
+    pub payload: Payload,
+}
+
+impl Candidate {
+    pub fn new(
+        title: impl Into<String>,
+        annotation: impl Into<String>,
+        payload: Payload,
+    ) -> Candidate {
+        Candidate {
+            title: title.into(),
+            annotation: annotation.into(),
+            payload,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiniMode {
+    Hidden,
+    Palette,
+    Buffers,
+    FindFile,
+    SaveAs,
+    SearchEntries,
+    Capture,
+    Confirm,
+    TextPrompt,
+}
+
+#[derive(Debug, Clone)]
+pub struct MiniState {
+    pub mode: MiniMode,
+    pub prompt: String,
+    pub input: String,
+    pub candidates: Vec<Candidate>,
+    pub filtered: Vec<usize>,
+    pub selected: usize,
+}
+
+/// Fuzzy subsequence score: consecutive runs and word-start hits score
+/// higher; case-insensitive. `None` = not a subsequence.
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let q: Vec<char> = query.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut score = 0i32;
+    let mut ti = 0usize;
+    let mut prev_hit_at: Option<usize> = None;
+    for qc in &q {
+        let mut found = None;
+        while ti < t.len() {
+            if t[ti].eq_ignore_ascii_case(qc) {
+                found = Some(ti);
+                break;
+            }
+            ti += 1;
+        }
+        let hit = found?;
+        score += 1;
+        if let Some(prev) = prev_hit_at {
+            if hit == prev + 1 {
+                score += 3;
+            }
+        }
+        if hit == 0 || !t[hit - 1].is_alphanumeric() {
+            score += 2;
+        }
+        prev_hit_at = Some(hit);
+        ti = hit + 1;
+    }
+    // Prefer shorter texts slightly.
+    score -= (t.len() / 16) as i32;
+    Some(score)
+}
+
+impl MiniState {
+    pub fn hidden() -> MiniState {
+        MiniState {
+            mode: MiniMode::Hidden,
+            prompt: String::new(),
+            input: String::new(),
+            candidates: Vec::new(),
+            filtered: Vec::new(),
+            selected: 0,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.mode != MiniMode::Hidden
+    }
+
+    pub fn open(&mut self, mode: MiniMode, prompt: impl Into<String>, candidates: Vec<Candidate>) {
+        self.mode = mode;
+        self.prompt = prompt.into();
+        self.input.clear();
+        self.candidates = candidates;
+        self.selected = 0;
+        self.refilter();
+    }
+
+    pub fn refilter(&mut self) {
+        let mut scored: Vec<(usize, i32)> = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| fuzzy_score(&self.input, &c.title).map(|s| (i, s)))
+            .collect();
+        scored.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
+        self.filtered = scored.into_iter().map(|(i, _)| i).collect();
+        if self.selected >= self.filtered.len() {
+            self.selected = 0;
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let n = self.filtered.len() as i32;
+        self.selected = (self.selected as i32 + delta).rem_euclid(n) as usize;
+    }
+
+    pub fn selected_candidate(&self) -> Option<&Candidate> {
+        self.filtered
+            .get(self.selected)
+            .map(|i| &self.candidates[*i])
+    }
+
+    /// Accept the current selection (or the raw input for TextPrompt /
+    /// file paths typed manually).
+    pub fn accept(&self) -> Option<Payload> {
+        if self.mode == MiniMode::TextPrompt {
+            return Some(Payload::TextInput);
+        }
+        self.selected_candidate().map(|c| c.payload.clone())
+    }
+
+    /// Visible slice window around the selection (max 8 rows).
+    pub fn visible_window(&self) -> Vec<usize> {
+        let max = 8usize;
+        if self.filtered.len() <= max {
+            return self.filtered.clone();
+        }
+        let start = self
+            .selected
+            .saturating_sub(max / 2)
+            .min(self.filtered.len() - max);
+        (start..start + max).collect()
+    }
+}
+
+// Single-line input view --------------------------------------------------------
+
+pub struct MinibufferView {
+    focus_handle: FocusHandle,
+    pub state: MiniState,
+    pub theme: Theme,
+    anchor: usize,
+    head: usize,
+    marked: Option<(usize, usize)>,
+    last_line: Option<ShapedLine>,
+    last_bounds: Option<Bounds<Pixels>>,
+}
+
+impl MinibufferView {
+    pub fn new(theme: Theme, cx: &mut Context<Self>) -> MinibufferView {
+        MinibufferView {
+            focus_handle: cx.focus_handle(),
+            state: MiniState::hidden(),
+            theme,
+            anchor: 0,
+            head: 0,
+            marked: None,
+            last_line: None,
+            last_bounds: None,
+        }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state.is_open()
+    }
+
+    pub fn open(
+        &mut self,
+        mode: MiniMode,
+        prompt: impl Into<String>,
+        candidates: Vec<Candidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.open(mode, prompt, candidates);
+        self.anchor = 0;
+        self.head = 0;
+        self.marked = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.state = MiniState::hidden();
+        cx.notify();
+    }
+
+    fn cursor(&self) -> usize {
+        self.head
+    }
+
+    fn set_input(&mut self, text: String, caret: usize) {
+        self.state.input = text;
+        self.anchor = caret;
+        self.head = caret;
+        self.state.selected = 0;
+        self.state.refilter();
+    }
+
+    fn replace(&mut self, start: usize, end: usize, s: &str) {
+        let mut t = self.state.input.clone();
+        t.replace_range(start..end, s);
+        let caret = start + s.len();
+        self.set_input(t, caret);
+    }
+
+    fn on_backspace(&mut self, _: &MbBackspace, window: &mut Window, cx: &mut Context<Self>) {
+        let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        if a == b {
+            if self.head > 0 {
+                let prev = prev_boundary(&self.state.input, self.head);
+                self.replace(prev, self.head, "");
+            }
+        } else {
+            self.replace(a, b, "");
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_delete(&mut self, _: &MbDelete, window: &mut Window, cx: &mut Context<Self>) {
+        let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        if a == b {
+            let next = next_boundary(&self.state.input, self.head);
+            if next != self.head {
+                self.replace(self.head, next, "");
+            }
+        } else {
+            self.replace(a, b, "");
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_left(&mut self, _: &MbLeft, _w: &mut Window, cx: &mut Context<Self>) {
+        self.head = prev_boundary(&self.state.input, self.head);
+        self.anchor = self.head;
+        cx.notify();
+    }
+
+    fn on_right(&mut self, _: &MbRight, _w: &mut Window, cx: &mut Context<Self>) {
+        self.head = next_boundary(&self.state.input, self.head);
+        self.anchor = self.head;
+        cx.notify();
+    }
+
+    fn on_home(&mut self, _: &MbHome, _w: &mut Window, cx: &mut Context<Self>) {
+        self.anchor = 0;
+        self.head = 0;
+        cx.notify();
+    }
+
+    fn on_end(&mut self, _: &MbEnd, _w: &mut Window, cx: &mut Context<Self>) {
+        self.head = self.state.input.len();
+        self.anchor = self.head;
+        cx.notify();
+    }
+
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        if let (Some(line), Some(bounds)) = (&self.last_line, self.last_bounds) {
+            let x = f32::from(ev.position.x) - f32::from(bounds.left());
+            let idx = line.closest_index_for_x(px(x.max(0.0)));
+            self.anchor = idx;
+            self.head = idx;
+            cx.notify();
+        }
+    }
+}
+
+fn prev_boundary(s: &str, off: usize) -> usize {
+    let upto = &s[..off.min(s.len())];
+    upto.grapheme_indices(true)
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn next_boundary(s: &str, off: usize) -> usize {
+    let from = &s[off.min(s.len())..];
+    from.grapheme_indices(true)
+        .nth(1)
+        .map(|(i, _)| off + i)
+        .unwrap_or(s.len())
+}
+
+impl Focusable for MinibufferView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+struct MbInputElement {
+    view: Entity<MinibufferView>,
+}
+
+struct MbPrepaint {
+    line: Option<ShapedLine>,
+    cursor_x: Option<f32>,
+}
+
+impl Element for MbInputElement {
+    type RequestLayoutState = ();
+    type PrepaintState = MbPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = gpui::Length::Definite(gpui::DefiniteLength::Fraction(1.0));
+        style.size.height = px(26.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _req: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> MbPrepaint {
+        let view = self.view.read(cx);
+        let text: SharedString = view.state.input.clone().into();
+        let style = window.text_style();
+        let run = TextRun {
+            len: text.len(),
+            font: style.font(),
+            color: view.theme.ink,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line = window
+            .text_system()
+            .shape_line(text, font_size, &[run], None);
+        let cursor_x = Some(f32::from(line.x_for_index(view.cursor())));
+        MbPrepaint {
+            line: Some(line),
+            cursor_x,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _req: &mut (),
+        prepaint: &mut MbPrepaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.handle_input(
+            &self.view.read(cx).focus_handle(cx),
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
+        if let Some(line) = &prepaint.line {
+            let _ = line.paint(
+                bounds.origin,
+                px(26.0),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        if let Some(x) = prepaint.cursor_x {
+            let theme = self.view.read(cx).theme;
+            let focused = self.view.read(cx).focus_handle.is_focused(window);
+            if focused {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(
+                        point(bounds.left() + px(x), bounds.top()),
+                        size(px(2.0), px(24.0)),
+                    ),
+                    theme.accent,
+                ));
+            }
+        }
+        self.view.update(cx, |view, _cx| {
+            if let Some(line) = prepaint.line.take() {
+                view.last_line = Some(line);
+            }
+            view.last_bounds = Some(bounds);
+        });
+    }
+}
+
+/// Title with the keybinding in parentheses colored separately:
+/// `find-file (` + accent keys + `)`. Only for command candidates
+/// whose title follows the `name (keys)` shape.
+fn title_spans(title: String, is_cmd: bool, t: Theme) -> gpui::Div {
+    if is_cmd && title.ends_with(')') {
+        if let Some(open) = title.rfind(" (") {
+            let (before, rest) = title.split_at(open + 2); // includes " ("
+            let keys = &rest[..rest.len() - 1]; // strip closing paren
+            return div()
+                .flex()
+                .flex_row()
+                .child(before.to_string())
+                .child(div().text_color(t.accent).child(keys.to_string()))
+                .child(")");
+        }
+    }
+    div().child(title)
+}
+
+impl Render for MinibufferView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        if !self.state.is_open() {
+            return div().into_any_element();
+        }
+        let total = self.state.filtered.len();
+        let prompt = self.state.prompt.clone();
+        let candidates: Vec<_> = self
+            .state
+            .visible_window()
+            .iter()
+            .map(|wi| {
+                let cand = &self.state.candidates[*wi];
+                let is_sel = *wi == self.state.selected;
+                let is_cmd = matches!(cand.payload, Payload::Command(_));
+                (cand.title.clone(), cand.annotation.clone(), is_sel, *wi, is_cmd)
+            })
+            .collect();
+        let entity = cx.entity();
+        div()
+            .flex()
+            .flex_col()
+            .key_context("Minibuffer")
+            .track_focus(&self.focus_handle(cx))
+            .cursor(gpui::CursorStyle::IBeam)
+            .on_action(cx.listener(Self::on_backspace))
+            .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_left))
+            .on_action(cx.listener(Self::on_right))
+            .on_action(cx.listener(Self::on_home))
+            .on_action(cx.listener(Self::on_end))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .bg(t.panel_bg)
+            .border_t_1()
+            .border_color(t.border)
+            .px(px(crate::theme::space(3.0)))
+            .py(px(crate::theme::space(1.5)))
+            .children(candidates.into_iter().map(|(title, ann, is_sel, _wi, is_cmd)| {
+                let entity2 = entity.clone();
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .px(px(crate::theme::space(2.0)))
+                    .py(px(3.0))
+                    .text_size(px(14.0))
+                    .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
+                        entity2.update(cx, |view, cx| {
+                            view.state.selected = _wi;
+                            cx.notify();
+                        });
+                    });
+                if is_sel {
+                    row = row.bg(t.selection).rounded_sm();
+                }
+                // Fixed-width title column: the annotation sits in a
+                // column right after it instead of the far edge, so
+                // the eye reads command → description in one pass.
+                row.child(
+                    div()
+                        .w(px(340.0))
+                        .flex_none()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(title_spans(title, is_cmd, t)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_color(t.muted)
+                        .child(ann),
+                )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(crate::theme::space(2.0)))
+                    .child(div().text_color(t.muted).child(prompt))
+                    .child(div().flex_1().child(MbInputElement { view: cx.entity() }))
+                    .child(div().text_color(t.faint).child(format!(
+                        "{}/{}",
+                        total,
+                        self.state.candidates.len()
+                    ))),
+            )
+            .into_any_element()
+    }
+}
+
+fn off16(text: &str, utf16: usize) -> usize {
+    let mut u = 0;
+    for (i, c) in text.char_indices() {
+        if u >= utf16 {
+            return i;
+        }
+        u += c.len_utf16();
+    }
+    text.len()
+}
+
+fn to16(text: &str, off: usize) -> usize {
+    text[..off.min(text.len())]
+        .chars()
+        .map(|c| c.len_utf16())
+        .sum()
+}
+
+impl EntityInputHandler for MinibufferView {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        actual: &mut Option<std::ops::Range<usize>>,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let t = self.state.input.clone();
+        let a = off16(&t, range.start);
+        let b = off16(&t, range.end);
+        *actual = Some(to16(&t, a)..to16(&t, b));
+        Some(t[a..b].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _i: bool,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        Some(UTF16Selection {
+            range: to16(&self.state.input, a)..to16(&self.state.input, b),
+            reversed: self.anchor > self.head,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.marked
+            .map(|(a, b)| to16(&self.state.input, a)..to16(&self.state.input, b))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (a, b) = match range {
+            Some(r) => {
+                let t = self.state.input.clone();
+                (off16(&t, r.start), off16(&t, r.end))
+            }
+            None => self
+                .marked
+                .unwrap_or((self.anchor.min(self.head), self.anchor.max(self.head))),
+        };
+        self.replace(a, b, new_text);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_sel: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (a, b) = match range {
+            Some(r) => {
+                let t = self.state.input.clone();
+                (off16(&t, r.start), off16(&t, r.end))
+            }
+            None => self
+                .marked
+                .unwrap_or((self.anchor.min(self.head), self.anchor.max(self.head))),
+        };
+        self.replace(a, b, new_text);
+        if new_text.is_empty() {
+            self.marked = None;
+        } else {
+            self.marked = Some((a, a + new_text.len()));
+            if let Some(sel) = new_sel {
+                let base = to16(&self.state.input, a);
+                let t = self.state.input.clone();
+                self.anchor = off16(&t, base + sel.start);
+                self.head = off16(&t, base + sel.end);
+            }
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let line = self.last_line.as_ref()?;
+        let t = self.state.input.clone();
+        let a = off16(&t, range.start);
+        let b = off16(&t, range.end);
+        Some(Bounds::new(
+            point(bounds.left() + line.x_for_index(a), bounds.top()),
+            size(
+                (line.x_for_index(b) - line.x_for_index(a)).max(px(1.0)),
+                px(24.0),
+            ),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let bounds = self.last_bounds?;
+        let line = self.last_line.as_ref()?;
+        let x = f32::from(point.x) - f32::from(bounds.left());
+        let idx = line.closest_index_for_x(px(x.max(0.0)));
+        Some(to16(&self.state.input.clone(), idx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_and_state() {
+        assert!(fuzzy_score("of", "Open File").is_some());
+        assert!(fuzzy_score("xyz", "Open File").is_none());
+        let mut st = MiniState::hidden();
+        st.open(
+            MiniMode::Palette,
+            "M-x ",
+            vec![
+                Candidate::new("Open file", "C-x C-f", Payload::Command("open-file".into())),
+                Candidate::new("Quit", "", Payload::Command("quit".into())),
+            ],
+        );
+        st.input = "op".into();
+        st.refilter();
+        assert_eq!(st.selected_candidate().unwrap().title, "Open file");
+        st.move_selection(1);
+        assert_eq!(st.selected_candidate().unwrap().title, "Open file"); // wraps (only 1)
+        st.input.clear();
+        st.refilter();
+        st.move_selection(1);
+        assert_eq!(st.selected_candidate().unwrap().title, "Quit");
+        st.move_selection(1);
+        assert_eq!(st.selected_candidate().unwrap().title, "Open file"); // wrap-around
+    }
+
+    #[test]
+    fn visible_window_uses_filtered_indices() {
+        // Regression: filtering down to a non-first candidate must
+        // show THAT candidate, not candidate 0.
+        let mut st = MiniState::hidden();
+        st.open(
+            MiniMode::FindFile,
+            "Find file: ",
+            vec![
+                Candidate::new("_old/", "directory", Payload::DirPath("/tmp/_old".into())),
+                Candidate::new("agenda.org · Agenda", "Org file", Payload::FilePath("/tmp/agenda.org".into())),
+                Candidate::new("inbox.org", "Org file", Payload::FilePath("/tmp/inbox.org".into())),
+            ],
+        );
+        st.input = "agenda".into();
+        st.refilter();
+        assert_eq!(st.filtered.len(), 1);
+        assert_eq!(st.visible_window(), vec![1]);
+        assert_eq!(st.selected_candidate().unwrap().title, "agenda.org · Agenda");
+    }
+}

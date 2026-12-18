@@ -1,0 +1,372 @@
+//! SQLite entry index: a cache over the user's `.org` files, never a
+//! source of truth. Rebuilt wholesale when the schema version mismatches.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use orgpaper_core::model::{Entry, Priority, TimestampData};
+use rusqlite::{Connection, params};
+
+const SCHEMA_VERSION: i64 = 2;
+const SEP: char = '\u{1f}';
+
+pub struct Index {
+    conn: Mutex<Connection>,
+}
+
+fn entry_to_row(e: &Entry) -> rusqlite::Result<EntryRow> {
+    Ok(EntryRow {
+        file: e.file.clone(),
+        start: e.start as i64,
+        heading_end: e.heading_end as i64,
+        subtree_end: e.subtree_end as i64,
+        level: e.level as i64,
+        todo: e.todo.clone(),
+        is_done: e.is_done,
+        commented: e.commented,
+        priority: e.priority.map(|p| p.cookie()),
+        title: e.title.clone(),
+        tags_all: e.tags_all.join(&SEP.to_string()),
+        tags_own: e.tags_own.join(&SEP.to_string()),
+        scheduled: e
+            .scheduled
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_rusqlite)?,
+        deadline: e
+            .deadline
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_rusqlite)?,
+        closed: e
+            .closed
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_rusqlite)?,
+        properties: serde_json::to_string(&e.properties).map_err(to_rusqlite)?,
+        body_timestamps: serde_json::to_string(&e.body_timestamps).map_err(to_rusqlite)?,
+        id: e.id.clone(),
+        effort: e.effort.clone(),
+    })
+}
+
+fn to_rusqlite(e: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+}
+
+struct EntryRow {
+    file: PathBuf,
+    start: i64,
+    heading_end: i64,
+    subtree_end: i64,
+    level: i64,
+    todo: Option<String>,
+    is_done: bool,
+    commented: bool,
+    priority: Option<String>,
+    title: String,
+    tags_all: String,
+    tags_own: String,
+    scheduled: Option<String>,
+    deadline: Option<String>,
+    closed: Option<String>,
+    properties: String,
+    body_timestamps: String,
+    id: Option<String>,
+    effort: Option<String>,
+}
+
+fn split_tags(s: &str) -> Vec<String> {
+    if s.is_empty() {
+        Vec::new()
+    } else {
+        s.split(SEP).map(|x| x.to_string()).collect()
+    }
+}
+
+fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
+    let de_ts = |opt: Option<String>| -> rusqlite::Result<Option<TimestampData>> {
+        match opt {
+            Some(s) => Ok(serde_json::from_str(&s).map_err(to_rusqlite)?),
+            None => Ok(None),
+        }
+    };
+    let props_json: String = r.get("properties")?;
+    Ok(Entry {
+        file: PathBuf::from(r.get::<_, String>("file")?),
+        start: r.get::<_, i64>("start")? as usize,
+        heading_end: r.get::<_, i64>("heading_end")? as usize,
+        subtree_end: r.get::<_, i64>("subtree_end")? as usize,
+        level: r.get::<_, i64>("level")? as usize,
+        todo: r.get("todo")?,
+        is_done: r.get::<_, i64>("is_done")? != 0,
+        commented: r.get::<_, i64>("commented")? != 0,
+        priority: r
+            .get::<_, Option<String>>("priority")?
+            .and_then(|s| Priority::parse(&s)),
+        title: r.get("title")?,
+        tags_all: split_tags(&r.get::<_, String>("tags_all")?),
+        tags_own: split_tags(&r.get::<_, String>("tags_own")?),
+        scheduled: de_ts(r.get("scheduled")?)?,
+        deadline: de_ts(r.get("deadline")?)?,
+        closed: de_ts(r.get("closed")?)?,
+        properties: serde_json::from_str(&props_json).map_err(to_rusqlite)?,
+        body_timestamps: serde_json::from_str(&r.get::<_, Option<String>>("body_timestamps")?.unwrap_or_else(|| "[]".to_string())).unwrap_or_default(),
+        id: r.get("id")?,
+        effort: r.get("effort")?,
+    })
+}
+
+const ENTRY_COLS: &str = "file, start, heading_end, subtree_end, level, todo, is_done, commented, priority, title, tags_all, tags_own, scheduled, deadline, closed, properties, body_timestamps, id, effort";
+
+impl Index {
+    pub fn open(path: &Path) -> Result<Index, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .map_err(|e| format!("cannot open index {}: {e}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .map_err(|e| e.to_string())?;
+        let version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let current: i64 = version.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if current != SCHEMA_VERSION {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS entries;
+                 DROP TABLE IF EXISTS files;
+                 DROP TABLE IF EXISTS entry_tags;
+                 CREATE TABLE files (path TEXT PRIMARY KEY, hash INTEGER NOT NULL, mtime INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE entries (
+                   file TEXT NOT NULL, start INTEGER NOT NULL, heading_end INTEGER NOT NULL,
+                   subtree_end INTEGER NOT NULL, level INTEGER NOT NULL, todo TEXT,
+                   is_done INTEGER NOT NULL DEFAULT 0, commented INTEGER NOT NULL DEFAULT 0,
+                   priority TEXT, title TEXT NOT NULL, tags_all TEXT NOT NULL DEFAULT '',
+                   tags_own TEXT NOT NULL DEFAULT '', scheduled TEXT, deadline TEXT, closed TEXT,
+                   properties TEXT NOT NULL DEFAULT '[]',
+                   body_timestamps TEXT NOT NULL DEFAULT '[]', id TEXT, effort TEXT
+                 );
+                 CREATE INDEX idx_entries_file ON entries(file);
+                 CREATE INDEX idx_entries_id ON entries(id);
+                 CREATE INDEX idx_entries_todo ON entries(todo, is_done);
+                 CREATE TABLE entry_tags (file TEXT NOT NULL, start INTEGER NOT NULL, tag TEXT NOT NULL);
+                 CREATE INDEX idx_tags_tag ON entry_tags(tag);
+                 CREATE INDEX idx_tags_file_start ON entry_tags(file, start);",
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
+                params![SCHEMA_VERSION.to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(Index {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Replace all entries for `file`.
+    pub fn upsert_file(&self, file: &Path, hash: u64, entries: &[Entry]) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "index lock poisoned")?;
+        let file_str = file.display().to_string();
+        conn.execute("BEGIN", []).map_err(|e| e.to_string())?;
+        let res = (|| -> Result<(), String> {
+            conn.execute(
+                "INSERT OR REPLACE INTO files(path, hash) VALUES(?1, ?2)",
+                params![file_str, hash as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM entries WHERE file=?1", params![file_str])
+                .map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM entry_tags WHERE file=?1", params![file_str])
+                .map_err(|e| e.to_string())?;
+            for e in entries {
+                let row = entry_to_row(e).map_err(|e| e.to_string())?;
+                conn.execute(
+                    &format!(
+                        "INSERT INTO entries({ENTRY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"
+                    ),
+                    params![
+                        row.file.display().to_string(),
+                        row.start,
+                        row.heading_end,
+                        row.subtree_end,
+                        row.level,
+                        row.todo,
+                        row.is_done as i64,
+                        row.commented as i64,
+                        row.priority,
+                        row.title,
+                        row.tags_all,
+                        row.tags_own,
+                        row.scheduled,
+                        row.deadline,
+                        row.closed,
+                        row.properties,
+                        row.body_timestamps,
+                        row.id,
+                        row.effort,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                for tag in &e.tags_all {
+                    conn.execute(
+                        "INSERT INTO entry_tags(file, start, tag) VALUES(?1, ?2, ?3)",
+                        params![file_str, e.start as i64, tag],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute("COMMIT", []).map_err(|e| e.to_string())?;
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", []);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_file(&self, file: &Path) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "index lock poisoned")?;
+        let f = file.display().to_string();
+        conn.execute("DELETE FROM files WHERE path=?1", params![f])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM entries WHERE file=?1", params![f])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM entry_tags WHERE file=?1", params![f])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn file_hash(&self, file: &Path) -> Option<u64> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT hash FROM files WHERE path=?1",
+            params![file.display().to_string()],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .map(|h| h as u64)
+    }
+
+    pub fn all_file_paths(&self) -> Vec<PathBuf> {
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        let mut stmt = match conn.prepare("SELECT path FROM files") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map(|rows| rows.filter_map(|r| r.ok()).map(PathBuf::from).collect())
+            .unwrap_or_default();
+        rows
+    }
+
+    /// All indexed entries (agenda/search working set).
+    pub fn all_entries(&self) -> Vec<Entry> {
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        let mut stmt = match conn.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries ORDER BY file, start"
+        )) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_and_then([], row_to_entry);
+        match rows {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Entries matching a free-text query: every space-separated term must
+    /// appear (case-insensitively) in the title or any tag.
+    pub fn search_entries(&self, query: &str) -> Vec<Entry> {
+        let terms: Vec<String> = query
+            .to_lowercase()
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        self.all_entries()
+            .into_iter()
+            .filter(|e| {
+                let title = e.title.to_lowercase();
+                terms.iter().all(|t| {
+                    title.contains(t.as_str())
+                        || e.tags_all
+                            .iter()
+                            .any(|tag| tag.to_lowercase().contains(t.as_str()))
+                        || e.file
+                            .display()
+                            .to_string()
+                            .to_lowercase()
+                            .contains(t.as_str())
+                })
+            })
+            .collect()
+    }
+
+    pub fn entry_by_id(&self, id: &str) -> Option<Entry> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            &format!("SELECT {ENTRY_COLS} FROM entries WHERE id=?1 LIMIT 1"),
+            params![id],
+            row_to_entry,
+        )
+        .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orgpaper_core::config::CoreConfig;
+    use orgpaper_core::model::parse_entries;
+
+    #[test]
+    fn index_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("orgpaper-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.sqlite");
+        let file = dir.join("a.org");
+        let src = "* TODO [#A] Ship it :work:\nSCHEDULED: <2026-12-20 Sun +1w>\n";
+        let cfg = CoreConfig::default();
+        let entries = parse_entries(src, &file, &cfg);
+        let idx = Index::open(&db).unwrap();
+        idx.upsert_file(&file, 42, &entries).unwrap();
+        assert_eq!(idx.file_hash(&file), Some(42));
+        let all = idx.all_entries();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].title, "Ship it");
+        assert_eq!(all[0].priority, Some(Priority::Letter('A')));
+        assert_eq!(all[0].scheduled.as_ref().unwrap().date, "2026-12-20");
+        assert_eq!(idx.search_entries("ship").len(), 1);
+        assert_eq!(idx.search_entries("nope").len(), 0);
+        idx.delete_file(&file).unwrap();
+        assert!(idx.all_entries().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

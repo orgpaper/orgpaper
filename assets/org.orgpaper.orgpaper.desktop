@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Org Paper
+Comment=Typora-style WYSIWYG editor for plain .org files
+Exec=orgpaper %F
+Icon=org.orgpaper.orgpaper
+Terminal=false
+Categories=Office;TextEditor;
+MimeType=text/org;text/x-org;
+Keywords=org;org-mode;notes;todo;agenda;editor;
+StartupWMClass=orgpaper

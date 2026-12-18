@@ -1,0 +1,55 @@
+* Known limitations
+
+This section lists features that are not yet supported or are planned for later versions. It also describes what is needed to add them.
+
+** Org keywords and file settings
+
+- =#+SETUPFILE:= is not supported yet. orgcst does not load setup files, so declarations such as =#+TODO:= inside a setup file are not applied to the current file.
+
+  As a workaround, TODO sequences can be defined globally in =init.org= using =[[todo]]= tables.
+
+  Proper support requires loading setup files recursively, preventing circular references, and merging their =#+TODO:=, =#+TAGS:=, =#+PRIORITIES:= and =#+FILETAGS:= declarations with those of the current file.
+
+- =#+PROPERTY:= defaults are parsed as ordinary properties, but are not yet used to provide default values in the UI. For example, values defined through =Effort_ALL= are not available in inspector completion lists.
+
+  This requires collecting file-level property defaults in the core and making them available to the inspector.
+
+- =#+PRIORITIES:= declarations are parsed and agenda sorting uses priority letters. However, custom priority ranges are not yet fully supported in the inspector when cycling priorities with =Shift+Up= / =Shift+Down=.
+
+The following keywords are already supported:
+
+- =#+TODO:= -- per-file TODO sequences.
+- =#+TAGS:= and =#+FILETAGS:= -- tag inheritance.
+- =#+CATEGORY:=
+- =#+ARCHIVE:=
+- =#+TITLE:= -- used in =C-x C-f= file candidates and fuzzy search.
+
+** Agenda
+
+- Clock report grid -- hourly bars with a current-time marker, similar to =org-agenda-clockreport=. The existing day and week views work without it.
+- Timestamp events with time ranges -- start and end times are taken from the first matching occurrence. Multi-day events are not yet displayed with day markers such as =Day 1/7=.
+- Repeater counts (=Sched. Nx:=) are not displayed yet. Repeated timestamps currently use the regular =Sched.:= / =Scheduled:= labels.
+
+** Capture
+
+The following template escapes are not supported:
+
+- =%(sexp)= -- requires Elisp evaluation.
+- =%[file]= -- inserts the contents of an external file.
+- =%:keyword= -- inserts values from context-dependent properties.
+
+Elisp evaluation is intentionally not supported.
+
+Tag prompts (=%^g=) and date prompts (=%^t=) are handled through the minibuffer.
+
+** Editor and windows
+
+- Splitting a buffer into multiple panes keeps the text synchronized, but each pane has its own undo history. Undo operations are not shared between panes.
+- Diary-sexp timestamps (=<%%(diary...)>=) are not supported.
+- =org-log-done = "note"= does not yet prompt for a state-change note. It currently behaves like =time= and only adds the =CLOSED:= timestamp.
+
+** Spell checking
+
+The modeline currently displays the available languages and the number of spelling errors in the current buffer.
+
+Interactive suggestions and the ability to add words to the personal dictionary directly from the editor are not implemented yet.

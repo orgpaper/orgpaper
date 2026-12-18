@@ -1,0 +1,169 @@
+#+title: orgpaper-core
+#+author: Vadym-Valdis Yudaiev
+#+language: en
+
+Org Paper is a WYSIWYG editor for plain =.org= files, with an integrated agenda for managing tasks and keeping track of upcoming events.
+
+Files on disk are always the source of truth. The SQLite index is only used to speed up searches and queries. Org Paper never regenerates files from an AST, so existing formatting and text are preserved. Emacs can also work with the same files at the same time. Changes are picked up through a file watcher, writes are checked against file hashes, and Emacs =.#= lock files are respected.
+
+* Repositories
+
+| Repository      | Description                                                                                                                                                          |
+|-----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `orgcst`        | Fork of vbuzin/orgcst 0.4.0. A lossless Org parser based on Rowan CST. Currently pinned and unmodified.                                                              |
+| `orgpaper-core` | Core Org functionality: entry model, agenda queries, editing operations, table formulas, capture templates, and spellcheck tokenization. No I/O or GUI dependencies. |
+| `orgpaper`      | Main application repository. Contains the Rust workspace and the GPUI application.                                                                                   |
+
+The =orgpaper= workspace consists of:
+
+- =orgpaper-service= -- application backend: configuration, indexing, file watching, safe writes, and spell checking.
+- =orgpaper-platform= -- OS-specific functionality, with separate implementations for macOS and Linux, plus a fallback.
+- =orgpaper-app= -- GPUI application and the `orgpaper` executable.
+
+All repositories are part of the [[https://github.com/orgpaper][orgpaper]] GitHub organization.
+
+* Build and run
+
+#+begin_src sh
+cargo build -p orgpaper-app
+./target/debug/orgpaper
+#+end_src
+
+** Fonts and dictionaries
+
+For the intended appearance, install Iosevka Aile and Iosevka Term Curly. If they are not available, the application falls back to system fonts.
+
+Hunspell dictionaries are detected automatically in common system locations:
+
+- =/usr/share/hunspell=
+- =/usr/share/myspell/dicts=
+- Homebrew locations on macOS
+
+A custom dictionary location can be set through =spell_path= in the configuration.
+
+** Configuration and data
+
+- Configuration: =config_dir/orgpaper/init.org=
+- Org directory: =~/org= by default (=org_dir=)
+- SQLite index: =data_dir/orgpaper/index.sqlite=
+- Personal spell dictionary: =user-dictionary.txt= next to the configuration.
+
+* Packaging
+
+Build artifacts are placed in =dist/= by default. Set =DIST_DIR= to use another location.
+
+Packaging commands are available through the =Justfile=. Run =just --list= to see all available commands, or use the scripts directly.
+
+** macOS
+
+Run these commands on macOS:
+
+#+begin_src sh
+just package-macos-x86_64
+just package-macos-arm64
+just package-macos-universal   # build a universal binary with lipo
+just package-macos-all         # build all architectures
+#+end_src
+
+These commands produce =.dmg= packages containing the application.
+
+** Linux
+
+Run these commands on Linux:
+
+#+begin_src sh
+just package-appimage-x86_64
+just package-appimage-arm64
+just package-deb-x86_64
+just package-deb-arm64
+just package-tarball-x86_64
+just package-linux-all         # all formats for x86_64 and arm64
+#+end_src
+
+Available formats:
+
+- AppImage
+- Debian packages (=.deb=)
+- Portable =.tar.gz= archive
+
+** Packaging scripts
+
+Individual scripts support the following arguments:
+
+- =--arch= -- target architecture.
+- =--profile release|debug= -- build profile.
+- =--skip-build= -- skip the build step.
+- =--binary <path>= -- use an existing binary.
+
+The scripts have a few additional requirements and options:
+
+- =scripts/package-macos.sh= -- builds macOS application packages.
+- =scripts/package-appimage.sh= -- builds AppImage packages using =appimagetool= and =squashfs-tools=.
+- =scripts/package-deb.sh= -- builds Debian packages using =dpkg-deb= or, if unavailable, =ar= and =tar=.
+- =scripts/package-tarball.sh= -- creates a Linux archive with the application binary, desktop entry, icon, AppStream metadata, and licenses.
+
+macOS builds for both architectures can be made on one Mac, provided both Rust targets are installed. Linux builds must run on Linux; cross-building Linux =arm64= from =x86_64= needs an aarch64 linker/toolchain.
+
+** Nix
+
+=package.nix= provides a nixpkgs-style package derivation, including Linux dependencies and the required GPU and fontconfig library paths.
+
+The flake provides packages for =x86_64-linux= and =aarch64-linux=.
+
+#+begin_src sh
+nix build .#orgpaper
+nix run .#orgpaper
+nix develop
+#+end_src
+
+=nix develop= opens a development shell with the required Rust toolchain and packaging tools.
+
+* Design notes
+
+** Backend and frontend
+
+=orgpaper-service= does not depend on GPUI. The application owns an =OrgService= behind an =Arc= and uses =ServiceBridge= to receive events from the service.
+
+File watcher polling runs as a GPUI task, and service events are forwarded to the views that need them.
+
+** Editor
+
+The editor buffer stores plain text. Syntax highlighting and other visual changes are handled separately using display segments derived from the orgcst tree.
+
+Org markers are hidden where possible and become visible when the caret moves over them. Wrapped lines are rendered using a custom GPUI element and =shape_text=.
+
+Editing operations return line-level changes, so only affected lines need to be repainted.
+
+** Org compatibility
+
+Org syntax and existing file contents are preserved wherever possible. Planning timestamps follow the canonical =DEADLINE=, =SCHEDULED=, =CLOSED= order.
+
+Table separators are calculated from column widths. The table formula DSL does not execute Elisp or Calc.
+
+** Differences from Emacs
+
+Some default behaviors differ from Emacs and are documented in =orgpaper-core=:
+
+- Agenda deduplication is enabled by default.
+- Drawers are folded by default in the GUI.
+- The table formula DSL provides additional functions such as =sum= and =lookup=.
+- Diary-sexp timestamps are not supported in v1.
+
+* Non-goals in v1
+
+The following features are not planned for the first version:
+
+- Export to other formats.
+- Babel and source block execution.
+- Elisp and Calc formula execution.
+- LaTeX previews.
+- org-plot.
+- Clocktable and habits.
+- Alternative keymap profiles.
+- Windows support.
+
+* License
+
+Apache-2.0.
+
+The =spellbook= library is used under its MPL-2.0 license.

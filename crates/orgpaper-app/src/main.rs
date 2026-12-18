@@ -1,0 +1,105 @@
+mod buffer;
+mod decorations;
+mod editor;
+mod keymap;
+mod minibuffer;
+mod theme;
+mod workspace;
+
+use std::sync::Arc;
+
+use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use orgpaper_service::OrgService;
+
+use workspace::{QuitApp, WorkspaceView};
+
+fn main() {
+    let service = match OrgService::with_default_locations() {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("orgpaper: failed to initialize service: {e}");
+            std::process::exit(1);
+        }
+    };
+    let _ = service.start_watcher(300);
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        editor::bind_editor_keys(cx);
+        minibuffer::bind_minibuffer_keys(cx);
+        workspace::bind_app_keys(cx);
+        cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
+
+        // Initial index scan on a background task.
+        let svc_scan = service.clone();
+        cx.background_spawn(async move {
+            let _ = svc_scan.rescan_all();
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        let service2 = service.clone();
+        // macOS: transparent titlebar, app-drawn traffic lights.
+        // Linux: no titlebar option and client-side decorations forced —
+        // the app draws a GNOME-style headerbar itself (centered title,
+        // window controls at the end). Without forcing Client, GPUI
+        // asks the compositor for server decorations: GNOME falls back
+        // to client, but KDE would draw its own titlebar around ours.
+        #[cfg(target_os = "macos")]
+        let (titlebar, window_decorations) = (
+            Some(gpui::TitlebarOptions {
+                title: Some(gpui::SharedString::from("Org Paper")),
+                appears_transparent: true,
+                // Native buttons vanish on inactive windows with a
+                // transparent titlebar; the app draws its own.
+                traffic_light_position: Some(gpui::point(px(-100.0), px(-100.0))),
+            }),
+            None,
+        );
+        #[cfg(target_os = "linux")]
+        let (titlebar, window_decorations) =
+            (None, Some(gpui::WindowDecorations::Client));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let (titlebar, window_decorations) = (Some(gpui::TitlebarOptions {
+            title: Some(gpui::SharedString::from("Org Paper")),
+            appears_transparent: true,
+            traffic_light_position: Some(gpui::point(px(-100.0), px(-100.0))),
+        }), None);
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar,
+                window_decorations,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let ws = cx.new(|cx| WorkspaceView::new(service2.clone(), cx));
+                WorkspaceView::install_interceptor(ws.downgrade(), cx);
+                let dark = matches!(
+                    window.appearance(),
+                    gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+                );
+                ws.update(cx, |ws, cx| {
+                    ws.apply_system_appearance(dark, cx);
+                    ws.wire_all_editors(cx);
+                });
+                ws
+            },
+        );
+        // NOTE: dropping this Task would cancel window creation — GPUI
+        // Task handles cancel on drop. Keep it alive in a spawn (same
+        // pattern as GPUI's own input.rs example), then focus/activate.
+        cx.spawn(async move |cx| match opening.await {
+            Ok(window_handle) => {
+                eprintln!("orgpaper: window opened");
+                let _ = window_handle.update(cx, |view: &mut WorkspaceView, window, cx| {
+                    view.focus_focused_editor(window, cx);
+                    cx.activate(true);
+                });
+            }
+            Err(e) => {
+                eprintln!("orgpaper: failed to open window: {e:?}");
+            }
+        })
+        .detach();
+    });
+}
