@@ -49,6 +49,16 @@ pub struct AppConfig {
     /// File opened at startup instead of the scratch buffer.
     #[serde(default, deserialize_with = "expand_tilde_opt")]
     pub startup_doc: Option<PathBuf>,
+    /// Default directory for find-file (C-x C-f) when the active
+    /// buffer has no file path (e.g. *scratch*). Default `$HOME`.
+    #[serde(default = "default_find_file_dir", deserialize_with = "expand_tilde")]
+    pub find_file_dir: PathBuf,
+    /// Key sequence toggling the sidebar (default `C-c s`).
+    #[serde(default = "default_sidebar_key")]
+    pub sidebar_key: String,
+    /// Key sequence toggling the inspector (default `C-c i`).
+    #[serde(default = "default_inspector_key")]
+    pub inspector_key: String,
     #[serde(default)]
     pub theme: ThemeChoice,
     /// Keybinding profile name; v1 ships `emacs` only.
@@ -63,7 +73,10 @@ pub struct AppConfig {
     pub spell_path: std::collections::HashMap<String, PathBuf>,
     /// Files the agenda searches (`org-agenda-files`); relative to
     /// `org_dir` unless absolute. Defaults to inbox + agenda.
-    #[serde(default = "default_agenda_files", deserialize_with = "expand_tilde_list")]
+    #[serde(
+        default = "default_agenda_files",
+        deserialize_with = "expand_tilde_list"
+    )]
     pub agenda_files: Vec<PathBuf>,
     /// Agenda toggle key sequence (Emacs `C-c a` by default).
     #[serde(default = "default_agenda_key")]
@@ -84,14 +97,23 @@ fn default_org_dir() -> PathBuf {
 }
 
 fn default_agenda_files() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("inbox.org"),
-        PathBuf::from("agenda.org"),
-    ]
+    vec![PathBuf::from("inbox.org"), PathBuf::from("agenda.org")]
 }
 
 fn default_agenda_key() -> String {
     "C-c a".to_string()
+}
+
+fn default_find_file_dir() -> PathBuf {
+    default_home()
+}
+
+fn default_sidebar_key() -> String {
+    "C-c s".to_string()
+}
+
+fn default_inspector_key() -> String {
+    "C-c i".to_string()
 }
 
 /// Default capture templates (converted from the classic Emacs
@@ -111,7 +133,9 @@ pub fn default_capture_templates() -> Vec<CaptureTemplateCfg> {
             name: "Scheduled Task".to_string(),
             file: "inbox.org".to_string(),
             headline: Some("Tasks".to_string()),
-            template: "* TODO %^{Task title}\nSCHEDULED: %^t\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?".to_string(),
+            template:
+                "* TODO %^{Task title}\nSCHEDULED: %^t\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?"
+                    .to_string(),
         },
         CaptureTemplateCfg {
             key: "l".to_string(),
@@ -176,6 +200,9 @@ impl Default for AppConfig {
         AppConfig {
             org_dir: default_org_dir(),
             startup_doc: None,
+            find_file_dir: default_find_file_dir(),
+            sidebar_key: default_sidebar_key(),
+            inspector_key: default_inspector_key(),
             theme: ThemeChoice::default(),
             keymap_profile: default_keymap(),
             agenda_files: default_agenda_files(),
@@ -294,6 +321,9 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         ThemeChoice::System => "system",
     };
     let org_dir = cfg.org_dir.display().to_string();
+    let find_file_dir = cfg.find_file_dir.display().to_string();
+    let sidebar_key = &cfg.sidebar_key;
+    let inspector_key = &cfg.inspector_key;
     let startup = match &cfg.startup_doc {
         Some(p) => format!(
             "startup_doc = \"{}\"\n",
@@ -314,7 +344,10 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
     let mut capture_toml = String::new();
     for t in &cfg.capture_templates {
         capture_toml.push_str("[[capture_templates]]\n");
-        capture_toml.push_str(&format!("key = {:?}\nname = {:?}\nfile = {:?}\n", t.key, t.name, t.file));
+        capture_toml.push_str(&format!(
+            "key = {:?}\nname = {:?}\nfile = {:?}\n",
+            t.key, t.name, t.file
+        ));
         if let Some(h) = &t.headline {
             capture_toml.push_str(&format!("headline = {:?}\n", h));
         }
@@ -332,15 +365,20 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
          #+end_src\n\n\
          * Files\n\
          org_dir is where your Org files live. startup_doc (optional) is\n\
-         opened at launch instead of the scratch buffer.\n\n\
+         opened at launch instead of the scratch buffer. find_file_dir is\n\
+         where C-x C-f starts for buffers without a file (default $HOME).\n\n\
          #+begin_src toml\n\
          org_dir = \"{org_dir}\"\n\
          {startup}\
+         find_file_dir = \"{find_file_dir}\"\n\
          #+end_src\n\n\
          * Keybindings\n\
-         Keymap profile; v1 ships \"emacs\" only.\n\n\
+         Keymap profile; v1 ships \"emacs\" only. sidebar_key /\n\
+         inspector_key toggle the sidebar / inspector panels.\n\n\
          #+begin_src toml\n\
          keymap_profile = \"{}\"\n\
+         sidebar_key = \"{sidebar_key}\"\n\
+         inspector_key = \"{inspector_key}\"\n\
          #+end_src\n\n\
          * Line numbers\n\
          Show absolute line numbers in the gutter of every window at\n\
@@ -433,7 +471,8 @@ pub fn load_config(loc: &Locations) -> Result<AppConfig, String> {
 pub fn save_config(loc: &Locations, cfg: &AppConfig) -> Result<(), String> {
     loc.ensure_dirs()?;
     let body = toml::to_string_pretty(cfg).map_err(|e| format!("cannot serialize config: {e}"))?;
-    let text = format!("# Org Paper configuration (generated defaults — edit and restart).\n{body}");
+    let text =
+        format!("# Org Paper configuration (generated defaults — edit and restart).\n{body}");
     std::fs::write(&loc.config_file, text)
         .map_err(|e| format!("cannot write {}: {e}", loc.config_file.display()))
 }
@@ -445,7 +484,10 @@ pub fn toml_path() -> PathBuf {
 pub fn path_is_org(p: &Path) -> bool {
     // `.org_archive` files are ordinary Org buffers (the standard
     // archive target naming: `file.org_archive`).
-    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     name.ends_with(".org") || name.ends_with(".org_archive")
 }
 

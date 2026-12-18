@@ -63,6 +63,16 @@ pub struct FileEntry {
     pub is_org: bool,
 }
 
+/// One entry of a single directory listing (find-file + Files tree).
+/// `is_dir` follows symlinks. Hidden entries are included; callers
+/// decide whether to show them.
+#[derive(Debug, Clone)]
+pub struct DirEntryInfo {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_org: bool,
+}
+
 /// Canonicalize a path when it exists (macOS `/var` vs `/private/var`
 /// must not split index keys), else return it unchanged.
 pub fn canon_path(p: &Path) -> PathBuf {
@@ -226,6 +236,40 @@ impl OrgService {
         out
     }
 
+    /// List one directory (non-recursive): directories first, then
+    /// files, each group sorted by name. Symlinks to directories
+    /// count as directories; broken symlinks count as files.
+    /// Permission errors surface as `Err` with a readable message.
+    pub fn list_dir_entries(&self, dir: &Path) -> Result<Vec<DirEntryInfo>, String> {
+        let rd =
+            std::fs::read_dir(dir).map_err(|e| format!("Cannot open {}: {e}", dir.display()))?;
+        let mut dirs: Vec<DirEntryInfo> = Vec::new();
+        let mut files: Vec<DirEntryInfo> = Vec::new();
+        for entry in rd {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let is_dir = std::fs::metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            let info = DirEntryInfo {
+                is_org: path_is_org(&path),
+                path,
+                is_dir,
+            };
+            if is_dir {
+                dirs.push(info);
+            } else {
+                files.push(info);
+            }
+        }
+        let by_name =
+            |a: &DirEntryInfo, b: &DirEntryInfo| a.path.file_name().cmp(&b.path.file_name());
+        dirs.sort_by(by_name);
+        files.sort_by(by_name);
+        dirs.extend(files);
+        Ok(dirs)
+    }
+
     pub fn org_files(&self) -> Vec<PathBuf> {
         self.list_files()
             .into_iter()
@@ -342,6 +386,11 @@ impl OrgService {
 
     // -- file read/write ------------------------------------------------------
 
+    /// Current on-disk content hash, when the file can be read.
+    pub fn disk_hash(&self, path: &Path) -> Option<u64> {
+        fsio::hash_file(path).ok()
+    }
+
     pub fn read_file(&self, path: &Path) -> Result<(String, u64), String> {
         let text = fsio::read_text(path)?;
         Ok((text.clone(), fsio::hash_text(&text)))
@@ -385,23 +434,141 @@ impl OrgService {
         std::fs::create_dir_all(path).map_err(|e| format!("cannot create {}: {e}", path.display()))
     }
 
+    // -- filesystem operations (rename/move/copy for Files) -------------------
+
+    /// Rename `old` to `new` (the link itself when `old` is a symlink).
+    /// Cross-device moves fall back to copy+delete.
+    pub fn rename_path(&self, old: &Path, new: &Path) -> Result<PathBuf, String> {
+        self.move_path(old, new)?;
+        Ok(new.to_path_buf())
+    }
+
+    /// Move a file/dir/symlink to `new`, which must not already exist
+    /// as a different entry handled by the caller (overwrite of a file
+    /// is allowed by `fs::rename` semantics on Unix).
+    pub fn move_path(&self, src: &Path, dst: &Path) -> Result<(), String> {
+        if let Some(parent) = dst.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                return Err(format!(
+                    "destination directory does not exist: {}",
+                    parent.display()
+                ));
+            }
+        }
+        match std::fs::rename(src, dst) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                self.copy_path(src, dst).and_then(|()| remove_path(src))
+            }
+            Err(e) => Err(format!(
+                "cannot move {} to {}: {e}",
+                src.display(),
+                dst.display()
+            )),
+        }
+    }
+
+    /// Recursive copy preserving symlinks as symlinks.
+    pub fn copy_path(&self, src: &Path, dst: &Path) -> Result<(), String> {
+        let md = std::fs::symlink_metadata(src)
+            .map_err(|e| format!("cannot stat {}: {e}", src.display()))?;
+        if md.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = std::fs::read_link(src)
+                    .map_err(|e| format!("cannot read link {}: {e}", src.display()))?;
+                std::os::unix::fs::symlink(&target, dst).map_err(|e| {
+                    format!("cannot copy {} to {}: {e}", src.display(), dst.display())
+                })?;
+                return Ok(());
+            }
+            #[cfg(not(unix))]
+            {
+                return std::fs::copy(src, dst).map(|_| ()).map_err(|e| {
+                    format!("cannot copy {} to {}: {e}", src.display(), dst.display())
+                });
+            }
+        }
+        if md.is_dir() {
+            std::fs::create_dir_all(dst)
+                .map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+            let rd = std::fs::read_dir(src)
+                .map_err(|e| format!("cannot open {}: {e}", src.display()))?;
+            for entry in rd {
+                let entry = entry.map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+                self.copy_path(&entry.path(), &dst.join(entry.file_name()))?;
+            }
+            Ok(())
+        } else {
+            std::fs::copy(src, dst)
+                .map(|_| ())
+                .map_err(|e| format!("cannot copy {} to {}: {e}", src.display(), dst.display()))
+        }
+    }
+
+    /// Copy `src` next to itself as "<stem> copy<ext>" ("<stem> copy 2…").
+    pub fn duplicate_path(&self, src: &Path) -> Result<PathBuf, String> {
+        let parent = src.parent().unwrap_or_else(|| Path::new("."));
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "copy".to_string());
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+            _ => (name.clone(), String::new()),
+        };
+        let mut n = 1;
+        loop {
+            let cand_name = if n == 1 {
+                format!("{stem} copy{ext}")
+            } else {
+                format!("{stem} copy {n}{ext}")
+            };
+            let cand = parent.join(&cand_name);
+            if !cand.exists() && cand.symlink_metadata().is_err() {
+                self.copy_path(src, &cand)?;
+                return Ok(cand);
+            }
+            n += 1;
+        }
+    }
+
+    /// True when both paths live on the same filesystem (Unix `st_dev`).
+    pub fn same_filesystem(&self, a: &Path, b: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (std::fs::metadata(a), std::fs::metadata(b)) {
+                (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (a, b);
+            true
+        }
+    }
+
     // -- agenda / search ------------------------------------------------------
 
     pub fn agenda(&self, view: AgendaView, today: Date) -> Vec<AgendaHit> {
         let cfg = self.config();
         // org-agenda-files: when configured, agenda only searches
         // those files (paths relative to org_dir unless absolute).
-        let files_filter: Option<std::collections::HashSet<PathBuf>> =
-            if cfg.agenda_files.is_empty() {
-                None
-            } else {
-                Some(
-                    cfg.agenda_files
-                        .iter()
-                        .map(|f| canon_path(&resolve_org_path(&cfg.org_dir, &f.display().to_string())))
-                        .collect(),
-                )
-            };
+        let files_filter: Option<std::collections::HashSet<PathBuf>> = if cfg
+            .agenda_files
+            .is_empty()
+        {
+            None
+        } else {
+            Some(
+                cfg.agenda_files
+                    .iter()
+                    .map(|f| canon_path(&resolve_org_path(&cfg.org_dir, &f.display().to_string())))
+                    .collect(),
+            )
+        };
         let entries = self.index.all_entries();
         let items: Vec<AgendaItem> = core_agenda(&entries, view, today, &cfg.core);
         let mut category_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
@@ -420,10 +587,7 @@ impl OrgService {
                     AgendaKind::Timestamp => e
                         .body_timestamps
                         .iter()
-                        .find(|ts| {
-                            ts.repeater.is_some()
-                                || ts.date_parsed() == Some(it.date)
-                        })
+                        .find(|ts| ts.repeater.is_some() || ts.date_parsed() == Some(it.date))
                         .and_then(fmt_ts_time),
                     _ => None,
                 };
@@ -464,6 +628,16 @@ impl OrgService {
     pub fn resolve_link(&self, source_file: &Path, raw: &str) -> Resolution {
         let c = classify_link_for(raw);
         orgpaper_core::link::resolve(source_file, &c)
+    }
+
+    /// Native OS context menu (NSMenu on macOS). See
+    /// `Platform::popup_menu` for the return-value contract.
+    pub fn native_menu_supported(&self) -> bool {
+        self.platform.native_menu_supported()
+    }
+
+    pub fn popup_menu(&self, items: &[orgpaper_platform::NativeMenuEntry]) -> Option<Option<i32>> {
+        self.platform.popup_menu(items)
     }
 
     pub fn open_external(&self, path: &Path) -> Result<(), String> {
@@ -780,9 +954,14 @@ impl OrgService {
             // Same-file move: rebuild in one write by removing the source
             // span from the already-inserted text is fragile with shifting
             // offsets; use core archive for removal then re-insert.
-            let outcome =
-                orgpaper_core::ops::archive_subtree(&src_text, src, &self.config().core, start, now)
-                    .map_err(|e| e.to_string())?;
+            let outcome = orgpaper_core::ops::archive_subtree(
+                &src_text,
+                src,
+                &self.config().core,
+                start,
+                now,
+            )
+            .map_err(|e| e.to_string())?;
             let _ = new_dest;
             // Recompute destination against remaining text.
             let dest_entries2 = parse_entries(&outcome.remaining, dest, &self.config().core);
@@ -796,8 +975,9 @@ impl OrgService {
                 }
                 None => (outcome.remaining.len(), 1),
             };
-            let releveled2 = orgpaper_core::ops::relevel_text(&subtree, &self.config().core, level2)
-                .map_err(|e| e.to_string())?;
+            let releveled2 =
+                orgpaper_core::ops::relevel_text(&subtree, &self.config().core, level2)
+                    .map_err(|e| e.to_string())?;
             let mut prefix2 = outcome.remaining[..insert_at2].to_string();
             while prefix2.ends_with("\n\n") {
                 prefix2.pop();
@@ -909,7 +1089,11 @@ fn agenda_category(
     for a in entries {
         if a.file == e.file && a.start < e.start && a.subtree_end > e.start && a.level < e.level {
             if let Some(c) = own_or_ancestor(a) {
-                if best.as_ref().map(|(lvl, _)| a.level >= *lvl).unwrap_or(true) {
+                if best
+                    .as_ref()
+                    .map(|(lvl, _)| a.level >= *lvl)
+                    .unwrap_or(true)
+                {
                     best = Some((a.level, c));
                 }
             }
@@ -952,11 +1136,7 @@ fn agenda_label(
                 return "Deadline:".to_string();
             };
             let warning = cfg.deadline_warning_days.max(0);
-            let occ = orgpaper_core::agenda::occurrences_in(
-                ts,
-                date,
-                date.add_days(warning),
-            );
+            let occ = orgpaper_core::agenda::occurrences_in(ts, date, date.add_days(warning));
             match occ.first() {
                 Some(&occ_date) if occ_date > date => {
                     format!("In {} d.:", occ_date.to_days() - date.to_days())
@@ -984,6 +1164,18 @@ fn resolve_org_path(org_dir: &Path, file: &str) -> PathBuf {
     } else {
         org_dir.join(p)
     }
+}
+
+/// Remove a file/dir/symlink recursively (move fallback only).
+fn remove_path(p: &Path) -> Result<(), String> {
+    let md =
+        std::fs::symlink_metadata(p).map_err(|e| format!("cannot stat {}: {e}", p.display()))?;
+    if md.is_dir() && !md.file_type().is_symlink() {
+        std::fs::remove_dir_all(p)
+    } else {
+        std::fs::remove_file(p)
+    }
+    .map_err(|e| format!("cannot remove {}: {e}", p.display()))
 }
 
 #[cfg(test)]
