@@ -54,6 +54,14 @@ impl Platform for DarwinPlatform {
         ]
     }
 
+    fn popup_menu(&self, items: &[super::NativeMenuEntry]) -> Option<Option<i32>> {
+        Self::popup_menu_native(items)
+    }
+
+    fn native_menu_supported(&self) -> bool {
+        true
+    }
+
     fn scroll_delta_sign(&self) -> f32 {
         // macOS natural scrolling (the default) inverts trackpad/wheel
         // deltas at the AppKit level, so raw `scrollingDeltaY` runs
@@ -75,5 +83,86 @@ impl Platform for DarwinPlatform {
             }
         });
         if natural { -1.0 } else { 1.0 }
+    }
+}
+
+thread_local! {
+    static CHOSEN_TAG: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
+}
+
+objc2::define_class!(
+    #[unsafe(super = objc2_foundation::NSObject)]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "OrgPaperMenuTarget"]
+    struct MenuTarget;
+
+    impl MenuTarget {
+        #[unsafe(method(orgpaperMenuChosen:))]
+        fn chosen(&self, sender: &objc2::runtime::AnyObject) {
+            let tag: isize = unsafe { objc2::msg_send![sender, tag] };
+            CHOSEN_TAG.with(|c| c.set(tag as i32));
+        }
+    }
+);
+
+impl DarwinPlatform {
+    fn popup_menu_native(items: &[super::NativeMenuEntry]) -> Option<Option<i32>> {
+        use objc2::{MainThreadMarker, MainThreadOnly};
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem};
+        use objc2_foundation::NSString;
+
+        fn build(
+            menu: &NSMenu,
+            items: &[super::NativeMenuEntry],
+            mtm: MainThreadMarker,
+            target: &MenuTarget,
+        ) {
+            for e in items {
+                if e.separator {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                    continue;
+                }
+                let title = NSString::from_str(&e.title);
+                let empty = NSString::from_str("");
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &title,
+                        Some(objc2::sel!(orgpaperMenuChosen:)),
+                        &empty,
+                    )
+                };
+                // SAFETY: target outlives menu tracking (local Retained).
+                unsafe { item.setTarget(Some(target)) };
+                item.setTag(e.tag as isize);
+                item.setEnabled(e.enabled);
+                if e.alternate {
+                    item.setAlternate(true);
+                    item.setKeyEquivalentModifierMask(NSEventModifierFlags::Shift);
+                }
+                if let Some(sub) = &e.submenu {
+                    let subm = NSMenu::new(mtm);
+                    build(&subm, sub, mtm, target);
+                    item.setSubmenu(Some(&subm));
+                }
+                menu.addItem(&item);
+            }
+        }
+
+        let mtm = MainThreadMarker::new()?;
+        let menu = NSMenu::new(mtm);
+        let target: objc2::rc::Retained<MenuTarget> = unsafe {
+            let allocated = MenuTarget::alloc(mtm);
+            objc2::msg_send![allocated, init]
+        };
+        build(&menu, items, mtm, &target);
+        let loc = NSEvent::mouseLocation();
+        CHOSEN_TAG.with(|c| c.set(-1));
+        let shown = menu.popUpMenuPositioningItem_atLocation_inView(None, loc, None);
+        if !shown {
+            return Some(None);
+        }
+        let tag = CHOSEN_TAG.with(|c| c.get());
+        if tag < 0 { Some(None) } else { Some(Some(tag)) }
     }
 }

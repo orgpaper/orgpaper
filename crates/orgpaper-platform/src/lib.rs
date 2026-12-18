@@ -15,6 +15,44 @@ mod fallback;
 #[cfg(target_os = "linux")]
 mod linux;
 
+/// One entry of a native OS context menu (NSMenu on macOS).
+/// `tag` is the caller-defined action id returned on selection;
+/// `alternate` entries replace the previous entry when Shift is
+/// held (AppKit alternate-item behavior).
+#[derive(Debug, Clone)]
+pub struct NativeMenuEntry {
+    pub title: String,
+    pub tag: i32,
+    pub enabled: bool,
+    pub separator: bool,
+    pub alternate: bool,
+    pub submenu: Option<Vec<NativeMenuEntry>>,
+}
+
+impl NativeMenuEntry {
+    pub fn new(title: impl Into<String>, tag: i32) -> NativeMenuEntry {
+        NativeMenuEntry {
+            title: title.into(),
+            tag,
+            enabled: true,
+            separator: false,
+            alternate: false,
+            submenu: None,
+        }
+    }
+
+    pub fn separator() -> NativeMenuEntry {
+        NativeMenuEntry {
+            title: String::new(),
+            tag: -1,
+            enabled: false,
+            separator: true,
+            alternate: false,
+            submenu: None,
+        }
+    }
+}
+
 pub trait Platform: Send + Sync {
     /// Short OS name for diagnostics (`darwin`, `linux`, `other`).
     fn name(&self) -> &'static str;
@@ -50,6 +88,24 @@ pub trait Platform: Send + Sync {
     /// the mouse wheel behave traditionally (no inversion) there.
     fn scroll_wheel_sign(&self) -> f32 {
         1.0
+    }
+
+    /// Show a native OS context menu at the current mouse location
+    /// and block until a selection is made. Returns:
+    /// - `None` — native menus unsupported on this platform
+    ///   (caller falls back to a custom popup),
+    /// - `Some(None)` — menu shown but dismissed without a choice,
+    /// - `Some(Some(tag))` — the chosen entry's tag.
+    /// Linux/Wayland: GPUI's AnchoredPopup (xdg-popup) is the native
+    /// path and is attempted by the caller before this fallback.
+    fn popup_menu(&self, _items: &[NativeMenuEntry]) -> Option<Option<i32>> {
+        let _ = _items;
+        None
+    }
+
+    /// Whether `popup_menu` shows a real native menu here.
+    fn native_menu_supported(&self) -> bool {
+        false
     }
 }
 
