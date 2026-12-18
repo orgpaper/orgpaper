@@ -11,6 +11,107 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+** [0.2.0] -- 2026-12-18
+
+*** Added
+
+- Title-bar actions: Focus, Search entries, and a single Undo button
+  that becomes Redo while Shift is held (Shift+click redoes); it sits
+  on the right on macOS and on the left on Linux, following the OS
+  window controls. The title shows "<buffer> — Org Paper" with the
+  buffer name middle-truncated (extension and suffix always visible).
+- Agenda panel: hover affordance on the modeline button, and a plain
+  click on its splitter handle now closes the agenda (dragging still
+  resizes), like the Sidebar/Inspector splitters.
+- Files sidebar: an "org | current dir" toggle. The initial mode
+  follows the launched file (file association / argv): inside
+  ~org~ shows "org", anywhere else shows that file's directory as
+  "current dir". The current dir only changes on explicit navigation
+  (path-line buttons, context menu, find-file on a directory) —
+  never by switching buffers. Under the header, the current root
+  path is width-shortened (..N.. middle components) with ↓ ancestor
+  navigation and "=" jump-to-active-buffer-folder buttons.
+- =C-x C-f= searches the whole filesystem one directory at a time:
+  starts in the active buffer's directory (or the new =find_file_dir=
+  setting, default =$HOME=), displays paths through =~=/, understands
+  ~/, ~/ and / typed forms, Tab completion (enter directories,
+  complete names/common prefixes), input-row selection with
+  up/down/C-n/C-p, =C-w= (and Shift+Backspace) path-component kill,
+  hidden files only after typing a dot, and directories-first
+  listings with folder/document icons. Opening a directory no longer
+  creates a bogus buffer (or crashes): Files switches to it with a
+  brief header pulse.
+- =C-x C-w= / M-x =write-file= (save-as) with overwrite confirmation:
+  existing targets, directories, permission/disk errors and Emacs
+  locks are reported instead of silently overwriting. =C-x C-s= now
+  asks "<file> has changed since visited or saved. Save anyway?
+  (y or n)" instead of refusing to save.
+- M-x =rename-file= plus Files/Buffers context-menu Rename: renames
+  the file on disk and the buffer (dirty state preserved; a symlink
+  itself is renamed), with y/n confirmation for existing targets and
+  for sources that changed or moved on disk externally.
+- Rebuilt context menus, strictly by context: Files (Open/Open
+  externally with Shift, splits, New, Rename, Cut | Copy | Paste —
+  Shift+Copy is Duplicate — Copy path, Move to Trash, containing
+  folder in Files), editor plain text (Org insert items, Insert
+  submenu), selection (Link + emphasize), heading (insert above/
+  below/subheading, TODO toggle, promote/demote/move subtree),
+  table (row/column structure only), and link at point (Open Link,
+  Copy Link Address). Cut files render dimmed in Files. Every menu
+  command also exists in M-x under its Emacs name (org-insert-heading,
+  org-promote-subtree, org-emphasize, org-table-*, org-open-at-point,
+  files-*, …), reusing the same cores.
+- =C-c s= / =C-c i= toggle the Sidebar/Inspector (reconfigurable via
+  the new =sidebar_key= / =inspector_key= settings, like =agenda_key=).
+- Linux window handling: dragging the title bar moves the window via
+  the compositor (=start_window_move=), and thin resize strips on all
+  edges/corners hand resizes to the compositor.
+- Drag-and-drop: external files into Files (folder row or root,
+  move/copy by filesystem with a hint label) and into the editor as
+  Org links (relative to the buffer file, %XX-encoded, multiple
+  files joined, directories ignored, selection preserved); internal
+  Files drags move entries between folders with conflict checks and
+  a destination indicator; Buffers rows reorder by dragging with an
+  insertion-line indicator (pin state untouched).
+- Inline images keep their aspect ratio and fit the editor column;
+  missing or undecodable image links render as plain link text (no
+  grey placeholder), and putting the caret on an image shows its raw
+  Org link for editing.
+- Fringe fold indicators: every foldable block shows ▸/▾ in the left
+  fringe (constant reserved width, text never shifts); clicking
+  toggles it. TAB is =org-cycle= and S-TAB is =org-shifttab=, also in
+  M-x.
+
+- Native context menus: on macOS they are real =NSMenu= system menus
+  (AppKit alternate items give the dynamic Shift variants), on
+  Linux/Wayland GPUI anchored popups (xdg-popup); the custom popup
+  remains as a fallback. Menus therefore open outside the window.
+- Save-conflict confirmation is now Emacs-style =y/r/n= answered by a
+  single keypress (revert reloads from disk); C-h shows the
+  explanation panel. The Files mode formerly called "current dir" is
+  now "external", its path buttons are .. / = / home, and directory
+  rows expand via a dedicated triangle button while clicking a name
+  navigates into the folder.
+- Fringe fold indicators are thin chevrons placed before line
+  numbers (or directly before text without them); =org-shifttab= was
+  removed again until it is designed properly.
+
+*** Changed
+
+- Focus/Search/Undo/Redo moved from the modeline to the title bar;
+  the Files tree is now built lazily per expanded directory, so a
+  large current dir (e.g. $HOME) no longer triggers a full recursive
+  scan; the per-file trash icon in Files is gone (Move to Trash lives
+  in the context menu; Pin remains).
+- Launching with a file path (=orgpaper <path>=, file association)
+  opens it and roots Files appropriately.
+
+*** Fixed
+
+- Opening a directory through find-file no longer crashes/errors as
+  a document buffer.
+- Image previews no longer stretch to the reserved placeholder box.
+
 ** [0.1.0] -- 2026-12-18
 
 *** Added
