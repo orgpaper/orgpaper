@@ -86,6 +86,10 @@ pub struct MiniState {
     pub candidates: Vec<Candidate>,
     pub filtered: Vec<usize>,
     pub selected: usize,
+    /// The input row itself is the selection (find-file: the default
+    /// at open and after Tab-ing into a directory). Moving down enters
+    /// the list; moving up from the first candidate returns here.
+    pub input_selected: bool,
 }
 
 /// Fuzzy subsequence score: consecutive runs and word-start hits score
@@ -135,6 +139,7 @@ impl MiniState {
             candidates: Vec::new(),
             filtered: Vec::new(),
             selected: 0,
+            input_selected: false,
         }
     }
 
@@ -148,17 +153,59 @@ impl MiniState {
         self.input.clear();
         self.candidates = candidates;
         self.selected = 0;
+        self.input_selected = false;
         self.refilter();
     }
 
+    /// Open with preset input (find-file starts at a directory path).
+    pub fn open_with_input(
+        &mut self,
+        mode: MiniMode,
+        prompt: impl Into<String>,
+        input: String,
+        candidates: Vec<Candidate>,
+        input_selected: bool,
+    ) {
+        self.mode = mode;
+        self.prompt = prompt.into();
+        self.input = input;
+        self.candidates = candidates;
+        self.selected = 0;
+        self.input_selected = input_selected;
+        self.refilter();
+    }
+
+    pub fn is_file_mode(&self) -> bool {
+        matches!(self.mode, MiniMode::FindFile | MiniMode::SaveAs)
+    }
+
+    /// Effective filter query: for file modes only the last path
+    /// component filters the candidate names.
+    fn filter_query(&self) -> &str {
+        if self.is_file_mode() {
+            match self.input.rfind('/') {
+                Some(i) => &self.input[i + 1..],
+                None => &self.input,
+            }
+        } else {
+            &self.input
+        }
+    }
+
     pub fn refilter(&mut self) {
+        let query = self.filter_query().to_string();
         let mut scored: Vec<(usize, i32)> = self
             .candidates
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| fuzzy_score(&self.input, &c.title).map(|s| (i, s)))
+            .filter_map(|(i, c)| fuzzy_score(&query, &c.title).map(|s| (i, s)))
             .collect();
-        scored.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
+        if self.is_file_mode() {
+            // Keep the service's dirs-first order (stable for equal scores).
+            scored.sort_by_key(|(i, _)| *i);
+        } else {
+            scored.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
+        }
         self.filtered = scored.into_iter().map(|(i, _)| i).collect();
         if self.selected >= self.filtered.len() {
             self.selected = 0;
@@ -173,7 +220,36 @@ impl MiniState {
         self.selected = (self.selected as i32 + delta).rem_euclid(n) as usize;
     }
 
+    /// File-mode navigation without wrap-around: positions are
+    /// [input row, candidate 0, candidate 1, …]. Up from the first
+    /// candidate lands back on the input row; down from the input
+    /// row enters the list at the first candidate.
+    pub fn move_selection_file(&mut self, delta: i32) {
+        if delta < 0 {
+            if self.input_selected {
+                return;
+            }
+            if self.selected == 0 {
+                self.input_selected = true;
+            } else {
+                self.selected -= 1;
+            }
+        } else if delta > 0 {
+            if self.input_selected {
+                if !self.filtered.is_empty() {
+                    self.input_selected = false;
+                    self.selected = 0;
+                }
+            } else if self.selected + 1 < self.filtered.len() {
+                self.selected += 1;
+            }
+        }
+    }
+
     pub fn selected_candidate(&self) -> Option<&Candidate> {
+        if self.input_selected {
+            return None;
+        }
         self.filtered
             .get(self.selected)
             .map(|i| &self.candidates[*i])
@@ -206,6 +282,10 @@ impl MiniState {
 
 pub struct MinibufferView {
     focus_handle: FocusHandle,
+    /// Synchronous find-file candidate provider (re-lists the
+    /// directory named by the input on every keystroke).
+    find_provider: Option<std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>>,
+    input_scroll_dx: f32,
     pub state: MiniState,
     pub theme: Theme,
     anchor: usize,
@@ -219,6 +299,8 @@ impl MinibufferView {
     pub fn new(theme: Theme, cx: &mut Context<Self>) -> MinibufferView {
         MinibufferView {
             focus_handle: cx.focus_handle(),
+            find_provider: None,
+            input_scroll_dx: 0.0,
             state: MiniState::hidden(),
             theme,
             anchor: 0,
@@ -253,6 +335,25 @@ impl MinibufferView {
         cx.notify();
     }
 
+    pub fn open_with_input(
+        &mut self,
+        mode: MiniMode,
+        prompt: impl Into<String>,
+        input: String,
+        candidates: Vec<Candidate>,
+        input_selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.head = input.len();
+        self.anchor = self.head;
+        self.state
+            .open_with_input(mode, prompt, input, candidates, input_selected);
+        self.marked = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.state = MiniState::hidden();
         cx.notify();
@@ -262,11 +363,62 @@ impl MinibufferView {
         self.head
     }
 
+    pub fn set_find_provider(
+        &mut self,
+        provider: std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>,
+    ) {
+        self.find_provider = Some(provider);
+    }
+
+    fn refresh_find_candidates(&mut self) {
+        if self.state.is_file_mode() {
+            if let Some(provider) = &self.find_provider {
+                let cands = provider(&self.state.input.clone());
+                self.state.candidates = cands;
+                self.state.refilter();
+            }
+        }
+    }
+
     fn set_input(&mut self, text: String, caret: usize) {
         self.state.input = text;
         self.anchor = caret;
         self.head = caret;
         self.state.selected = 0;
+        // Typing selects the first available result (file modes).
+        self.state.input_selected = false;
+        self.state.refilter();
+        self.refresh_find_candidates();
+    }
+
+    /// Place the caret (and anchor) at a byte offset.
+    pub fn set_caret(&mut self, pos: usize) {
+        let pos = pos.min(self.state.input.len());
+        let pos = crate::buffer::clamp_boundary(&self.state.input.clone(), pos);
+        self.anchor = pos;
+        self.head = pos;
+    }
+
+    /// Replace the input text programmatically (Tab completion,
+    /// C-w path-component kill, entering a directory).
+    pub fn set_input_text(&mut self, text: String, select_input_row: bool) {
+        let caret = text.len();
+        self.state.input = text;
+        self.anchor = caret;
+        self.head = caret;
+        self.state.selected = 0;
+        self.state.input_selected = select_input_row;
+        self.state.refilter();
+        self.refresh_find_candidates();
+        self.state.input_selected = select_input_row;
+    }
+
+    /// Swap in fresh candidates (directory re-listed) keeping input.
+    pub fn refresh_candidates(&mut self, candidates: Vec<Candidate>) {
+        self.state.candidates = candidates;
+        if self.state.selected >= self.state.candidates.len() {
+            self.state.selected = 0;
+        }
         self.state.refilter();
     }
 
@@ -370,6 +522,7 @@ struct MbInputElement {
 struct MbPrepaint {
     line: Option<ShapedLine>,
     cursor_x: Option<f32>,
+    scroll_dx: f32,
 }
 
 impl Element for MbInputElement {
@@ -401,7 +554,7 @@ impl Element for MbInputElement {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _req: &mut (),
         window: &mut Window,
         cx: &mut App,
@@ -422,9 +575,16 @@ impl Element for MbInputElement {
             .text_system()
             .shape_line(text, font_size, &[run], None);
         let cursor_x = Some(f32::from(line.x_for_index(view.cursor())));
+        // Keep the caret visible: scroll long input horizontally.
+        let avail = f32::from(bounds.right() - bounds.left());
+        let scroll_dx = match cursor_x {
+            Some(cx) if cx > avail - 24.0 => (cx - (avail - 48.0).max(0.0)).max(0.0),
+            _ => 0.0,
+        };
         MbPrepaint {
             line: Some(line),
             cursor_x,
+            scroll_dx,
         }
     }
 
@@ -443,34 +603,38 @@ impl Element for MbInputElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
-        if let Some(line) = &prepaint.line {
-            let _ = line.paint(
-                bounds.origin,
-                px(26.0),
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
-        if let Some(x) = prepaint.cursor_x {
-            let theme = self.view.read(cx).theme;
-            let focused = self.view.read(cx).focus_handle.is_focused(window);
-            if focused {
-                window.paint_quad(gpui::fill(
-                    Bounds::new(
-                        point(bounds.left() + px(x), bounds.top()),
-                        size(px(2.0), px(24.0)),
-                    ),
-                    theme.accent,
-                ));
+        let scroll_dx = prepaint.scroll_dx;
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            if let Some(line) = &prepaint.line {
+                let _ = line.paint(
+                    point(bounds.origin.x - px(scroll_dx), bounds.origin.y),
+                    px(26.0),
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
-        }
+            if let Some(x) = prepaint.cursor_x {
+                let theme = self.view.read(cx).theme;
+                let focused = self.view.read(cx).focus_handle.is_focused(window);
+                if focused {
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(bounds.left() + px(x - scroll_dx), bounds.top()),
+                            size(px(2.0), px(24.0)),
+                        ),
+                        theme.accent,
+                    ));
+                }
+            }
+        });
         self.view.update(cx, |view, _cx| {
             if let Some(line) = prepaint.line.take() {
                 view.last_line = Some(line);
             }
             view.last_bounds = Some(bounds);
+            view.input_scroll_dx = scroll_dx;
         });
     }
 }
@@ -502,17 +666,90 @@ impl Render for MinibufferView {
         }
         let total = self.state.filtered.len();
         let prompt = self.state.prompt.clone();
+        let input_row_selected = self.state.input_selected;
+        let win_start = {
+            let len = self.state.filtered.len();
+            if len <= 8 {
+                0
+            } else {
+                self.state.selected.saturating_sub(4).min(len - 8)
+            }
+        };
         let candidates: Vec<_> = self
             .state
             .visible_window()
             .iter()
-            .map(|wi| {
+            .enumerate()
+            .map(|(off, wi)| {
                 let cand = &self.state.candidates[*wi];
-                let is_sel = *wi == self.state.selected;
+                let pos = win_start + off;
+                let is_sel = !self.state.input_selected && pos == self.state.selected;
                 let is_cmd = matches!(cand.payload, Payload::Command(_));
-                (cand.title.clone(), cand.annotation.clone(), is_sel, *wi, is_cmd)
+                let kind = match &cand.payload {
+                    Payload::DirPath(_) => 1u8,
+                    Payload::FilePath(_) => 2u8,
+                    _ => 0u8,
+                };
+                (
+                    cand.title.clone(),
+                    cand.annotation.clone(),
+                    is_sel,
+                    pos,
+                    is_cmd,
+                    kind,
+                )
             })
             .collect();
+        // Position counter only makes sense for list modes
+        // (find-file, palette, buffers...); confirm/text prompts
+        // have no candidate position to show.
+        let counter_label = if matches!(
+            self.state.mode,
+            MiniMode::FindFile
+                | MiniMode::SaveAs
+                | MiniMode::Palette
+                | MiniMode::Buffers
+                | MiniMode::SearchEntries
+                | MiniMode::Capture
+        ) {
+            if total == 0 {
+                "*/0 ".to_string()
+            } else if self.state.input_selected {
+                format!("*/{total} ")
+            } else {
+                format!("{}/{} ", self.state.selected + 1, total)
+            }
+        } else {
+            String::new()
+        };
+        let input_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(crate::theme::space(2.0)))
+            .px(px(crate::theme::space(2.0)))
+            .rounded_sm()
+            .bg(if input_row_selected {
+                t.selection
+            } else {
+                t.panel_bg
+            })
+            .child(
+                div()
+                    .flex_grow(2.0)
+                    .flex_basis(px(0.0))
+                    .min_w(px(0.0))
+                    .text_color(t.muted)
+                    .child(format!("{prompt}{counter_label}")),
+            )
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_basis(px(0.0))
+                    .min_w(px(0.0))
+                    .child(MbInputElement { view: cx.entity() }),
+            );
+
         let entity = cx.entity();
         div()
             .flex()
@@ -532,60 +769,161 @@ impl Render for MinibufferView {
             .border_color(t.border)
             .px(px(crate::theme::space(3.0)))
             .py(px(crate::theme::space(1.5)))
-            .children(candidates.into_iter().map(|(title, ann, is_sel, _wi, is_cmd)| {
-                let entity2 = entity.clone();
-                let mut row = div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .px(px(crate::theme::space(2.0)))
-                    .py(px(3.0))
-                    .text_size(px(14.0))
-                    .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
-                        entity2.update(cx, |view, cx| {
-                            view.state.selected = _wi;
-                            cx.notify();
-                        });
-                    });
-                if is_sel {
-                    row = row.bg(t.selection).rounded_sm();
-                }
-                // Fixed-width title column: the annotation sits in a
-                // column right after it instead of the far edge, so
-                // the eye reads command → description in one pass.
-                row.child(
-                    div()
-                        .w(px(340.0))
-                        .flex_none()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .child(title_spans(title, is_cmd, t)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_color(t.muted)
-                        .child(ann),
-                )
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(crate::theme::space(2.0)))
-                    .child(div().text_color(t.muted).child(prompt))
-                    .child(div().flex_1().child(MbInputElement { view: cx.entity() }))
-                    .child(div().text_color(t.faint).child(format!(
-                        "{}/{}",
-                        total,
-                        self.state.candidates.len()
-                    ))),
+            .child(input_row)
+            .children(
+                candidates
+                    .into_iter()
+                    .map(|(title, ann, is_sel, _wi, is_cmd, kind)| {
+                        let entity2 = entity.clone();
+                        let mut row = div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .px(px(crate::theme::space(2.0)))
+                            .py(px(3.0))
+                            .text_size(px(14.0))
+                            .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
+                                entity2.update(cx, |view, cx| {
+                                    view.state.selected = _wi;
+                                    view.state.input_selected = false;
+                                    cx.notify();
+                                });
+                            });
+                        if is_sel {
+                            row = row.bg(t.selection).rounded_sm();
+                        }
+                        // File/dir glyphs (find-file): folder/document icons;
+                        // a directory's trailing slash renders muted.
+                        let icon = match kind {
+                            1 => Some(mb_folder_icon(t)),
+                            2 => Some(mb_document_icon(t)),
+                            _ => None,
+                        };
+                        if let Some(icon) = icon {
+                            row = row.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .pr(px(crate::theme::space(1.5)))
+                                    .child(icon),
+                            );
+                        }
+                        let (title_main, title_slash) = if kind == 1 {
+                            match title.strip_suffix('/') {
+                                Some(stripped) => (stripped.to_string(), "/".to_string()),
+                                None => (title.clone(), String::new()),
+                            }
+                        } else {
+                            (title.clone(), String::new())
+                        };
+                        // Fixed-width title column: the annotation sits in a
+                        // column right after it instead of the far edge, so
+                        // the eye reads command → description in one pass.
+                        row = row.child(
+                            div()
+                                .w(px(340.0))
+                                .flex_none()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .child(title_spans(title_main, is_cmd, t))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(t.faint)
+                                                .child(title_slash),
+                                        ),
+                                ),
+                        );
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_color(t.muted)
+                                .child(ann),
+                        )
+                    }),
             )
             .into_any_element()
     }
+}
+
+/// Folder glyph for find-file directory candidates (matches the
+/// sidebar folder icon).
+fn mb_folder_icon(t: Theme) -> gpui::Div {
+    div()
+        .relative()
+        .w(px(14.0))
+        .h(px(12.0))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w(px(6.0))
+                .h(px(4.0))
+                .border_1()
+                .border_color(t.muted)
+                .border_b_0()
+                .rounded_t(px(2.0)),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(8.0))
+                .border_1()
+                .border_color(t.muted)
+                .rounded(px(1.5)),
+        )
+}
+
+/// Document glyph for find-file file candidates (matches the
+/// sidebar document icon).
+fn mb_document_icon(t: Theme) -> gpui::Div {
+    div()
+        .relative()
+        .w(px(11.0))
+        .h(px(13.0))
+        .border_1()
+        .border_color(t.muted)
+        .rounded(px(1.5))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .w(px(4.0))
+                .h(px(4.0))
+                .border_l_1()
+                .border_b_1()
+                .border_color(t.muted),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(2.0))
+                .top(px(5.0))
+                .w(px(6.0))
+                .h(px(1.0))
+                .bg(t.faint),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(2.0))
+                .top(px(8.0))
+                .w(px(6.0))
+                .h(px(1.0))
+                .bg(t.faint),
+        )
 }
 
 fn off16(text: &str, utf16: usize) -> usize {
@@ -715,7 +1053,10 @@ impl EntityInputHandler for MinibufferView {
         let a = off16(&t, range.start);
         let b = off16(&t, range.end);
         Some(Bounds::new(
-            point(bounds.left() + line.x_for_index(a), bounds.top()),
+            point(
+                bounds.left() + line.x_for_index(a) - px(self.input_scroll_dx),
+                bounds.top(),
+            ),
             size(
                 (line.x_for_index(b) - line.x_for_index(a)).max(px(1.0)),
                 px(24.0),
@@ -731,7 +1072,7 @@ impl EntityInputHandler for MinibufferView {
     ) -> Option<usize> {
         let bounds = self.last_bounds?;
         let line = self.last_line.as_ref()?;
-        let x = f32::from(point.x) - f32::from(bounds.left());
+        let x = f32::from(point.x) - f32::from(bounds.left()) + self.input_scroll_dx;
         let idx = line.closest_index_for_x(px(x.max(0.0)));
         Some(to16(&self.state.input.clone(), idx))
     }
@@ -777,14 +1118,25 @@ mod tests {
             "Find file: ",
             vec![
                 Candidate::new("_old/", "directory", Payload::DirPath("/tmp/_old".into())),
-                Candidate::new("agenda.org · Agenda", "Org file", Payload::FilePath("/tmp/agenda.org".into())),
-                Candidate::new("inbox.org", "Org file", Payload::FilePath("/tmp/inbox.org".into())),
+                Candidate::new(
+                    "agenda.org · Agenda",
+                    "Org file",
+                    Payload::FilePath("/tmp/agenda.org".into()),
+                ),
+                Candidate::new(
+                    "inbox.org",
+                    "Org file",
+                    Payload::FilePath("/tmp/inbox.org".into()),
+                ),
             ],
         );
         st.input = "agenda".into();
         st.refilter();
         assert_eq!(st.filtered.len(), 1);
         assert_eq!(st.visible_window(), vec![1]);
-        assert_eq!(st.selected_candidate().unwrap().title, "agenda.org · Agenda");
+        assert_eq!(
+            st.selected_candidate().unwrap().title,
+            "agenda.org · Agenda"
+        );
     }
 }

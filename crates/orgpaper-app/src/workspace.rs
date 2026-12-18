@@ -7,18 +7,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyView, App, AppContext, AsyncApp, Context, Entity, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyBinding, KeystrokeEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, actions, div, px,
+    AnyView, App, AppContext, AsyncApp, Context, DragMoveEvent, Entity, ExternalPaths, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyBinding, KeystrokeEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, actions,
+    div, px, size,
 };
+use orgpaper_core::agenda::AgendaKind;
 use orgpaper_core::agenda::AgendaView;
 use orgpaper_core::capture::CaptureCtx;
 use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::Date;
 use orgpaper_core::link::SearchOption;
 use orgpaper_core::model::{Priority, TimestampData};
-use orgpaper_core::agenda::AgendaKind;
 use orgpaper_service::service::{AgendaHit, FileEntry, ServiceEvent};
 use orgpaper_service::{OrgService, ThemeChoice};
 
@@ -29,6 +30,51 @@ use crate::minibuffer::{Candidate, MiniMode, MinibufferView, Payload};
 use crate::theme::{Theme, space};
 
 actions!(workspace_app, [QuitApp]);
+
+fn make_keymap(service: &OrgService) -> Keymap {
+    let cfg = service.config();
+    Keymap::new_with_keys(
+        crate::keymap::parse_key_seq(&cfg.agenda_key),
+        crate::keymap::parse_key_seq(&cfg.sidebar_key),
+        crate::keymap::parse_key_seq(&cfg.inspector_key),
+    )
+}
+
+/// Build find-file candidates for one directory (dirs first,
+/// hidden only when `partial` starts with a dot). Paths stay
+/// lexical as listed (symlink spellings preserved).
+pub fn build_find_candidates(service: &OrgService, dir: &Path, partial: &str) -> Vec<Candidate> {
+    let include_hidden = partial.starts_with('.');
+    let Ok(entries) = service.list_dir_entries(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let name = e
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+        let path = e.path.clone();
+        if e.is_dir {
+            out.push(Candidate::new(
+                format!("{name}/"),
+                "directory",
+                Payload::DirPath(path),
+            ));
+        } else {
+            out.push(Candidate::new(
+                name,
+                if e.is_org { "Org file" } else { "file" },
+                Payload::FilePath(path),
+            ));
+        }
+    }
+    out
+}
 
 pub fn bind_app_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
@@ -116,34 +162,502 @@ fn weekday_abbr(d: Date) -> &'static str {
 }
 
 const MONTH_NAMES: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorMenuAction {
     Wrap(&'static str),
     InsertHeading,
+    InsertHeadingAbove,
+    InsertHeadingBelow,
+    InsertSubheading,
     InsertTask,
+    InsertTodoHeading,
     InsertCheckbox,
     InsertListItem,
     InsertLink,
     InsertTimestamp,
+    InsertInactiveTimestamp,
     InsertHr,
     InsertSrc,
+    InsertQuote,
+    InsertComment,
+    InsertFootnote,
+    InsertDrawer,
+    InsertPropertyDrawer,
     InsertTable,
     CycleTodo,
     ClockToggle,
     FoldToggle,
+    PromoteSubtree,
+    DemoteSubtree,
+    MoveSubtreeUp,
+    MoveSubtreeDown,
+    OpenLink,
+    CopyLinkAddress,
     TableRecalc,
     TableInsertRow,
+    TableInsertRowAbove,
     TableDeleteRow,
     TableInsertColumn,
+    TableInsertColumnLeft,
     TableDeleteColumn,
     Cut,
     Copy,
     Paste,
     SourceToggle,
+}
+
+/// One row of the editor context menu. `ClipRow` is the single
+/// Cut | Copy | Paste segmented row (disabled segments are inert).
+#[derive(Debug, Clone)]
+enum EditorMenuItem {
+    Action {
+        label: String,
+        action: EditorMenuAction,
+    },
+    Separator,
+    ClipRow {
+        cut: bool,
+        copy: bool,
+        paste: bool,
+    },
+    Submenu {
+        label: String,
+        items: Vec<(String, EditorMenuAction)>,
+    },
+}
+
+/// Files context-menu actions (also executed from the popup menu).
+#[derive(Debug, Clone, PartialEq)]
+enum FilesMenuAction {
+    Open,
+    OpenExternally,
+    SplitBelow,
+    SplitRight,
+    ContainingFolder,
+    New,
+    Rename,
+    Cut,
+    Copy,
+    Duplicate,
+    Paste(PathBuf),
+    CopyPath,
+    Trash,
+    OpenInFiles,
+    OpenInFileManager,
+}
+
+/// Action selected from a native popup menu, to execute on return.
+#[derive(Debug, Clone)]
+enum NativeAction {
+    Editor(EditorMenuAction),
+    Files(FilesMenuAction, PathBuf),
+}
+
+#[derive(Debug, Clone)]
+enum FilesMenuItem {
+    Action {
+        label: String,
+        action: FilesMenuAction,
+        enabled: bool,
+    },
+    ClipRow {
+        paste_dest: PathBuf,
+        paste_enabled: bool,
+        duplicate: bool,
+    },
+}
+
+/// Model rendered by the native popup context menu window.
+#[derive(Debug, Clone)]
+enum PopupModel {
+    Editor(Vec<EditorMenuItem>),
+    Files(Vec<FilesMenuItem>, PathBuf),
+}
+
+fn popup_base_height(model: &PopupModel) -> f32 {
+    let mut h = 24.0f32;
+    match model {
+        PopupModel::Editor(items) => {
+            for it in items {
+                h += match it {
+                    EditorMenuItem::Action { .. } | EditorMenuItem::Submenu { .. } => 33.0,
+                    EditorMenuItem::Separator => 11.0,
+                    EditorMenuItem::ClipRow { .. } => 38.0,
+                };
+            }
+        }
+        PopupModel::Files(items, _) => {
+            for it in items {
+                h += match it {
+                    FilesMenuItem::Action { .. } => 33.0,
+                    FilesMenuItem::ClipRow { .. } => 40.0,
+                };
+            }
+        }
+    }
+    h
+}
+
+fn popup_model_width(model: &PopupModel) -> f32 {
+    match model {
+        PopupModel::Editor(_) => 248.0,
+        PopupModel::Files(_, _) => 232.0,
+    }
+}
+
+/// Native popup-window context menu (AnchoredPopup, else PopUp,
+/// else the in-window fallback in WorkspaceView).
+struct ContextPopupView {
+    focus_handle: gpui::FocusHandle,
+    focused_once: bool,
+    ws: WeakEntity<WorkspaceView>,
+    model: PopupModel,
+    theme: Theme,
+    open_submenu: Option<usize>,
+    scroll: ScrollHandle,
+}
+
+impl ContextPopupView {
+    fn new(
+        ws: WeakEntity<WorkspaceView>,
+        model: PopupModel,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> ContextPopupView {
+        ContextPopupView {
+            focus_handle: cx.focus_handle(),
+            focused_once: false,
+            ws,
+            model,
+            theme,
+            open_submenu: None,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn set_model(&mut self, model: PopupModel, cx: &mut Context<Self>) {
+        self.model = model;
+        self.open_submenu = None;
+        cx.notify();
+    }
+
+    fn exec(
+        ws: WeakEntity<WorkspaceView>,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>),
+    ) {
+        let main = ws
+            .upgrade()
+            .and_then(|e| Some(e.read(cx).main_window_handle))
+            .flatten();
+        window.remove_window();
+        if let Some(main) = main {
+            let _ = main.update(cx, |view, win, cx| {
+                if let Ok(ent) = view.downcast::<WorkspaceView>() {
+                    ent.update(cx, |ws, cx| {
+                        ws.context_popup = None;
+                        ws.context_popup_handle = None;
+                        f(ws, win, cx);
+                    });
+                }
+            });
+        }
+    }
+}
+
+impl Render for ContextPopupView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focused_once {
+            self.focused_once = true;
+            window.focus(&self.focus_handle, cx);
+        }
+        let t = self.theme;
+        let ws = self.ws.clone();
+        let model = self.model.clone();
+        let open_sub = self.open_submenu;
+        let this = cx.entity();
+        let mut root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border)
+            .rounded_md()
+            .p(px(space(1.0)))
+            .id("context-popup")
+            .track_focus(&self.focus_handle)
+            .on_mouse_move({
+                let ws_m = self.ws.clone();
+                move |ev: &MouseMoveEvent, _w: &mut Window, cx: &mut App| {
+                    let shift = ev.modifiers.shift;
+                    let _ = ws_m.update(cx, |ws, cx| ws.set_shift_held(shift, cx));
+                }
+            })
+            .on_modifiers_changed({
+                let ws_m = self.ws.clone();
+                move |ev: &gpui::ModifiersChangedEvent, _w: &mut Window, cx: &mut App| {
+                    let shift = ev.modifiers.shift;
+                    let _ = ws_m.update(cx, |ws, cx| ws.set_shift_held(shift, cx));
+                }
+            })
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll();
+        let row = |label: String,
+                   enabled: bool,
+                   ws: WeakEntity<WorkspaceView>,
+                   exec: std::sync::Arc<
+            dyn Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>) + Send + Sync,
+        >| {
+            let ws2 = ws.clone();
+            let mut d = div()
+                .px(px(space(3.0)))
+                .py(px(space(1.5)))
+                .text_size(px(13.0))
+                .text_color(if enabled { t.ink } else { t.faint });
+            if enabled {
+                d = d.cursor_pointer().hover(|s| s.bg(t.chip_bg)).on_mouse_down(
+                    MouseButton::Left,
+                    move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                        let exec2 = exec.clone();
+                        ContextPopupView::exec(ws2.clone(), window, cx, move |w, win, c| {
+                            exec2(w, win, c)
+                        });
+                    },
+                );
+            }
+            d.child(label)
+        };
+        match model {
+            PopupModel::Editor(items) => {
+                for (idx, item) in items.into_iter().enumerate() {
+                    match item {
+                        EditorMenuItem::Separator => {
+                            root = root.child(
+                                div()
+                                    .h(px(1.0))
+                                    .w_full()
+                                    .bg(t.border)
+                                    .mx(px(space(2.0)))
+                                    .my(px(space(1.0))),
+                            );
+                        }
+                        EditorMenuItem::ClipRow { cut, copy, paste } => {
+                            let seg =
+                                |label: &'static str, enabled: bool, action: EditorMenuAction| {
+                                    row(
+                                        label.to_string(),
+                                        enabled,
+                                        ws.clone(),
+                                        std::sync::Arc::new(move |w, win, c| {
+                                            w.exec_editor_menu_action(action, win, c)
+                                        }),
+                                    )
+                                };
+                            root = root.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .px(px(space(1.0)))
+                                    .py(px(2.0))
+                                    .child(seg("Cut", cut, EditorMenuAction::Cut))
+                                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                                    .child(seg("Copy", copy, EditorMenuAction::Copy))
+                                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                                    .child(seg("Paste", paste, EditorMenuAction::Paste)),
+                            );
+                        }
+                        EditorMenuItem::Action { label, action } => {
+                            if open_sub.is_some() && open_sub != Some(idx) {
+                                // keep rows interactive; submenu toggle handled below
+                            }
+                            let ent = this.clone();
+                            root = root.child(
+                                div()
+                                    .on_mouse_move({
+                                        let ent2 = ent.clone();
+                                        move |_ev: &MouseMoveEvent,
+                                              window: &mut Window,
+                                              cx: &mut App| {
+                                            ent2.update(cx, |v, _cx| {
+                                                if v.open_submenu.is_some() {
+                                                    v.open_submenu = None;
+                                                    let h = popup_base_height(&v.model);
+                                                    window.resize(size(
+                                                        px(popup_model_width(&v.model)),
+                                                        px(h),
+                                                    ));
+                                                }
+                                            });
+                                        }
+                                    })
+                                    .child(row(
+                                        label,
+                                        true,
+                                        ws.clone(),
+                                        std::sync::Arc::new(move |w, win, c| {
+                                            w.exec_editor_menu_action(action, win, c)
+                                        }),
+                                    )),
+                            );
+                        }
+                        EditorMenuItem::Submenu {
+                            label,
+                            items: sub_items,
+                        } => {
+                            let ent = this.clone();
+                            let is_open = open_sub == Some(idx);
+                            let mut col = div().flex().flex_col().child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(space(3.0)))
+                                    .py(px(space(1.5)))
+                                    .rounded_sm()
+                                    .text_size(px(13.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.chip_bg))
+                                    .on_mouse_move({
+                                        let ent2 = ent.clone();
+                                        let extra = sub_items.len() as f32 * 33.0;
+                                        move |_ev: &MouseMoveEvent,
+                                              window: &mut Window,
+                                              cx: &mut App| {
+                                            ent2.update(cx, |v, _cx| {
+                                                v.open_submenu = Some(idx);
+                                                let base = popup_base_height(&v.model);
+                                                window.resize(size(
+                                                    px(popup_model_width(&v.model)),
+                                                    px(base + extra),
+                                                ));
+                                            });
+                                        }
+                                    })
+                                    .child(label)
+                                    .child(div().text_color(t.faint).child("›")),
+                            );
+                            if is_open {
+                                for (slabel, sact) in sub_items {
+                                    col = col.child(div().pl(px(space(6.0))).child(row(
+                                        slabel,
+                                        true,
+                                        ws.clone(),
+                                        std::sync::Arc::new(move |w, win, c| {
+                                            w.exec_editor_menu_action(sact, win, c)
+                                        }),
+                                    )));
+                                }
+                            }
+                            root = root.child(col);
+                        }
+                    }
+                }
+            }
+            PopupModel::Files(items, path) => {
+                for item in items {
+                    match item {
+                        FilesMenuItem::Action {
+                            label,
+                            action,
+                            enabled,
+                        } => {
+                            let p2 = path.clone();
+                            root = root.child(row(
+                                label,
+                                enabled,
+                                ws.clone(),
+                                std::sync::Arc::new(move |w, win, c| {
+                                    w.exec_files_menu_action(&action, &p2, win, c)
+                                }),
+                            ));
+                        }
+                        FilesMenuItem::ClipRow {
+                            paste_dest,
+                            paste_enabled,
+                            duplicate,
+                        } => {
+                            let p_cut = path.clone();
+                            let p_mid = path.clone();
+                            let seg = |label: &'static str,
+                                       enabled: bool,
+                                       f: std::sync::Arc<
+                                dyn Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>)
+                                    + Send
+                                    + Sync,
+                            >| {
+                                div().flex_1().flex().justify_center().child(row(
+                                    label.to_string(),
+                                    enabled,
+                                    ws.clone(),
+                                    f,
+                                ))
+                            };
+                            root = root.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .px(px(space(1.0)))
+                                    .py(px(2.0))
+                                    .child(seg(
+                                        "Cut",
+                                        true,
+                                        std::sync::Arc::new(move |w, _win, c| {
+                                            w.files_cut(&p_cut, c)
+                                        }),
+                                    ))
+                                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                                    .child(if duplicate {
+                                        seg(
+                                            "Duplicate",
+                                            true,
+                                            std::sync::Arc::new(move |w, _win, c| {
+                                                w.files_duplicate(&p_mid, c)
+                                            }),
+                                        )
+                                    } else {
+                                        seg(
+                                            "Copy",
+                                            true,
+                                            std::sync::Arc::new(move |w, _win, c| {
+                                                w.files_copy(&p_mid, c)
+                                            }),
+                                        )
+                                    })
+                                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                                    .child(seg(
+                                        "Paste",
+                                        paste_enabled,
+                                        std::sync::Arc::new(move |w, _win, c| {
+                                            w.file_clipboard_paste(&paste_dest, c)
+                                        }),
+                                    )),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        root.into_any_element()
+    }
 }
 
 /// Which Emacs repeat map is active in repeat-mode.
@@ -153,6 +667,29 @@ enum RepeatKind {
     Resize,
     /// other-window-repeat-map: o O
     OtherWindow,
+}
+
+/// Where the current drag would land (Zed ProjectPanel pattern).
+#[derive(Debug, Clone, PartialEq)]
+enum DragTarget {
+    /// A folder row is highlighted (for file rows: their parent).
+    EntryDir(PathBuf),
+    /// The Files background: drop into the displayed root.
+    Background,
+    /// Buffers insertion index.
+    BufferIndex(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum FilesRowKind {
+    Dir(PathBuf),
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum DragSource {
+    Files(PathBuf),
+    Buffer(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +706,19 @@ struct PendingCapture {
     prompts: std::collections::VecDeque<String>,
 }
 
+/// Pending y/n confirmation (save-overwrite prompts etc.).
+#[derive(Debug, Clone)]
+enum ConfirmKind {
+    /// Buffer changed on disk since visited/saved: save anyway?
+    SaveAnyway { bid: usize },
+    /// write-file target exists and is a different file: overwrite?
+    SaveAsOverwrite { bid: usize, path: PathBuf },
+    /// rename-file destination exists: overwrite?
+    RenameOverwrite { old: PathBuf, new: PathBuf },
+    /// rename-file source changed/moved on disk externally: proceed?
+    RenameChanged { old: PathBuf, new: PathBuf },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WhichPlanning {
     Scheduled,
@@ -181,13 +731,65 @@ enum SidebarRow {
     File(PathBuf, usize, bool),
 }
 
+/// Which root the Files tree shows: the configured `org_dir` ("org")
+/// or a free-standing external directory ("external").
+/// Internal Files drag payload (12.3).
+#[derive(Debug, Clone)]
+struct FileDragPayload(PathBuf);
+
+/// Internal Buffers drag payload (12.4): buffer id.
+#[derive(Debug, Clone)]
+struct BufferDragPayload(usize);
+
+/// Chip preview rendered while dragging files/buffers.
+struct DragChipView {
+    label: String,
+    theme: Theme,
+    /// 0 = plain, 1 = folder, 2 = document, 3 = buffer.
+    icon: u8,
+}
+
+impl Render for DragChipView {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(space(1.5)))
+            .px(px(space(2.0)))
+            .py(px(2.0))
+            .rounded_sm()
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.accent)
+            .text_size(px(12.0))
+            .text_color(t.ink)
+            .child(match self.icon {
+                1 => folder_icon(t),
+                2 => document_icon(t),
+                _ => buffers_icon(t),
+            })
+            .child(self.label.clone())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilesMode {
+    Org,
+    External,
+}
+
 /// Window tree (Emacs frame model): leaves are windows showing a
 /// buffer (the same buffer may appear in several leaves), internal
 /// nodes split side-by-side (`horizontal`) or stacked. Sizes are
 /// flex-grow weights.
 #[derive(Debug, Clone)]
 enum WinNode {
-    Leaf { id: usize, buf: usize },
+    Leaf {
+        id: usize,
+        buf: usize,
+    },
     Split {
         horizontal: bool,
         children: Vec<(WinNode, f32)>,
@@ -219,9 +821,7 @@ fn leaf_buf_of(node: &WinNode, id: usize) -> Option<usize> {
     match node {
         WinNode::Leaf { id: lid, buf } if *lid == id => Some(*buf),
         WinNode::Leaf { .. } => None,
-        WinNode::Split { children, .. } => {
-            children.iter().find_map(|(c, _)| leaf_buf_of(c, id))
-        }
+        WinNode::Split { children, .. } => children.iter().find_map(|(c, _)| leaf_buf_of(c, id)),
     }
 }
 
@@ -238,11 +838,23 @@ fn for_each_leaf_mut(node: &mut WinNode, f: &mut dyn FnMut(&mut usize)) {
 
 /// Replace leaf `id` with a split of (old leaf, new leaf showing
 /// `new_buf`). Flattens into a parent split of the same orientation.
-fn split_leaf(node: &mut WinNode, id: usize, horizontal: bool, new_buf: usize, new_id: usize) -> bool {
+fn split_leaf(
+    node: &mut WinNode,
+    id: usize,
+    horizontal: bool,
+    new_buf: usize,
+    new_id: usize,
+) -> bool {
     match node {
         WinNode::Leaf { id: lid, buf } if *lid == id => {
-            let old = WinNode::Leaf { id: *lid, buf: *buf };
-            let new_leaf = WinNode::Leaf { id: new_id, buf: new_buf };
+            let old = WinNode::Leaf {
+                id: *lid,
+                buf: *buf,
+            };
+            let new_leaf = WinNode::Leaf {
+                id: new_id,
+                buf: new_buf,
+            };
             *node = WinNode::Split {
                 horizontal,
                 children: vec![(old, 1.0), (new_leaf, 1.0)],
@@ -256,18 +868,20 @@ fn split_leaf(node: &mut WinNode, id: usize, horizontal: bool, new_buf: usize, n
         } => {
             if *h == horizontal {
                 for i in 0..children.len() {
-                    if let WinNode::Leaf {
-                        id: lid,
-                        buf: lb,
-                    } = children[i].0
-                    {
+                    if let WinNode::Leaf { id: lid, buf: lb } = children[i].0 {
                         if lid == id {
                             let w = children[i].1;
                             let old = WinNode::Leaf { id: lid, buf: lb };
                             children[i] = (old, w / 2.0);
                             children.insert(
                                 i + 1,
-                                (WinNode::Leaf { id: new_id, buf: new_buf }, w / 2.0),
+                                (
+                                    WinNode::Leaf {
+                                        id: new_id,
+                                        buf: new_buf,
+                                    },
+                                    w / 2.0,
+                                ),
                             );
                             return true;
                         }
@@ -286,14 +900,12 @@ fn remove_leaf(node: &mut WinNode, id: usize) -> bool {
     match node {
         WinNode::Leaf { .. } => false,
         WinNode::Split { children, .. } => {
-            if let Some(pos) = children.iter().position(|(c, _)| {
-                matches!(c, WinNode::Leaf { id: lid, .. } if *lid == id)
-            }) {
-                children.remove(pos);
-            } else if !children
-                .iter_mut()
-                .any(|(c, _)| remove_leaf(c, id))
+            if let Some(pos) = children
+                .iter()
+                .position(|(c, _)| matches!(c, WinNode::Leaf { id: lid, .. } if *lid == id))
             {
+                children.remove(pos);
+            } else if !children.iter_mut().any(|(c, _)| remove_leaf(c, id)) {
                 return false;
             }
             if children.len() == 1 {
@@ -374,6 +986,33 @@ pub struct WorkspaceView {
     /// line-number-mode per window id (in addition to global).
     line_numbers_local: HashMap<usize, bool>,
     pending_kill_buffer: Option<usize>,
+    pending_confirm: Option<ConfirmKind>,
+    confirm_help: bool,
+    editor_menu_ctx: Option<(Point<Pixels>, usize)>,
+    files_menu_ctx: Option<(PathBuf, Point<Pixels>)>,
+    main_window_handle: Option<gpui::AnyWindowHandle>,
+    context_popup: Option<Entity<ContextPopupView>>,
+    context_popup_handle: Option<gpui::AnyWindowHandle>,
+    pending_rename: Option<PathBuf>,
+    pending_structure_template: bool,
+    pending_emphasize: bool,
+    /// Files internal clipboard: (path, is_cut).
+    file_clipboard: Option<(PathBuf, bool)>,
+    /// Files drop target while a drag hovers a folder/root.
+    hover_copy: bool,
+    /// Buffers insertion index while dragging a buffer row.
+    click_guard_file: Option<(PathBuf, Instant)>,
+    click_guard_buffer: Option<(usize, Instant)>,
+    drag_target: Option<DragTarget>,
+    drag_source: Option<DragSource>,
+    hover_scroll_task: Option<gpui::Task<()>>,
+    hover_scroll_dir: i32,
+    hover_expand_task: Option<gpui::Task<()>>,
+    /// Bounds of buffer rows from the last paint (visual order),
+    /// used to compute drag targets centrally.
+    buffer_row_bounds: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
+    files_row_bounds: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
+    files_visual_rows: Vec<FilesRowKind>,
     next_buffer_id: usize,
     sidebar_open: bool,
     sidebar_width: f32,
@@ -415,14 +1054,39 @@ pub struct WorkspaceView {
     files: Vec<FileEntry>,
     sidebar_rows: Vec<SidebarRow>,
     expanded_dirs: HashSet<PathBuf>,
+    /// Files tree root mode (org vs external dir toggle).
+    files_mode: FilesMode,
+    /// The directory shown in "external" mode. Set at startup
+    /// (from the launched file, else $HOME) and only changed by
+    /// explicit navigation — never by switching buffers.
+    current_dir: PathBuf,
+    /// Inline ancestor-navigation panel under the Files path line.
+    files_nav_open: bool,
+    /// Brief pulse on the Files header after opening a directory
+    /// via find-file (visual attention cue, no layout shift).
+    files_pulse_until: Option<Instant>,
+    /// Last clicked/right-clicked Files path (M-x files context).
+    files_selected: Option<PathBuf>,
+    /// Base directory for relative find-file input at open time
+    /// (updated as the user enters directories).
+    find_base_dir: PathBuf,
+    find_base_shared: Arc<std::sync::Mutex<PathBuf>>,
+    /// Displayed root in Org mode (org_dir or a subdir of it).
+    org_display_root: PathBuf,
     pinned: Vec<PathBuf>,
     recent: Vec<PathBuf>,
     buffers_open: bool,
     tags_open: bool,
     recent_open: bool,
     context_menu: Option<(PathBuf, Point<Pixels>)>,
-    editor_menu: Option<(Point<Pixels>, Vec<(String, EditorMenuAction)>)>,
+    /// Shift state when the Files context menu was opened (drives
+    /// Open/Open-externally and Copy/Duplicate variants).
+    context_menu_shift: bool,
+    editor_menu: Option<(Point<Pixels>, Vec<EditorMenuItem>)>,
     last_window_title: String,
+    /// Shift currently held (drives the titlebar Undo -> Redo swap;
+    /// refreshed on every root mouse move and shift keydown).
+    titlebar_shift: bool,
     drag: Option<DragKind>,
     drag_start: Option<Point<Pixels>>,
     drag_moved: bool,
@@ -443,15 +1107,62 @@ pub struct WorkspaceView {
 
 impl WorkspaceView {
     pub fn new(service: Arc<OrgService>, cx: &mut Context<Self>) -> WorkspaceView {
+        Self::new_with_initial(service, None, cx)
+    }
+
+    /// `initial_file` is a path passed at launch (file association /
+    /// argv): it seeds both the first buffer and the Files mode —
+    /// inside `org_dir` shows "org", anywhere else "external".
+    pub fn new_with_initial(
+        service: Arc<OrgService>,
+        initial_file: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> WorkspaceView {
         let theme_choice = service.config().theme;
         let theme = Theme::resolve(theme_choice, false);
         let core_cfg = service.core_config().clone();
-        let scratch = match &service.config().startup_doc {
-            Some(p) => match service.read_file(p) {
+        let startup_path: Option<PathBuf> = initial_file
+            .clone()
+            .or_else(|| service.config().startup_doc.clone());
+        let scratch = match &startup_path {
+            Some(p) if p.is_file() => match service.read_file(p) {
                 Ok((text, hash)) => Buffer::from_file(0, canon_or(p.clone()), text, hash),
                 Err(_) => Buffer::new_scratch(0),
             },
-            None => Buffer::new_scratch(0),
+            _ => Buffer::new_scratch(0),
+        };
+        // Initial Files mode + external dir (explicit navigation only
+        // changes these afterwards).
+        let org_root = canon_or(service.config().org_dir.clone());
+        let org_lex = lex_abs(&service.config().org_dir);
+        // Display spelling of a path: through the configured org_dir
+        // when inside the org tree (symlinks preserved), else lexical.
+        let display_of = |p: &Path| -> PathBuf {
+            let pc = canon_or(p.to_path_buf());
+            match pc.strip_prefix(&org_root) {
+                Ok(rel) => org_lex.join(rel),
+                Err(_) => lex_abs(p),
+            }
+        };
+        let (files_mode, current_dir) = match &startup_path {
+            Some(p) => {
+                let pc = canon_or(p.clone());
+                let parent_raw = if p.is_dir() {
+                    p.clone()
+                } else {
+                    p.parent()
+                        .map(|d| d.to_path_buf())
+                        .unwrap_or_else(dirs_home)
+                };
+                let parent = display_of(&parent_raw);
+                let mode = if pc.starts_with(&org_root) && !pc.is_dir() {
+                    FilesMode::Org
+                } else {
+                    FilesMode::External
+                };
+                (mode, parent)
+            }
+            None => (FilesMode::Org, dirs_home()),
         };
         let editor = cx.new(|ec| {
             let mut e = EditorView::new(scratch, service.clone(), theme, ec);
@@ -480,6 +1191,28 @@ impl WorkspaceView {
             line_numbers_global: service.config().line_numbers,
             line_numbers_local: HashMap::new(),
             pending_kill_buffer: None,
+            pending_confirm: None,
+            confirm_help: false,
+            editor_menu_ctx: None,
+            files_menu_ctx: None,
+            main_window_handle: None,
+            context_popup: None,
+            context_popup_handle: None,
+            pending_rename: None,
+            pending_structure_template: false,
+            pending_emphasize: false,
+            file_clipboard: None,
+            hover_copy: false,
+            click_guard_file: None,
+            click_guard_buffer: None,
+            drag_target: None,
+            drag_source: None,
+            hover_scroll_task: None,
+            hover_scroll_dir: 0,
+            hover_expand_task: None,
+            buffer_row_bounds: Default::default(),
+            files_row_bounds: Default::default(),
+            files_visual_rows: Vec::new(),
             next_buffer_id: 1,
             sidebar_open: true,
             sidebar_width: 264.0,
@@ -501,9 +1234,7 @@ impl WorkspaceView {
             focus_mode: false,
             source_mode: false,
             minibuffer,
-            keymap: Keymap::new_with_agenda_key(crate::keymap::parse_key_seq(
-                &service.config().agenda_key,
-            )),
+            keymap: make_keymap(&service),
             status: None,
             status_gen: 0,
             status_since: None,
@@ -519,6 +1250,14 @@ impl WorkspaceView {
             files,
             sidebar_rows: Vec::new(),
             expanded_dirs: HashSet::new(),
+            files_mode,
+            current_dir,
+            files_nav_open: false,
+            files_pulse_until: None,
+            files_selected: None,
+            find_base_dir: dirs_home(),
+            find_base_shared: Arc::new(std::sync::Mutex::new(dirs_home())),
+            org_display_root: lex_abs(&service.config().org_dir),
             pinned: service.config().pinned_docs.clone(),
             recent: Vec::new(),
             // Buffers (like Pinned) start expanded.
@@ -526,8 +1265,10 @@ impl WorkspaceView {
             tags_open: false,
             recent_open: false,
             context_menu: None,
+            context_menu_shift: false,
             editor_menu: None,
             last_window_title: "Org Paper".to_string(),
+            titlebar_shift: false,
             drag: None,
             drag_start: None,
             drag_moved: false,
@@ -542,6 +1283,21 @@ impl WorkspaceView {
             editor_menu_scroll: ScrollHandle::new(),
             _subscriptions: Vec::new(),
         };
+        {
+            let shared = ws.find_base_shared.clone();
+            let svc = service.clone();
+            ws.minibuffer.update(cx, |mb, _mcx| {
+                mb.set_find_provider(std::sync::Arc::new(move |input: &str| {
+                    let base = shared
+                        .lock()
+                        .map(|b| b.clone())
+                        .unwrap_or_else(|_| dirs_home());
+                    let (dir_part, partial) = crate::nav::split_input_path(input);
+                    let dir = crate::nav::resolve_dir_part(&dir_part, &base, &dirs_home());
+                    build_find_candidates(&svc, &dir, &partial)
+                }));
+            });
+        }
         ws.wire_all_editors(cx);
         ws.apply_line_numbers(cx);
         ws.rebuild_sidebar_rows();
@@ -699,8 +1455,7 @@ impl WorkspaceView {
     fn apply_line_numbers(&mut self, cx: &mut Context<Self>) {
         let global = self.line_numbers_global;
         for (win, _) in self.leaves() {
-            let on = global
-                || self.line_numbers_local.get(&win).copied().unwrap_or(false);
+            let on = global || self.line_numbers_local.get(&win).copied().unwrap_or(false);
             let ed = self.pane_editor_for(win);
             ed.update(cx, |e, ecx| e.set_line_numbers(on, ecx));
         }
@@ -1010,9 +1765,11 @@ impl WorkspaceView {
                 self.pinned = cfg.pinned_docs.clone();
                 self.line_numbers_global = cfg.line_numbers;
                 self.apply_line_numbers(cx);
-                self.keymap = Keymap::new_with_agenda_key(crate::keymap::parse_key_seq(
-                    &cfg.agenda_key,
-                ));
+                self.keymap = Keymap::new_with_keys(
+                    crate::keymap::parse_key_seq(&cfg.agenda_key),
+                    crate::keymap::parse_key_seq(&cfg.sidebar_key),
+                    crate::keymap::parse_key_seq(&cfg.inspector_key),
+                );
                 self.refresh_files();
                 self.refresh_stats();
                 self.set_status("Settings applied", cx);
@@ -1023,14 +1780,99 @@ impl WorkspaceView {
 
     // -- files / buffers -------------------------------------------------------
 
+    /// Canonical org root (the "." org_dir").
+    fn org_root(&self) -> PathBuf {
+        canon_or(self.service.config().org_dir.clone())
+    }
+
+    fn org_root_lex(&self) -> PathBuf {
+        lex_abs(&self.service.config().org_dir)
+    }
+
+    /// Map any path to its Files-tree display spelling: inside the
+    /// org tree it is spelled through the configured org_dir
+    /// (symlinks preserved), elsewhere lexically absolute.
+    fn tree_display_path(&self, path: &Path) -> PathBuf {
+        let org_canon = self.org_root();
+        let pc = canon_or(path.to_path_buf());
+        if let Ok(rel) = pc.strip_prefix(&org_canon) {
+            return self.org_root_lex().join(rel);
+        }
+        lex_abs(path)
+    }
+
+    /// Root directory currently shown by the Files tree (lexical,
+    /// unresolved — symlink spellings are preserved for display).
+    fn files_root(&self) -> PathBuf {
+        match self.files_mode {
+            FilesMode::Org => lex_abs(&self.org_display_root),
+            FilesMode::External => lex_abs(&self.current_dir),
+        }
+    }
+
+    /// Navigate Files to `dir`, respecting the mode rule: inside
+    /// org -> Org mode rooted there; outside -> External mode.
+    fn navigate_files_to(&mut self, dir: &Path) {
+        let dir = self.tree_display_path(dir);
+        let org_lex = self.org_root_lex();
+        if dir.starts_with(&org_lex) {
+            self.files_mode = FilesMode::Org;
+            self.org_display_root = dir;
+        } else {
+            self.files_mode = FilesMode::External;
+            self.current_dir = dir;
+        }
+        self.files_nav_open = false;
+        self.refresh_files();
+    }
+
+    /// Point Files at an explicit directory ("external" mode),
+    /// expanding it in the tree. Used by find-file-on-a-directory,
+    /// the Files context menu and the path-line navigation.
+    fn show_dir_in_files(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let dir = self.tree_display_path(dir);
+        self.navigate_files_to(&dir);
+        self.expanded_dirs.insert(dir);
+        // Brief, shift-free pulse on the Files header.
+        self.files_pulse_until = Some(Instant::now() + Duration::from_millis(950));
+        cx.spawn(
+            async move |this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(950))
+                    .await;
+                let _ = this.update(cx, |ws, cx| {
+                    ws.files_pulse_until = None;
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    /// "=" button under Files: jump back to the active buffer's folder.
+    fn goto_active_buffer_dir(&mut self, cx: &mut Context<Self>) {
+        let ed = self.focused_editor();
+        match ed.read(cx).buffer.path.clone() {
+            Some(p) => {
+                let parent = p
+                    .parent()
+                    .map(|d| d.to_path_buf())
+                    .unwrap_or_else(|| p.clone());
+                self.show_dir_in_files(&parent, cx);
+            }
+            None => self.set_status("Active buffer has no file", cx),
+        }
+    }
+
     fn ancestors_expanded(&self, path: &Path) -> bool {
-        let org_dir = canon_or(self.service.config().org_dir.clone());
-        let path = canon_or(path.to_path_buf());
-        let Ok(rel) = path.strip_prefix(&org_dir) else {
+        let root = self.files_root();
+        let path = lex_abs(path);
+        let Ok(rel) = path.strip_prefix(&root) else {
             return true;
         };
         let comps: Vec<_> = rel.components().collect();
-        let mut cur = org_dir;
+        let mut cur = root;
         for comp in &comps[..comps.len().saturating_sub(1)] {
             cur.push(comp.as_os_str());
             if !self.expanded_dirs.contains(&cur) {
@@ -1040,55 +1882,60 @@ impl WorkspaceView {
         true
     }
 
+    /// Lazily (re)build the Files rows for the current root: only the
+    /// root level plus expanded directories are scanned, so a large
+    /// "external" (e.g. $HOME) never triggers a full recursive walk.
     fn rebuild_sidebar_rows(&mut self) {
-        let org_dir = crate::workspace::canon_or(self.service.config().org_dir.clone());
-        // Merge files and (possibly empty) directories in path order so
-        // parents always precede their children.
-        let mut entries: Vec<(PathBuf, bool)> = Vec::new(); // (path, is_file)
-        for f in &self.files {
-            entries.push((canon_or(f.path.clone()), true));
-        }
-        for d in self.service.list_dirs() {
-            entries.push((canon_or(d), false));
-        }
-        // Files may imply intermediate dirs not reported separately;
-        // add those too.
-        let mut implied: HashSet<PathBuf> = HashSet::new();
-        for (p, is_file) in &entries {
-            if !is_file {
-                continue;
-            }
-            if let Ok(rel) = p.strip_prefix(&org_dir) {
-                let mut cur = org_dir.clone();
-                let parts: Vec<_> = rel.components().collect();
-                for comp in &parts[..parts.len().saturating_sub(1)] {
-                    cur.push(comp.as_os_str());
-                    implied.insert(cur.clone());
+        fn walk(
+            service: &OrgService,
+            dir: &Path,
+            depth: usize,
+            expanded: &HashSet<PathBuf>,
+            rows: &mut Vec<SidebarRow>,
+            files: &mut Vec<FileEntry>,
+        ) {
+            let Ok(mut entries) = service.list_dir_entries(dir) else {
+                return;
+            };
+            entries.retain(|e| {
+                !e.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().starts_with('.'))
+                    .unwrap_or(false)
+            });
+            // Service order is directories first, then files.
+            for e in entries {
+                let path = e.path.clone();
+                if e.is_dir {
+                    rows.push(SidebarRow::Dir(path.clone(), depth));
+                    if expanded.contains(&path) {
+                        walk(service, &path, depth + 1, expanded, rows, files);
+                    }
+                } else {
+                    files.push(FileEntry {
+                        is_org: e.is_org,
+                        path: path.clone(),
+                    });
+                    rows.push(SidebarRow::File(path, depth, e.is_org));
                 }
             }
         }
-        for d in implied {
-            entries.push((d, false));
-        }
-        entries.sort();
-        entries.dedup();
-        let mut rows: Vec<SidebarRow> = Vec::new();
-        let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
-        for (path, is_file) in entries {
-            let relative = path.strip_prefix(&org_dir).unwrap_or(&path);
-            let n = relative.components().count();
-            if is_file {
-                let is_org = is_org_path(&path);
-                rows.push(SidebarRow::File(path, n.saturating_sub(1), is_org));
-            } else if seen_dirs.insert(path.clone()) {
-                rows.push(SidebarRow::Dir(path, n.saturating_sub(1)));
-            }
-        }
+        let root = self.files_root();
+        let mut rows = Vec::new();
+        let mut files = Vec::new();
+        walk(
+            &self.service,
+            &root,
+            0,
+            &self.expanded_dirs,
+            &mut rows,
+            &mut files,
+        );
         self.sidebar_rows = rows;
+        self.files = files;
     }
 
     fn refresh_files(&mut self) {
-        self.files = self.service.list_files();
         self.rebuild_sidebar_rows();
     }
 
@@ -1108,9 +1955,7 @@ impl WorkspaceView {
             .agenda(AgendaView::Week { start: monday }, today);
         let mut todos = self.service.agenda(AgendaView::All, today);
         if let Some(tag) = &self.agenda_tag_filter {
-            let keep = |h: &AgendaHit| {
-                h.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
-            };
+            let keep = |h: &AgendaHit| h.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
             week.retain(keep);
             todos.retain(keep);
         }
@@ -1127,9 +1972,7 @@ impl WorkspaceView {
         match self.agenda_tab {
             AgendaTab::Agenda => self.agenda_week_hits.len(),
             AgendaTab::Todos => self.agenda_todo_hits.len(),
-            AgendaTab::Combined => {
-                self.agenda_week_hits.len() + self.agenda_todo_hits.len()
-            }
+            AgendaTab::Combined => self.agenda_week_hits.len() + self.agenda_todo_hits.len(),
         }
     }
 
@@ -1235,7 +2078,15 @@ impl WorkspaceView {
         {
             return Ok(idx);
         }
-        let (text, hash) = self.service.read_file(canon)?;
+        if canon.is_dir() {
+            return Err(format!("{} is a directory", canon.display()));
+        }
+        let (text, hash) = if canon.exists() {
+            self.service.read_file(canon)?
+        } else {
+            // find-file on a new path: empty buffer, file written on save.
+            (String::new(), orgpaper_service::fsio::hash_text(""))
+        };
         let id = self.next_buffer_id;
         self.next_buffer_id += 1;
         let buffer = Buffer::from_file(id, canon.to_path_buf(), text, hash);
@@ -1254,7 +2105,12 @@ impl WorkspaceView {
     /// Split the focused window, showing `buf_idx` in the new window
     /// (same buffer when `buf_idx` is the focused window's buffer).
     /// Returns the new window id.
-    fn split_focused_with(&mut self, horizontal: bool, buf_idx: usize, cx: &mut Context<Self>) -> Option<usize> {
+    fn split_focused_with(
+        &mut self,
+        horizontal: bool,
+        buf_idx: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
         // No fixed window count limit: refuse only when the new pane
         // would be too small to work in (roughly <15 columns wide
         // for side-by-side, <~4 lines tall for stacked splits).
@@ -1310,6 +2166,10 @@ impl WorkspaceView {
 
     pub fn open_file(&mut self, path: &Path, search: Option<SearchOption>, cx: &mut Context<Self>) {
         let canon = canon_or(path.to_path_buf());
+        if canon.is_dir() {
+            self.show_dir_in_files(&canon, cx);
+            return;
+        }
         let buf_idx = match self.find_or_create_buffer(&canon, cx) {
             Ok(i) => i,
             Err(e) => {
@@ -1357,6 +2217,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let canon = canon_or(path.to_path_buf());
+        if canon.is_dir() {
+            self.show_dir_in_files(&canon, cx);
+            return;
+        }
         let buf_idx = match self.find_or_create_buffer(&canon, cx) {
             Ok(i) => i,
             Err(e) => {
@@ -1391,10 +2255,12 @@ impl WorkspaceView {
     }
 
     fn expand_dirs_to(&mut self, path: &Path) {
-        let org_dir = canon_or(self.service.config().org_dir.clone());
-        let path = canon_or(path.to_path_buf());
-        let mut cur = org_dir.clone();
-        if let Ok(rel) = path.strip_prefix(&org_dir) {
+        // Only within the currently shown Files root: opening a file
+        // elsewhere must not silently switch the Files directory.
+        let root = self.files_root();
+        let path = self.tree_display_path(path);
+        let mut cur = root.clone();
+        if let Ok(rel) = path.strip_prefix(&root) {
             for comp in rel
                 .components()
                 .take(rel.components().count().saturating_sub(1))
@@ -1415,6 +2281,10 @@ impl WorkspaceView {
     /// `horizontal=true` splits to the right, `false` below.
     fn open_in_split(&mut self, path: &Path, horizontal: bool, cx: &mut Context<Self>) {
         let canon = canon_or(path.to_path_buf());
+        if canon.is_dir() {
+            self.show_dir_in_files(&canon, cx);
+            return;
+        }
         let buf_idx = match self.find_or_create_buffer(&canon, cx) {
             Ok(i) => i,
             Err(e) => {
@@ -1612,18 +2482,67 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// True when the file changed on disk since it was visited or
+    /// last saved (external edit), for the buffer behind `ed`.
+    fn buffer_changed_on_disk(&self, path: &Path, saved_hash: Option<u64>) -> bool {
+        match saved_hash {
+            Some(h) => path.is_file() && self.service.disk_hash(path) != Some(h),
+            None => false,
+        }
+    }
+
     fn save_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ed = self.focused_editor();
         if ed.read(cx).buffer.path.is_none() {
-            self.open_find_file(MiniMode::SaveAs, "Save to file: ", window, cx);
+            self.open_find_file(MiniMode::SaveAs, "Write file: ", window, cx);
             return;
         }
-        let saved_path = ed.read(cx).buffer.path.clone();
-        let saved_bid = ed.read(cx).buffer.id;
+        let bid = ed.read(cx).buffer.id;
+        self.save_buffer_by_id(bid, window, cx);
+    }
+
+    /// Save one buffer by id, with the external-change y/r/n prompt
+    /// (regardless of dirty state).
+    fn save_buffer_by_id(&mut self, bid: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self
+            .editors
+            .iter()
+            .find(|e| e.read(cx).buffer.id == bid)
+            .cloned()
+        else {
+            self.set_status("Buffer gone", cx);
+            return;
+        };
+        if ed.read(cx).buffer.path.is_none() {
+            self.open_find_file(MiniMode::SaveAs, "Write file: ", window, cx);
+            return;
+        }
+        let (saved_path, name, changed) = {
+            let b = &ed.read(cx).buffer;
+            (
+                b.path.clone(),
+                b.display_name(),
+                b.path
+                    .as_deref()
+                    .map(|p| self.buffer_changed_on_disk(p, b.saved_hash))
+                    .unwrap_or(false),
+            )
+        };
+        // External-change confirmation (never silently overwrite),
+        // whether or not this buffer has unsaved edits.
+        if changed {
+            self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
+            self.open_confirm_yn(
+                &format!("{name} changed on disk; really edit the buffer? (y, n, r or C-h) "),
+                window,
+                cx,
+            );
+            return;
+        }
         match ed.update(cx, |e, _| e.save()) {
             Ok(hash) => {
                 if let Some(h) = hash {
-                    self.sync_buffer_saved(saved_bid, h, cx);
+                    self.sync_buffer_saved(bid, h, cx);
                 }
                 if saved_path
                     .as_deref()
@@ -1638,6 +2557,48 @@ impl WorkspaceView {
             Err(e) => {
                 self.set_status(e, cx);
             }
+        }
+    }
+
+    /// y/n(/r) confirmation prompt: no candidate list — answers are
+    /// single keypresses (y/n/r, help on C-h), Emacs read-key style.
+    fn open_confirm_yn(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_help = false;
+        self.open_minibuffer(MiniMode::Confirm, prompt, Vec::new(), window, cx);
+    }
+
+    /// Write buffer `bid` to `path` and adopt it as the buffer's file
+    /// (write-file completion). Errors are echoed, never swallowed.
+    fn write_buffer_to(&mut self, bid: usize, path: &Path, cx: &mut Context<Self>) {
+        let canon = canon_or(path.to_path_buf());
+        let Some(ed) = self
+            .editors
+            .iter()
+            .find(|e| e.read(cx).buffer.id == bid)
+            .cloned()
+        else {
+            self.set_status("Buffer gone", cx);
+            return;
+        };
+        let text = ed.read(cx).buffer.text.clone();
+        match self.service.write_file(&canon, &text, None) {
+            Ok(hash) => {
+                let p2 = canon.clone();
+                ed.update(cx, |e, ecx| {
+                    e.buffer.path = Some(p2);
+                    e.buffer.mark_saved(hash);
+                    ecx.notify();
+                });
+                self.sync_buffer_saved(bid, hash, cx);
+                self.touch_recent(canon.clone());
+                self.refresh_files();
+                if self.saved_path_is_init(&canon) {
+                    self.after_saved_path(Some(&canon), cx);
+                } else {
+                    self.set_status(format!("Saved {}", canon.display()), cx);
+                }
+            }
+            Err(err) => self.set_status(err.to_string(), cx),
         }
     }
 
@@ -1660,6 +2621,9 @@ impl WorkspaceView {
         self.minibuffer.update(cx, |mb, mcx| mb.close(mcx));
         self.pending_inspector = None;
         self.pending_create = None;
+        self.pending_structure_template = false;
+        self.pending_emphasize = false;
+        self.confirm_help = false;
         self.focus_editor_view(window, cx);
     }
 
@@ -1706,17 +2670,17 @@ impl WorkspaceView {
         }
     }
 
-    /// Expand `dir` and every ancestor up to the org root in the tree.
+    /// Expand `dir` and every ancestor up to the Files root.
     fn expand_dir_chain(&mut self, dir: &Path) {
-        let org_dir = canon_or(self.service.config().org_dir.clone());
-        let mut cur = canon_or(dir.to_path_buf());
+        let root = self.files_root();
+        let mut cur = self.tree_display_path(dir);
         loop {
             self.expanded_dirs.insert(cur.clone());
-            if cur == org_dir {
+            if cur == root {
                 break;
             }
             match cur.parent() {
-                Some(p) if p.starts_with(&org_dir) => cur = p.to_path_buf(),
+                Some(p) if p.starts_with(&root) => cur = p.to_path_buf(),
                 _ => break,
             }
         }
@@ -1729,89 +2693,47 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cands = vec![
-            Candidate::new(
-                "(s)ave",
-                "save modified buffers",
-                Payload::Confirm("s".into()),
-            ),
-            Candidate::new("(d)iscard", "discard changes", Payload::Confirm("d".into())),
-            Candidate::new("(c)ancel", "cancel", Payload::Confirm("c".into())),
-        ];
         let _ = action;
-        self.open_minibuffer(MiniMode::Confirm, prompt, cands, window, cx);
+        self.confirm_help = false;
+        self.open_minibuffer(MiniMode::Confirm, prompt, Vec::new(), window, cx);
     }
 
+    fn find_candidates_in(&self, dir: &Path, partial: &str) -> Vec<Candidate> {
+        build_find_candidates(&self.service, dir, partial)
+    }
+
+    /// Backwards-compatible alias used by older call sites.
     fn file_candidates(&self, dir: &Path) -> Vec<Candidate> {
-        // Index paths are canonical while config paths may go through
-        // symlinks (~/org -> ~/Cloud/Dropbox/org): compare canonical.
-        let dir = canon_or(dir.to_path_buf());
-        let org_dir = canon_or(self.service.config().org_dir.clone());
-        let mut out = Vec::new();
-        let mut subdirs: HashSet<PathBuf> = HashSet::new();
-        for f in &self.files {
-            let fpath = canon_or(f.path.clone());
-            if fpath.parent() == Some(dir.as_path()) {
-                let rel = fpath
-                    .strip_prefix(&org_dir)
-                    .unwrap_or(&fpath)
-                    .display()
-                    .to_string();
-                // "path · #+TITLE:" — fuzzy filtering matches both.
-                let rel = match self.service.file_title(&fpath) {
-                    Some(title) => format!("{rel} · {title}"),
-                    None => rel,
-                };
-                out.push(Candidate::new(
-                    rel,
-                    if f.is_org {
-                        "Org file".to_string()
-                    } else {
-                        "external".to_string()
-                    },
-                    Payload::FilePath(fpath.clone()),
-                ));
-            }
-            if fpath.starts_with(&dir) {
-                if let Ok(rel) = fpath.strip_prefix(&dir) {
-                    if let Some(first) = rel.components().next() {
-                        if rel.components().count() > 1 {
-                            subdirs.insert(dir.join(first.as_os_str()));
-                        }
-                    }
-                }
+        self.find_candidates_in(dir, "")
+    }
+
+    /// Starting directory for C-x C-f: the active buffer's folder, or
+    /// the configured `find_file_dir` (default $HOME) for buffers
+    /// without a file path.
+    fn set_find_base(&mut self, dir: PathBuf) {
+        self.find_base_dir = dir.clone();
+        if let Ok(mut g) = self.find_base_shared.lock() {
+            *g = dir;
+        }
+    }
+
+    fn find_start_dir(&self, cx: &Context<Self>) -> PathBuf {
+        let ed = self.focused_editor();
+        if let Some(p) = ed.read(cx).buffer.path.clone() {
+            if let Some(parent) = p.parent() {
+                return self.tree_display_path(parent);
             }
         }
-        // Empty directories (no files inside) from the service listing.
-        for d in self.service.list_dirs() {
-            let d = canon_or(d);
-            if d.parent() == Some(dir.as_path()) {
-                subdirs.insert(d);
-            }
+        lex_abs(&self.service.config().find_file_dir)
+    }
+
+    fn find_input_for_dir(dir: &Path) -> String {
+        let disp = crate::nav::display_home_path(dir, &dirs_home());
+        if disp.ends_with('/') {
+            disp
+        } else {
+            format!("{disp}/")
         }
-        for d in subdirs {
-            let name = format!(
-                "{}/",
-                d.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            );
-            out.push(Candidate::new(name, "directory", Payload::DirPath(d)));
-        }
-        // Parent directory (".." jumps up, like Emacs complete-path).
-        let org_root = canon_or(org_dir.clone());
-        let dir_c = canon_or(dir.to_path_buf());
-        if dir_c != org_root {
-            if let Some(parent) = dir_c.parent() {
-                out.push(Candidate::new(
-                    "../",
-                    "parent directory",
-                    Payload::DirPath(parent.to_path_buf()),
-                ));
-            }
-        }
-        out.sort_by(|a, b| a.title.cmp(&b.title));
-        out
     }
 
     fn open_find_file(
@@ -1821,9 +2743,153 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let org_dir = self.service.config().org_dir.clone();
-        let cands = self.file_candidates(&org_dir);
-        self.open_minibuffer(mode, prompt, cands, window, cx);
+        let start = self.find_start_dir(cx);
+        self.set_find_base(start.clone());
+        let input = Self::find_input_for_dir(&start);
+        let cands = self.find_candidates_in(&start, "");
+        self.minibuffer.update(cx, |mb, mcx| {
+            mb.open_with_input(mode, prompt.to_string(), input, cands, true, window, mcx);
+        });
+    }
+
+    /// Re-list the directory named by the current find-file input
+    /// (after typing / C-w navigates across components).
+    fn refresh_find_candidates_now(&mut self, cx: &mut Context<Self>) {
+        let st = self.minibuffer.read(cx).state.clone();
+        if !st.is_file_mode() {
+            return;
+        }
+        let (dir_part, partial) = crate::nav::split_input_path(&st.input);
+        let dir = crate::nav::resolve_dir_part(&dir_part, &self.find_base_dir, &dirs_home());
+        let cands = self.find_candidates_in(&dir, &partial);
+        self.minibuffer.update(cx, |mb, mcx| {
+            mb.refresh_candidates(cands);
+            mcx.notify();
+        });
+    }
+
+    /// Enter a directory inside find-file: input becomes its
+    /// `~/`-displayed path, the list shows its contents, and the
+    /// input row is the selection again.
+    fn enter_find_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let dir = lex_abs(dir);
+        self.set_find_base(dir.clone());
+        let input = Self::find_input_for_dir(&dir);
+        let cands = self.find_candidates_in(&dir, "");
+        self.minibuffer.update(cx, |mb, mcx| {
+            mb.set_input_text(input, true);
+            mb.refresh_candidates(cands);
+            mcx.notify();
+        });
+    }
+
+    /// Tab in find-file: on a selected directory enter it; on a
+    /// selected file complete its name; on the input row complete
+    /// the typed prefix (unique match enters/completes, multiple
+    /// matches complete the common prefix).
+    fn find_file_tab(&mut self, cx: &mut Context<Self>) {
+        let st = self.minibuffer.read(cx).state.clone();
+        if !st.input_selected {
+            if let Some(cand) = st.selected_candidate().cloned() {
+                match cand.payload {
+                    Payload::DirPath(d) => {
+                        self.enter_find_dir(&d, cx);
+                    }
+                    Payload::FilePath(f) => {
+                        let text = crate::nav::display_home_path(&f, &dirs_home());
+                        self.minibuffer.update(cx, |mb, mcx| {
+                            mb.set_input_text(text, false);
+                            mcx.notify();
+                        });
+                        self.refresh_find_candidates_now(cx);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
+        let (dir_part, partial) = crate::nav::split_input_path(&st.input);
+        if partial.is_empty() {
+            // At a directory boundary with the input selected: the
+            // listing already shows this directory; nothing to do.
+            self.refresh_find_candidates_now(cx);
+            return;
+        }
+        let dir = crate::nav::resolve_dir_part(&dir_part, &self.find_base_dir, &dirs_home());
+        let include_hidden = partial.starts_with('.');
+        let Ok(entries) = self.service.list_dir_entries(&dir) else {
+            return;
+        };
+        let matches: Vec<_> = entries
+            .into_iter()
+            .filter(|e| {
+                let name = e
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (include_hidden || !name.starts_with('.')) && name.starts_with(&partial)
+            })
+            .collect();
+        if matches.len() == 1 {
+            let e = &matches[0];
+            let name = e
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if e.is_dir {
+                self.enter_find_dir(&e.path.clone(), cx);
+            } else {
+                let text = format!("{dir_part}{name}");
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.set_input_text(text, false);
+                    mcx.notify();
+                });
+                self.refresh_find_candidates_now(cx);
+            }
+        } else if matches.len() > 1 {
+            let mut common = matches[0]
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for e in &matches[1..] {
+                let name = e
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut i = 0;
+                while i < common.len()
+                    && i < name.len()
+                    && common.as_bytes()[i] == name.as_bytes()[i]
+                {
+                    i += 1;
+                }
+                common.truncate(i);
+            }
+            if common.len() > partial.len() {
+                let text = format!("{dir_part}{common}");
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.set_input_text(text, false);
+                    mcx.notify();
+                });
+                self.refresh_find_candidates_now(cx);
+            }
+        }
+    }
+
+    /// C-w (or Shift+Backspace) in find-file: delete the last path
+    /// component of the input, even mid-typing.
+    fn find_file_kill_component(&mut self, cx: &mut Context<Self>) {
+        let input = self.minibuffer.read(cx).state.input.clone();
+        let new_input = crate::nav::kill_path_component(&input);
+        self.minibuffer.update(cx, |mb, mcx| {
+            mb.set_input_text(new_input, false);
+            mcx.notify();
+        });
+        self.refresh_find_candidates_now(cx);
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1837,14 +2903,65 @@ impl WorkspaceView {
                 continue;
             }
             seen.push(cmd);
-            let keys = seq
-                .iter()
-                .map(chord_display)
-                .collect::<Vec<_>>()
-                .join(" ");
+            let keys = seq.iter().map(chord_display).collect::<Vec<_>>().join(" ");
             let (name, desc) = cmd_info(cmd);
             cands.push(Candidate::new(
                 format!("{name} ({keys})"),
+                desc,
+                Payload::Command(name.to_string()),
+            ));
+        }
+        cands.push(Candidate::new(
+            "rename-file",
+            "Rename this buffer's file (disk + buffer)",
+            Payload::Command("rename-file".into()),
+        ));
+        for (name, desc) in [
+            ("org-insert-heading", "Insert heading"),
+            ("org-insert-subheading", "Insert subheading"),
+            ("org-insert-todo-heading", "Insert TODO heading"),
+            ("org-promote-subtree", "Promote subtree"),
+            ("org-demote-subtree", "Demote subtree"),
+            ("org-move-subtree-up", "Move subtree up"),
+            ("org-move-subtree-down", "Move subtree down"),
+            ("org-insert-item", "Insert list item"),
+            ("org-insert-link", "Insert link"),
+            ("org-time-stamp", "Insert active timestamp"),
+            ("org-time-stamp-inactive", "Insert inactive timestamp"),
+            (
+                "org-insert-structure-template",
+                "Insert structure template (src/quote/comment)",
+            ),
+            (
+                "org-table-create-or-convert-from-region",
+                "Create/convert table",
+            ),
+            ("org-footnote-new", "New footnote"),
+            ("org-insert-drawer", "Insert drawer"),
+            ("org-emphasize", "Emphasize region/word"),
+            ("org-table-insert-row", "Insert table row"),
+            ("org-table-kill-row", "Delete table row"),
+            ("org-table-insert-column", "Insert table column"),
+            ("org-table-delete-column", "Delete table column"),
+            ("org-open-at-point", "Open link at point"),
+            ("org-copy-link-address", "Copy link address"),
+            ("org-cycle", "Fold/unfold at point (TAB)"),
+            ("files-open", "Open file in editor"),
+            ("files-open-externally", "Open file externally"),
+            ("files-open-in-split-below", "Open file in split below"),
+            ("files-open-in-split-right", "Open file in split right"),
+            ("files-open-in-files", "Open folder in Files"),
+            ("files-open-in-file-manager", "Reveal in file manager"),
+            ("files-new", "New file or directory"),
+            ("files-cut", "Cut file"),
+            ("files-copy", "Copy file"),
+            ("files-paste", "Paste file"),
+            ("files-duplicate", "Duplicate file"),
+            ("files-copy-path", "Copy path"),
+            ("files-move-to-trash", "Move to trash"),
+        ] {
+            cands.push(Candidate::new(
+                name,
                 desc,
                 Payload::Command(name.to_string()),
             ));
@@ -1924,10 +3041,7 @@ impl WorkspaceView {
             })
             .collect();
         if cands.is_empty() {
-            self.set_status(
-                "No capture templates configured (see init.org)",
-                cx,
-            );
+            self.set_status("No capture templates configured (see init.org)", cx);
             return;
         }
         self.open_minibuffer(MiniMode::Capture, "Capture: ", cands, window, cx);
@@ -2135,7 +3249,8 @@ impl WorkspaceView {
             .unwrap_or_else(|| PathBuf::from("scratch.org"));
         let text = ed.read(cx).buffer.text.clone();
         let caret = ed.read(cx).buffer.cursor();
-        let entries = orgpaper_core::model::parse_entries(&text, &path, &self.service.core_config());
+        let entries =
+            orgpaper_core::model::parse_entries(&text, &path, &self.service.core_config());
         let Some(entry) = entries.iter().rfind(|e| e.start <= caret) else {
             self.set_status("No entry at point", cx);
             return;
@@ -2248,7 +3363,16 @@ impl WorkspaceView {
                 }
                 cx.notify();
             }
+            Cmd::SidebarToggle => {
+                self.sidebar_open = !self.sidebar_open;
+                cx.notify();
+            }
+            Cmd::InspectorToggle => {
+                self.inspector_open = !self.inspector_open;
+                cx.notify();
+            }
             Cmd::Save => self.save_focused(window, cx),
+            Cmd::SaveAs => self.open_find_file(MiniMode::SaveAs, "Write file: ", window, cx),
             Cmd::Undo => {
                 let ed = self.focused_editor();
                 ed.update(cx, |e, ecx| e.do_undo(ecx));
@@ -2422,7 +3546,10 @@ impl WorkspaceView {
             "org-schedule" => Some(Cmd::InspectorScheduled),
             "org-deadline" => Some(Cmd::InspectorDeadline),
             "org-agenda" | "agenda" => Some(Cmd::AgendaToggle),
+            "toggle-sidebar" => Some(Cmd::SidebarToggle),
+            "toggle-inspector" => Some(Cmd::InspectorToggle),
             "save-buffer" | "save" => Some(Cmd::Save),
+            "write-file" => Some(Cmd::SaveAs),
             "undo" => Some(Cmd::Undo),
             "undo-redo" | "redo" => Some(Cmd::Redo),
             "keyboard-quit" => Some(Cmd::Abort),
@@ -2447,6 +3574,263 @@ impl WorkspaceView {
             "balance-windows" => Some(Cmd::BalanceWindows),
             "line-number-mode" => Some(Cmd::LineNumberMode),
             "global-line-number-mode" => Some(Cmd::GlobalLineNumberMode),
+            "rename-file" => {
+                let ed = self.focused_editor();
+                match ed.read(cx).buffer.path.clone() {
+                    Some(p) => self.prompt_rename(&p, window, cx),
+                    None => self.set_status("Buffer has no file to rename", cx),
+                }
+                None
+            }
+            // Editor/menu commands (org-*): same cores as context menus.
+            "org-insert-heading" => {
+                self.do_editor_action(EditorMenuAction::InsertHeading, window, cx);
+                None
+            }
+            "org-insert-subheading" => {
+                self.do_editor_action(EditorMenuAction::InsertSubheading, window, cx);
+                None
+            }
+            "org-insert-todo-heading" => {
+                self.do_editor_action(EditorMenuAction::InsertTodoHeading, window, cx);
+                None
+            }
+            "org-promote-subtree" => {
+                self.do_editor_action(EditorMenuAction::PromoteSubtree, window, cx);
+                None
+            }
+            "org-demote-subtree" => {
+                self.do_editor_action(EditorMenuAction::DemoteSubtree, window, cx);
+                None
+            }
+            "org-move-subtree-up" => {
+                self.do_editor_action(EditorMenuAction::MoveSubtreeUp, window, cx);
+                None
+            }
+            "org-move-subtree-down" => {
+                self.do_editor_action(EditorMenuAction::MoveSubtreeDown, window, cx);
+                None
+            }
+            "org-insert-item" => {
+                self.do_editor_action(EditorMenuAction::InsertListItem, window, cx);
+                None
+            }
+            "org-insert-link" => {
+                self.do_editor_action(EditorMenuAction::InsertLink, window, cx);
+                None
+            }
+            "org-time-stamp" => {
+                self.do_editor_action(EditorMenuAction::InsertTimestamp, window, cx);
+                None
+            }
+            "org-time-stamp-inactive" => {
+                self.do_editor_action(EditorMenuAction::InsertInactiveTimestamp, window, cx);
+                None
+            }
+            "org-insert-structure-template" => {
+                self.pending_structure_template = true;
+                self.open_minibuffer(
+                    MiniMode::TextPrompt,
+                    "Structure template (src/quote/comment): ",
+                    Vec::new(),
+                    window,
+                    cx,
+                );
+                None
+            }
+            "org-table-create-or-convert-from-region" => {
+                self.do_editor_action(EditorMenuAction::InsertTable, window, cx);
+                None
+            }
+            "org-footnote-new" => {
+                self.do_editor_action(EditorMenuAction::InsertFootnote, window, cx);
+                None
+            }
+            "org-insert-drawer" => {
+                self.do_editor_action(EditorMenuAction::InsertDrawer, window, cx);
+                None
+            }
+            "org-emphasize" => {
+                self.pending_emphasize = true;
+                self.open_minibuffer(
+                    MiniMode::TextPrompt,
+                    "Emphasize with (*, /, _, +, ~): ",
+                    Vec::new(),
+                    window,
+                    cx,
+                );
+                None
+            }
+            "org-table-insert-row" => {
+                self.do_editor_action(EditorMenuAction::TableInsertRow, window, cx);
+                None
+            }
+            "org-table-kill-row" => {
+                self.do_editor_action(EditorMenuAction::TableDeleteRow, window, cx);
+                None
+            }
+            "org-table-insert-column" => {
+                self.do_editor_action(EditorMenuAction::TableInsertColumn, window, cx);
+                None
+            }
+            "org-table-delete-column" => {
+                self.do_editor_action(EditorMenuAction::TableDeleteColumn, window, cx);
+                None
+            }
+            "org-open-at-point" => {
+                self.do_editor_action(EditorMenuAction::OpenLink, window, cx);
+                None
+            }
+            "org-copy-link-address" => {
+                self.do_editor_action(EditorMenuAction::CopyLinkAddress, window, cx);
+                None
+            }
+            "org-cycle" => {
+                let ed = self.focused_editor();
+                ed.update(cx, |e, ecx| e.org_cycle(ecx));
+                None
+            }
+            // Files commands (files-*): context = files_selected or
+            // the focused buffer's file (never a random object).
+            "files-open" => {
+                match self.files_command_target(cx) {
+                    Some(p) if p.is_dir() => self.show_dir_in_files(&p, cx),
+                    Some(p) if is_org_path(&p) => {
+                        self.open_file_replace(&p, None, cx);
+                        self.focus_editor_view(window, cx);
+                    }
+                    Some(p) => {
+                        if let Err(e) = self.service.open_external(&p) {
+                            self.set_status(e, cx);
+                        }
+                    }
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-open-externally" => {
+                match self.files_command_target(cx) {
+                    Some(p) => {
+                        if let Err(e) = self.service.open_external(&p) {
+                            self.set_status(e, cx);
+                        }
+                    }
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-open-in-split-below" => {
+                match self.files_command_target(cx) {
+                    Some(p) => self.open_in_split(&p, false, cx),
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-open-in-split-right" => {
+                match self.files_command_target(cx) {
+                    Some(p) => self.open_in_split(&p, true, cx),
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-open-in-files" => {
+                match self.files_command_target(cx) {
+                    Some(p) => {
+                        let dir = if p.is_dir() {
+                            p.clone()
+                        } else {
+                            p.parent()
+                                .map(|d| d.to_path_buf())
+                                .unwrap_or_else(|| p.clone())
+                        };
+                        self.show_dir_in_files(&dir, cx);
+                    }
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-open-in-file-manager" => {
+                match self.files_command_target(cx) {
+                    Some(p) => {
+                        if let Err(e) = self.service.reveal(&p) {
+                            self.set_status(e, cx);
+                        }
+                    }
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-new" => {
+                match self.files_command_target(cx) {
+                    Some(p) => {
+                        let parent = if p.is_dir() {
+                            p.clone()
+                        } else {
+                            p.parent()
+                                .map(|d| d.to_path_buf())
+                                .unwrap_or_else(|| self.files_root())
+                        };
+                        self.prompt_create_in(parent, window, cx);
+                    }
+                    None => {
+                        let root = self.files_root();
+                        self.prompt_create_in(root, window, cx);
+                    }
+                }
+                None
+            }
+            "files-cut" => {
+                match self.files_command_target(cx) {
+                    Some(p) => self.files_cut(&p, cx),
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-copy" => {
+                match self.files_command_target(cx) {
+                    Some(p) => self.files_copy(&p, cx),
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-paste" => {
+                let dest = match self.files_command_target(cx) {
+                    Some(p) if p.is_dir() => p.clone(),
+                    Some(p) => p
+                        .parent()
+                        .map(|d| d.to_path_buf())
+                        .unwrap_or_else(|| self.files_root()),
+                    None => self.files_root(),
+                };
+                self.file_clipboard_paste(&dest, cx);
+                None
+            }
+            "files-duplicate" => {
+                match self.files_command_target(cx) {
+                    Some(p) => self.files_duplicate(&p, cx),
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-copy-path" => {
+                match self.files_command_target(cx) {
+                    Some(p) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            p.display().to_string(),
+                        ));
+                        self.set_status("Path copied", cx);
+                    }
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
+            "files-move-to-trash" => {
+                match self.files_command_target(cx) {
+                    Some(p) => self.trash_sidebar_path(&p, window, cx),
+                    None => self.set_status("No file selected in Files", cx),
+                }
+                None
+            }
             "search-entries" => {
                 self.open_search_entries(window, cx);
                 None
@@ -2458,70 +3842,158 @@ impl WorkspaceView {
         }
     }
 
+    /// Revert buffer `bid` from disk (confirm "r").
+    fn revert_buffer(&mut self, bid: usize, cx: &mut Context<Self>) {
+        let Some(ed) = self
+            .editors
+            .iter()
+            .find(|e| e.read(cx).buffer.id == bid)
+            .cloned()
+        else {
+            self.set_status("Buffer gone", cx);
+            return;
+        };
+        let Some(path) = ed.read(cx).buffer.path.clone() else {
+            self.set_status("Buffer has no file", cx);
+            return;
+        };
+        match self.service.read_file(&path) {
+            Ok((text, hash)) => {
+                let text_clone = text.clone();
+                ed.update(cx, |e, ecx| {
+                    e.buffer.reload(text, hash);
+                    ecx.notify();
+                });
+                self.sync_buffer_text(bid, text_clone, cx);
+                self.set_status(format!("Reverted {}", path.display()), cx);
+            }
+            Err(e) => self.set_status(e, cx),
+        }
+    }
+
+    /// Execute a confirmation answer ("y"/"n"/"r"/"s"/"d"/"c").
+    fn dispatch_confirm_answer(
+        &mut self,
+        answer: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_help = false;
+        self.close_minibuffer(window, cx);
+        if let Some(kind) = self.pending_confirm.take() {
+            let yes = matches!(answer, "y" | "s");
+            match kind {
+                ConfirmKind::SaveAnyway { bid } => {
+                    if answer == "r" {
+                        self.revert_buffer(bid, cx);
+                    } else if yes {
+                        let ed = self
+                            .editors
+                            .iter()
+                            .find(|e| e.read(cx).buffer.id == bid)
+                            .cloned();
+                        match ed.map(|e| e.update(cx, |e, _| e.save_force())) {
+                            Some(Ok(Some(h))) => {
+                                self.sync_buffer_saved(bid, h, cx);
+                                self.set_status("Saved", cx);
+                            }
+                            Some(Ok(None)) => {}
+                            Some(Err(e)) => self.set_status(e, cx),
+                            None => self.set_status("Buffer gone", cx),
+                        }
+                    } else {
+                        self.set_status("Save cancelled", cx);
+                    }
+                }
+                ConfirmKind::SaveAsOverwrite { bid, path } => {
+                    if yes {
+                        self.write_buffer_to(bid, &path, cx);
+                    } else {
+                        self.set_status("Save cancelled", cx);
+                    }
+                }
+                ConfirmKind::RenameOverwrite { old, new } => {
+                    if yes {
+                        self.perform_rename(&old, &new, true, cx);
+                    } else {
+                        self.set_status("Rename cancelled", cx);
+                    }
+                }
+                ConfirmKind::RenameChanged { old, new } => {
+                    if yes {
+                        self.perform_rename(&old, &new, false, cx);
+                    } else {
+                        self.set_status("Rename cancelled", cx);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        match answer {
+            "s" | "y" => {
+                if self.pending_quit {
+                    if let Err(e) = self.save_all_dirty(cx) {
+                        self.set_status(e, cx);
+                        return;
+                    }
+                    self.pending_quit = false;
+                    cx.quit();
+                } else {
+                    // kill-buffer with save: save target, remove buffer.
+                    let target = self
+                        .pending_kill_buffer
+                        .take()
+                        .unwrap_or_else(|| self.focused_buffer_idx());
+                    if target < self.editors.len() {
+                        let ed = self.editors[target].clone();
+                        let _ = ed.update(cx, |e, _| e.save());
+                        self.remove_buffer(target, cx);
+                    }
+                    self.focus_editor_view(window, cx);
+                }
+            }
+            "d" | "n" => {
+                if self.pending_quit {
+                    self.pending_quit = false;
+                    cx.quit();
+                } else {
+                    let target = self
+                        .pending_kill_buffer
+                        .take()
+                        .unwrap_or_else(|| self.focused_buffer_idx());
+                    self.remove_buffer(target, cx);
+                    self.focus_editor_view(window, cx);
+                }
+            }
+            _ => {
+                self.pending_quit = false;
+                self.pending_kill_buffer = None;
+            }
+        }
+        return;
+    }
+
     fn handle_minibuffer_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.minibuffer.read(cx).state.mode;
         let input = self.minibuffer.read(cx).state.input.clone();
-        // Confirm mode: single-key answers.
+        // Confirm mode: single-key answers (also immediate y/n/r keys).
         if mode == MiniMode::Confirm {
             let ch = input.trim().to_lowercase();
-            let answer = if ["s", "d", "c", "y", "n"].contains(&ch.as_str()) {
+            let answer = if ["s", "d", "c", "y", "n", "r"].contains(&ch.as_str()) {
                 ch.clone()
             } else {
-                match self.minibuffer.read(cx).state.selected_candidate() {
-                    Some(c) => match &c.payload {
-                        Payload::Confirm(s) => s.clone(),
-                        _ => "c".to_string(),
-                    },
-                    None => "c".to_string(),
-                }
+                "c".to_string()
             };
-            self.close_minibuffer(window, cx);
-            match answer.as_str() {
-                "s" | "y" => {
-                    if self.pending_quit {
-                        if let Err(e) = self.save_all_dirty(cx) {
-                            self.set_status(e, cx);
-                            return;
-                        }
-                        self.pending_quit = false;
-                        cx.quit();
-                    } else {
-                        // kill-buffer with save: save target, remove buffer.
-                        let target = self
-                            .pending_kill_buffer
-                            .take()
-                            .unwrap_or_else(|| self.focused_buffer_idx());
-                        if target < self.editors.len() {
-                            let ed = self.editors[target].clone();
-                            let _ = ed.update(cx, |e, _| e.save());
-                            self.remove_buffer(target, cx);
-                        }
-                        self.focus_editor_view(window, cx);
-                    }
-                }
-                "d" | "n" => {
-                    if self.pending_quit {
-                        self.pending_quit = false;
-                        cx.quit();
-                    } else {
-                        let target = self
-                            .pending_kill_buffer
-                            .take()
-                            .unwrap_or_else(|| self.focused_buffer_idx());
-                        self.remove_buffer(target, cx);
-                        self.focus_editor_view(window, cx);
-                    }
-                }
-                _ => {
-                    self.pending_quit = false;
-                    self.pending_kill_buffer = None;
-                }
-            }
+            self.dispatch_confirm_answer(&answer, window, cx);
             return;
         }
         if mode == MiniMode::TextPrompt {
             // Take pending-create before close clears it.
             let create_parent = self.pending_create.take();
+            let rename_old = self.pending_rename.take();
+            let structure_prompt = std::mem::take(&mut self.pending_structure_template);
+            let emphasize_prompt = std::mem::take(&mut self.pending_emphasize);
             self.close_minibuffer(window, cx);
             if let Some(parent) = create_parent {
                 let name = input.trim().trim_end_matches('/').to_string();
@@ -2559,6 +4031,41 @@ impl WorkspaceView {
                         }
                     }
                 }
+                return;
+            }
+            if structure_prompt {
+                let action = match input.trim().to_lowercase().as_str() {
+                    "src" => Some(EditorMenuAction::InsertSrc),
+                    "quote" => Some(EditorMenuAction::InsertQuote),
+                    "comment" => Some(EditorMenuAction::InsertComment),
+                    _ => None,
+                };
+                match action {
+                    Some(a) => self.do_editor_action(a, window, cx),
+                    None => {
+                        self.set_status("Structure template type must be src, quote or comment", cx)
+                    }
+                }
+                return;
+            }
+            if emphasize_prompt {
+                let marker: Option<&'static str> = match input.trim() {
+                    "*" => Some("*"),
+                    "/" => Some("/"),
+                    "_" => Some("_"),
+                    "+" => Some("+"),
+                    "~" => Some("~"),
+                    "=" => Some("="),
+                    _ => None,
+                };
+                match marker {
+                    Some(m) => self.do_editor_action(EditorMenuAction::Wrap(m), window, cx),
+                    None => self.set_status("Emphasis marker must be one of * / _ + ~ =", cx),
+                }
+                return;
+            }
+            if let Some(old) = rename_old {
+                self.finish_rename(&old, &input, window, cx);
                 return;
             }
             if let Some(mut pc) = self.pending_capture.take() {
@@ -2615,25 +4122,86 @@ impl WorkspaceView {
             }
             return;
         }
+        // Find-file/save-as with the input row selected (or no
+        // candidate): RET acts on the typed path itself. A directory
+        // is entered (never opened as a buffer); a file is opened
+        // (created as an empty buffer when it does not exist yet).
+        if matches!(mode, MiniMode::FindFile | MiniMode::SaveAs) {
+            let st = self.minibuffer.read(cx).state.clone();
+            if st.input_selected || st.selected_candidate().is_none() {
+                let resolved = crate::nav::resolve_typed_path(
+                    &input,
+                    &self.find_base_dir.clone(),
+                    &dirs_home(),
+                );
+                if resolved.is_dir() {
+                    // Permission problems surface as an empty list;
+                    // match on read access explicitly for a clear echo.
+                    if let Err(e) = self.service.list_dir_entries(&resolved) {
+                        self.set_status(e, cx);
+                        return;
+                    }
+                    if mode == MiniMode::FindFile && self.pending_refile.is_none() {
+                        // RET on a directory finishes: show it in Files.
+                        self.close_minibuffer(window, cx);
+                        self.show_dir_in_files(&resolved, cx);
+                    } else {
+                        self.enter_find_dir(&resolved, cx);
+                    }
+                    return;
+                }
+                self.close_minibuffer(window, cx);
+                if mode == MiniMode::SaveAs {
+                    self.do_save_as(&resolved, window, cx);
+                } else if self.pending_refile.is_some() {
+                    let (src, start, _) = self.pending_refile.take().unwrap();
+                    self.pending_refile = Some((src, start, resolved.clone()));
+                    self.open_minibuffer(
+                        MiniMode::TextPrompt,
+                        "Refile under heading (empty = end of file): ",
+                        Vec::new(),
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.open_file_replace(&resolved, None, cx);
+                    self.focus_editor_view(window, cx);
+                }
+                return;
+            }
+        }
         // File/directory payloads get path-completion behavior.
         let payload = self.minibuffer.read(cx).state.accept();
         match payload {
             Some(Payload::DirPath(dir)) => {
-                let cands = self.file_candidates(&dir);
-                self.minibuffer.update(cx, |mb, mcx| {
-                    mb.open(
-                        mode,
-                        format!("Find file: {}", dir.display()),
-                        cands,
-                        window,
-                        mcx,
-                    );
-                });
+                if mode == MiniMode::FindFile && self.pending_refile.is_none() {
+                    self.close_minibuffer(window, cx);
+                    self.show_dir_in_files(&dir, cx);
+                } else if matches!(mode, MiniMode::FindFile | MiniMode::SaveAs) {
+                    self.enter_find_dir(&dir, cx);
+                } else {
+                    let cands = self.file_candidates(&dir);
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.open(
+                            mode,
+                            format!("Find file: {}", dir.display()),
+                            cands,
+                            window,
+                            mcx,
+                        );
+                    });
+                }
             }
             Some(Payload::FilePath(path)) => {
+                if path.is_dir() {
+                    // A directory is navigation, never a buffer.
+                    self.show_dir_in_files(&path, cx);
+                    self.close_minibuffer(window, cx);
+                    return;
+                }
                 self.close_minibuffer(window, cx);
                 if mode == MiniMode::SaveAs {
-                    self.do_save_as(&path, cx);
+                    self.do_save_as(&path, window, cx);
                 } else if self.pending_refile.is_some() {
                     if let Some((src, start, _)) = self.pending_refile.take() {
                         self.pending_refile = Some((src, start, path.clone()));
@@ -2647,9 +4215,7 @@ impl WorkspaceView {
                             );
                         });
                     }
-                } else if path.is_dir() {
-                    self.open_find_file(MiniMode::FindFile, "Find file: ", window, cx);
-                } else if crate::workspace::is_org_path(&path) {
+                } else if crate::workspace::is_org_path(&path) || mode == MiniMode::FindFile {
                     self.open_file_replace(&path, None, cx);
                     self.focus_editor_view(window, cx);
                 } else {
@@ -2714,7 +4280,7 @@ impl WorkspaceView {
                     }
                     self.close_minibuffer(window, cx);
                     if mode == MiniMode::SaveAs {
-                        self.do_save_as(&p, cx);
+                        self.do_save_as(&p, window, cx);
                     } else {
                         self.open_file_replace(&p, None, cx);
                         self.focus_editor_view(window, cx);
@@ -2724,24 +4290,665 @@ impl WorkspaceView {
         }
     }
 
-    fn do_save_as(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let ed = self.focused_editor();
-        ed.update(cx, |e, ecx| {
-            let text = e.buffer.text.clone();
-            match self.service.write_file(path, &text, None) {
-                Ok(hash) => {
-                    e.buffer.path = Some(crate::workspace::canon_or(path.to_path_buf()));
-                    e.buffer.mark_saved(hash);
+    /// Prompt for a new name/path for `old` (rename-file). The
+    /// initial input is the current file name, editable in place.
+    fn prompt_rename(&mut self, old: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let old_c = canon_or(old.to_path_buf());
+        self.pending_rename = Some(old_c.clone());
+        let name = old_c
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| old_c.display().to_string());
+        let caret_pos = name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len());
+        self.minibuffer.update(cx, |mb, mcx| {
+            mb.open_with_input(
+                MiniMode::TextPrompt,
+                format!("Rename {name} to: "),
+                name,
+                Vec::new(),
+                false,
+                window,
+                mcx,
+            );
+            mb.set_caret(caret_pos);
+        });
+    }
+
+    fn finish_rename(
+        &mut self,
+        old: &Path,
+        input: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = input.trim();
+        if typed.is_empty() {
+            return;
+        }
+        let old_c = canon_or(old.to_path_buf());
+        let parent = old_c
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let new = if typed.starts_with("~/") || typed == "~" || typed.starts_with('/') {
+            crate::nav::resolve_typed_path(typed, &parent, &dirs_home())
+        } else {
+            crate::nav::normalize_lexical(&parent.join(typed))
+        };
+        let new_c = join_canon(parent.clone(), &new);
+        if new_c == old_c {
+            self.set_status("Name unchanged", cx);
+            return;
+        }
+        if new_c.is_dir() {
+            self.set_status(
+                format!("Cannot rename to a directory: {}", new_c.display()),
+                cx,
+            );
+            return;
+        }
+        // Buffer-backed source changed (or vanished) on disk?
+        let changed = self.editors.iter().any(|e| {
+            let b = &e.read(cx).buffer;
+            b.path.as_deref() == Some(old_c.as_path())
+                && match b.saved_hash {
+                    Some(h) => !old_c.is_file() || self.service.disk_hash(&old_c) != Some(h),
+                    None => false,
                 }
-                Err(err) => {
-                    self.status = Some(err.to_string());
+        });
+        if changed {
+            self.pending_confirm = Some(ConfirmKind::RenameChanged {
+                old: old_c.clone(),
+                new: new_c.clone(),
+            });
+            let name = old_c
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.open_confirm_yn(
+                &format!(
+                    "{name} has changed on disk since visited or saved. Rename anyway? (y or n) "
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        if new_c.exists() {
+            self.pending_confirm = Some(ConfirmKind::RenameOverwrite {
+                old: old_c.clone(),
+                new: new_c.clone(),
+            });
+            let fname = new_c
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.open_confirm_yn(
+                &format!("{fname} already exists. Overwrite? (y or n) "),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.perform_rename(&old_c, &new_c, false, cx);
+    }
+
+    /// Perform the rename: disk first (symlink itself moves), then
+    /// every buffer showing `old` adopts `new` keeping its text,
+    /// saved hash and dirty state.
+    fn perform_rename(&mut self, old: &Path, new: &Path, overwrite: bool, cx: &mut Context<Self>) {
+        let old_c = canon_or(old.to_path_buf());
+        let new_c = canon_or(new.to_path_buf());
+        let has_buffer = self
+            .editors
+            .iter()
+            .any(|e| e.read(cx).buffer.path.as_deref() == Some(old_c.as_path()));
+        let on_disk = old_c.exists() || old_c.symlink_metadata().is_ok();
+        if on_disk {
+            if new_c.exists() && !overwrite {
+                self.set_status(format!("{} already exists", new_c.display()), cx);
+                return;
+            }
+            if let Err(e) = self.service.rename_path(&old_c, &new_c) {
+                self.set_status(e, cx);
+                return;
+            }
+        } else if !has_buffer {
+            self.set_status(format!("No such file: {}", old_c.display()), cx);
+            return;
+        }
+        // Buffer(s) follow; dirty state and saved hash are preserved.
+        for ed in self.all_editor_entities() {
+            let p2 = new_c.clone();
+            ed.update(cx, |e, ecx| {
+                if e.buffer.path.as_deref() == Some(old_c.as_path()) {
+                    e.buffer.path = Some(p2);
+                }
+                ecx.notify();
+            });
+        }
+        // Sidebar bookkeeping follows a directory rename too.
+        let replace_prefix = |p: &Path| -> PathBuf {
+            if p == old_c {
+                new_c.clone()
+            } else if let Ok(rest) = p.strip_prefix(&old_c) {
+                new_c.join(rest)
+            } else {
+                p.to_path_buf()
+            }
+        };
+        self.pinned = self.pinned.iter().map(|p| replace_prefix(p)).collect();
+        self.recent = self.recent.iter().map(|p| replace_prefix(p)).collect();
+        self.current_dir = replace_prefix(&self.current_dir.clone());
+        let expanded: HashSet<PathBuf> = self
+            .expanded_dirs
+            .iter()
+            .map(|p| replace_prefix(p))
+            .collect();
+        self.expanded_dirs = expanded;
+        if let Some(sel) = self.files_selected.clone() {
+            self.files_selected = Some(replace_prefix(&sel));
+        }
+        let _ = overwrite;
+        self.refresh_files();
+        self.refresh_stats();
+        self.set_status(
+            format!("Renamed {} -> {}", old_c.display(), new_c.display()),
+            cx,
+        );
+        cx.notify();
+    }
+
+    // -- Files clipboard / commands (context menu + M-x files-*) -----------
+
+    /// Target for files-* commands: last clicked Files entry, else
+    /// the focused buffer's file.
+    fn files_command_target(&self, cx: &Context<Self>) -> Option<PathBuf> {
+        self.files_selected
+            .clone()
+            .or_else(|| self.focused_editor().read(cx).buffer.path.clone())
+    }
+
+    fn files_cut(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let p = canon_or(path.to_path_buf());
+        self.file_clipboard = Some((p.clone(), true));
+        self.set_status(
+            format!(
+                "Cut {}",
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn files_copy(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let p = canon_or(path.to_path_buf());
+        self.file_clipboard = Some((p.clone(), false));
+        self.set_status(
+            format!(
+                "Copied {}",
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn files_duplicate(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match self.service.duplicate_path(path) {
+            Ok(new) => {
+                self.set_status(format!("Duplicated to {}", new.display()), cx);
+                self.refresh_files();
+            }
+            Err(e) => self.set_status(e, cx),
+        }
+        cx.notify();
+    }
+
+    /// Paste the Files clipboard into `dest_dir` (move for cut,
+    /// copy otherwise). Conflicts are reported, never overwritten.
+    fn file_clipboard_paste(&mut self, dest_dir: &Path, cx: &mut Context<Self>) {
+        let Some((src, is_cut)) = self.file_clipboard.clone() else {
+            self.set_status("Nothing to paste", cx);
+            return;
+        };
+        let dest_dir = canon_or(dest_dir.to_path_buf());
+        let name = match src.file_name() {
+            Some(n) => n.to_os_string(),
+            None => {
+                self.set_status("Cannot paste this path", cx);
+                return;
+            }
+        };
+        let dest = dest_dir.join(&name);
+        if dest == src {
+            self.set_status("Source and destination are the same", cx);
+            return;
+        }
+        if src.is_dir() && dest_dir.starts_with(&src) {
+            self.set_status("Cannot move/copy a directory into itself", cx);
+            return;
+        }
+        if dest.exists() || dest.symlink_metadata().is_ok() {
+            self.set_status(format!("{} already exists", dest.display()), cx);
+            return;
+        }
+        let result = if is_cut {
+            self.service.move_path(&src, &dest)
+        } else {
+            self.service.copy_path(&src, &dest)
+        };
+        match result {
+            Ok(()) => {
+                if is_cut {
+                    self.file_clipboard = None;
+                }
+                self.expanded_dirs.insert(dest_dir.clone());
+                self.refresh_files();
+                self.set_status(
+                    format!(
+                        "{} {}",
+                        if is_cut { "Moved" } else { "Copied" },
+                        dest.display()
+                    ),
+                    cx,
+                );
+            }
+            Err(e) => self.set_status(e, cx),
+        }
+        cx.notify();
+    }
+
+    // -- Drag-and-drop (12) ---------------------------------------------------
+
+    /// True (once) if a drag just ended on this file: suppresses
+    /// the synthetic click that would open it after releasing.
+    fn take_file_click_guard(&mut self, path: &Path) -> bool {
+        match &self.click_guard_file {
+            Some((p, until)) if p == path && Instant::now() < *until => {
+                self.click_guard_file = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn take_buffer_click_guard(&mut self, bid: usize) -> bool {
+        match &self.click_guard_buffer {
+            Some((b, until)) if *b == bid && Instant::now() < *until => {
+                self.click_guard_buffer = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Clear all drag state (Zed ProjectPanel::clear_drag_state).
+    pub fn clear_drag_state(&mut self, cx: &mut Context<Self>) {
+        let had = self.drag_target.take().is_some()
+            | self.drag_source.take().is_some()
+            | self.hover_scroll_task.take().is_some()
+            | self.hover_expand_task.take().is_some();
+        self.hover_scroll_dir = 0;
+        if had {
+            cx.notify();
+        }
+    }
+
+    fn drag_highlight_dir(&self) -> Option<&Path> {
+        match &self.drag_target {
+            Some(DragTarget::EntryDir(p)) => Some(p.as_path()),
+            _ => None,
+        }
+    }
+
+    fn files_source_is(&self, path: &Path) -> bool {
+        matches!(&self.drag_source, Some(DragSource::Files(p)) if p == path)
+    }
+
+    /// Edge-proximity autoscroll loop (Zed hover_scroll_task pattern).
+    fn kick_hover_scroll(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: gpui::Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let y = f32::from(pos.y);
+        let top = f32::from(bounds.top());
+        let bottom = f32::from(bounds.bottom());
+        let dir = if y < top + 28.0 {
+            1
+        } else if y > bottom - 28.0 {
+            -1
+        } else {
+            0
+        };
+        if dir == 0 {
+            self.hover_scroll_task.take();
+            self.hover_scroll_dir = 0;
+            return;
+        }
+        if self.hover_scroll_dir == dir && self.hover_scroll_task.is_some() {
+            return;
+        }
+        self.hover_scroll_task.take();
+        self.hover_scroll_dir = dir;
+        self.hover_scroll_task = Some(cx.spawn(async move |this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
+            loop {
+                let cont = this
+                    .update(cx, |ws, cx| {
+                        if ws.hover_scroll_task.is_none() || ws.hover_scroll_dir == 0 {
+                            return false;
+                        }
+                        let dir = ws.hover_scroll_dir;
+                        let cur = ws.sidebar_scroll.offset();
+                        let max = f32::from(ws.sidebar_scroll.max_offset().y);
+                        let next = if dir > 0 {
+                            (f32::from(cur.y) + 10.0).min(0.0)
+                        } else {
+                            (f32::from(cur.y) - 10.0).max(-max)
+                        };
+                        ws.sidebar_scroll
+                            .set_offset(gpui::point(cur.x, px(next)));
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !cont {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+        }));
+    }
+
+    /// Expand a collapsed folder hovered for 500ms during a drag
+    /// (Zed hover_expand_task pattern).
+    fn kick_hover_expand(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.expanded_dirs.contains(&dir) || self.hover_expand_task.is_some() {
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        self.hover_expand_task = Some(cx.spawn(
+            async move |_this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let _ = weak.update(cx, |ws, cx| {
+                    if matches!(&ws.drag_target, Some(DragTarget::EntryDir(p)) if p == &dir)
+                        && !ws.expanded_dirs.contains(&dir)
+                    {
+                        ws.expanded_dirs.insert(dir.clone());
+                        ws.refresh_files();
+                        ws.hover_expand_task = None;
+                        cx.notify();
+                    }
+                });
+            },
+        ));
+    }
+
+    /// Central Files drag-target computation from painted row
+    /// bounds (mirrors the Buffers approach): dir row -> itself,
+    /// file row -> parent folder, header/gap zones -> root.
+    fn files_target_at(&self, pos: Point<Pixels>) -> Option<DragTarget> {
+        let rows = self.files_row_bounds.borrow();
+        if rows.is_empty() || self.files_visual_rows.is_empty() {
+            return None;
+        }
+        let root = self.files_root();
+        let kind_target = |kind: &FilesRowKind| -> DragTarget {
+            match kind {
+                FilesRowKind::Dir(d) => DragTarget::EntryDir(d.clone()),
+                FilesRowKind::File(f) => {
+                    let parent = f
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| root.clone());
+                    if parent == root {
+                        DragTarget::Background
+                    } else {
+                        DragTarget::EntryDir(parent)
+                    }
                 }
             }
-            ecx.notify();
+        };
+        let first_top = rows.first().unwrap().top();
+        if pos.y < first_top - px(130.0) {
+            return None;
+        }
+        if pos.y < first_top {
+            return Some(DragTarget::Background);
+        }
+        for (i, b) in rows.iter().enumerate() {
+            if pos.y < b.bottom() {
+                let kind = if pos.y < b.top() && i > 0 {
+                    &self.files_visual_rows[i - 1]
+                } else {
+                    &self.files_visual_rows[i.min(self.files_visual_rows.len() - 1)]
+                };
+                return Some(kind_target(kind));
+            }
+        }
+        let last_bottom = rows.last().unwrap().bottom();
+        if pos.y < last_bottom + px(80.0) {
+            Some(DragTarget::Background)
+        } else {
+            None
+        }
+    }
+
+    /// External files dropped on Files (folder row -> into it,
+    /// elsewhere -> current root). Same-filesystem drops move,
+    /// cross-device drops copy; conflicts never overwrite.
+    fn handle_external_files_drop(
+        &mut self,
+        paths: &[PathBuf],
+        dest_dir: &Path,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_drag_state(cx);
+        let dest_dir = canon_or(dest_dir.to_path_buf());
+        let mut ok = 0usize;
+        for src in paths {
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            let dest = dest_dir.join(name);
+            let src_c = canon_or(src.to_path_buf());
+            if dest == src_c {
+                continue;
+            }
+            if src.is_dir() && dest_dir.starts_with(&src_c) {
+                self.set_status("Cannot drop a directory into itself", cx);
+                continue;
+            }
+            if dest.exists() || dest.symlink_metadata().is_ok() {
+                self.set_status(format!("{} already exists", dest.display()), cx);
+                continue;
+            }
+            let result = if copy || !self.service.same_filesystem(src, &dest_dir) {
+                self.service.copy_path(src, &dest)
+            } else {
+                self.service.move_path(src, &dest)
+            };
+            match result {
+                Ok(()) => ok += 1,
+                Err(e) => self.set_status(e, cx),
+            }
+        }
+        if ok > 0 {
+            self.expanded_dirs.insert(dest_dir.clone());
+            self.refresh_files();
+            self.set_status(
+                format!("Dropped {ok} item(s) into {}", dest_dir.display()),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Internal Files drag: move `src` into `dest_dir`.
+    fn handle_internal_files_drop(
+        &mut self,
+        src: &Path,
+        dest_dir: &Path,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_drag_state(cx);
+        let dest_dir = canon_or(dest_dir.to_path_buf());
+        let src_c = canon_or(src.to_path_buf());
+        let Some(name) = src.file_name() else { return };
+        let dest = dest_dir.join(name);
+        if dest == src_c || dest_dir == src_c.parent().unwrap_or(&dest_dir) && dest == src_c {
+            cx.notify();
+            return;
+        }
+        if src_c.is_dir() && dest_dir.starts_with(&src_c) {
+            self.set_status("Cannot move a directory into itself or a child", cx);
+            cx.notify();
+            return;
+        }
+        if dest.exists() || dest.symlink_metadata().is_ok() {
+            self.set_status(format!("{} already exists", dest.display()), cx);
+            cx.notify();
+            return;
+        }
+        // Dropping on the current parent is a no-op, not an error.
+        if src_c.parent() == Some(dest_dir.as_path()) {
+            cx.notify();
+            return;
+        }
+        let result = if copy {
+            self.service.copy_path(src, &dest)
+        } else {
+            self.service.move_path(src, &dest)
+        };
+        match result {
+            Ok(()) => {
+                self.expanded_dirs.insert(dest_dir.clone());
+                self.refresh_files();
+                self.set_status(
+                    format!(
+                        "{} to {}",
+                        if copy { "Copied" } else { "Moved" },
+                        dest.display()
+                    ),
+                    cx,
+                );
+            }
+            Err(e) => self.set_status(e, cx),
+        }
+        cx.notify();
+    }
+
+    /// Buffers drag (12.4): reorder within the buffer list only;
+    /// pin state is never changed implicitly. Window leaves are
+    /// remapped to the new indices.
+    fn reorder_buffer(&mut self, from_id: usize, to_index: usize, cx: &mut Context<Self>) {
+        self.move_buffer_live(from_id, to_index, cx);
+        self.clear_drag_state(cx);
+    }
+
+    /// Live-reorder a buffer during drag: the row itself moves to
+    /// the target slot immediately, other rows shift around it.
+    fn move_buffer_live(&mut self, from_id: usize, to_index: usize, cx: &mut Context<Self>) {
+        let Some(from) = self
+            .editors
+            .iter()
+            .position(|e| e.read(cx).buffer.id == from_id)
+        else {
+            cx.notify();
+            return;
+        };
+        let to_index = to_index.min(self.editors.len());
+        if from == to_index || from + 1 == to_index {
+            cx.notify();
+            return;
+        }
+        let old_ids: Vec<usize> = self.editors.iter().map(|e| e.read(cx).buffer.id).collect();
+        let item = self.editors.remove(from);
+        let insert_at = if to_index > from {
+            to_index - 1
+        } else {
+            to_index
+        };
+        self.editors.insert(insert_at, item);
+        let new_ids: Vec<usize> = self.editors.iter().map(|e| e.read(cx).buffer.id).collect();
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        for (old_idx, id) in old_ids.iter().enumerate() {
+            if let Some(new_idx) = new_ids.iter().position(|n| n == id) {
+                remap.insert(old_idx, new_idx);
+            }
+        }
+        for_each_leaf_mut(&mut self.win_tree, &mut |buf| {
+            if let Some(n) = remap.get(buf) {
+                *buf = *n;
+            }
         });
-        self.touch_recent(crate::workspace::canon_or(path.to_path_buf()));
-        self.refresh_files();
-        self.set_status(format!("Saved {}", path.display()), cx);
+        self.ensure_pane_editors(cx);
+        cx.notify();
+    }
+
+    fn do_save_as(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let canon = canon_or(path.to_path_buf());
+        if canon.is_dir() {
+            self.set_status(
+                format!("Cannot save to a directory: {}", canon.display()),
+                cx,
+            );
+            return;
+        }
+        let ed = self.focused_editor();
+        let (bid, current, name) = {
+            let b = &ed.read(cx).buffer;
+            (b.id, b.path.clone(), b.display_name())
+        };
+        // Overwriting a *different* existing file: confirm first.
+        if canon.exists() && current.as_deref() != Some(canon.as_path()) {
+            self.pending_confirm = Some(ConfirmKind::SaveAsOverwrite {
+                bid,
+                path: canon.clone(),
+            });
+            let fname = canon
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| canon.display().to_string());
+            self.open_confirm_yn(
+                &format!("{fname} already exists. Overwrite? (y or n) "),
+                window,
+                cx,
+            );
+            return;
+        }
+        // Same path, but the file changed on disk: ask like save-buffer.
+        if current.as_deref() == Some(canon.as_path()) {
+            let changed = {
+                let b = &ed.read(cx).buffer;
+                b.is_dirty() && self.buffer_changed_on_disk(&canon, b.saved_hash)
+            };
+            if changed {
+                self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
+                self.open_confirm_yn(
+                    &format!(
+                        "{name} changed on disk; really edit the buffer? (y, n, r or C-h) "
+                    ),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+        self.write_buffer_to(bid, &canon, cx);
     }
 
     pub fn toggle_source_mode(&mut self, cx: &mut Context<Self>) {
@@ -2753,10 +4960,15 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Editor context menu, built from the caret context (exactly one
+    /// of: table / selection / heading / link / plain text). `shift`
+    /// (from the right-click) selects the Shift variants of items.
     pub fn open_editor_context_menu(
         &mut self,
         pos: Point<Pixels>,
         buffer_id: usize,
+        shift: bool,
+        parent_bounds: gpui::Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
         if let Some(buf_idx) = self
@@ -2768,67 +4980,696 @@ impl WorkspaceView {
                 self.win_focus = w;
             }
         }
+        self.editor_menu_ctx = Some((pos, buffer_id));
+        if self.try_native_editor_menu(shift, cx) {
+            cx.notify();
+            return;
+        }
+        let items = self.build_editor_menu_items(shift, cx);
+        self.editor_menu = None;
+        self.try_open_context_popup(PopupModel::Editor(items), pos, parent_bounds, cx);
+        cx.notify();
+    }
+
+    // -- native popup context menus ------------------------------------------
+
+    /// Convert editor menu models (current + alternate Shift
+    /// variants) into native entries; alternate pairs share a slot.
+    fn editor_items_to_native(
+        cur: &[EditorMenuItem],
+        alt: &[EditorMenuItem],
+        actions: &mut Vec<NativeAction>,
+    ) -> Vec<orgpaper_platform::NativeMenuEntry> {
+        use orgpaper_platform::NativeMenuEntry;
+        let mut out = Vec::new();
+        for (i, item) in cur.iter().enumerate() {
+            match item {
+                EditorMenuItem::Separator => out.push(NativeMenuEntry::separator()),
+                EditorMenuItem::ClipRow { cut, copy, paste } => {
+                    for (label, enabled, act) in [
+                        ("Cut", *cut, EditorMenuAction::Cut),
+                        ("Copy", *copy, EditorMenuAction::Copy),
+                        ("Paste", *paste, EditorMenuAction::Paste),
+                    ] {
+                        let tag = actions.len() as i32;
+                        actions.push(NativeAction::Editor(act));
+                        let mut e = NativeMenuEntry::new(label, tag);
+                        e.enabled = enabled;
+                        out.push(e);
+                    }
+                }
+                EditorMenuItem::Action { label, action } => {
+                    let tag = actions.len() as i32;
+                    actions.push(NativeAction::Editor(*action));
+                    out.push(NativeMenuEntry::new(label.clone(), tag));
+                    if let Some(EditorMenuItem::Action {
+                        label: al,
+                        action: aa,
+                    }) = alt.get(i)
+                    {
+                        if al != label || aa != action {
+                            let atag = actions.len() as i32;
+                            actions.push(NativeAction::Editor(*aa));
+                            let mut ae = NativeMenuEntry::new(al.clone(), atag);
+                            ae.alternate = true;
+                            out.push(ae);
+                        }
+                    }
+                }
+                EditorMenuItem::Submenu { label, items } => {
+                    let mut children = Vec::new();
+                    for (l, a) in items {
+                        let tag = actions.len() as i32;
+                        actions.push(NativeAction::Editor(*a));
+                        children.push(NativeMenuEntry::new(l.clone(), tag));
+                    }
+                    let mut e = NativeMenuEntry::new(label.clone(), -1);
+                    e.submenu = Some(children);
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+
+    /// Try the native OS menu for the editor context menu.
+    /// True when handled (shown, chosen, or dismissed natively).
+    fn try_native_editor_menu(&mut self, shift: bool, cx: &mut Context<Self>) -> bool {
+        let cur = self.build_editor_menu_items(shift, cx);
+        let alt = self.build_editor_menu_items(!shift, cx);
+        let mut actions: Vec<NativeAction> = Vec::new();
+        let entries = Self::editor_items_to_native(&cur, &alt, &mut actions);
+        self.spawn_native_menu(entries, actions, cx)
+    }
+
+    /// Native entries for the Files menu, with Shift alternates
+    /// (Open/Open externally, Open in Files/File Manager,
+    /// Copy/Duplicate) as AppKit alternate items.
+    fn native_files_entries(
+        &self,
+        path: &Path,
+    ) -> (Vec<orgpaper_platform::NativeMenuEntry>, Vec<NativeAction>) {
+        use orgpaper_platform::NativeMenuEntry;
+        let mut entries = Vec::new();
+        let mut actions: Vec<NativeAction> = Vec::new();
+        let mut push = |label: &str,
+                        action: FilesMenuAction,
+                        alt: Option<(&str, FilesMenuAction)>,
+                        entries: &mut Vec<NativeMenuEntry>,
+                        actions: &mut Vec<NativeAction>| {
+            let tag = actions.len() as i32;
+            actions.push(NativeAction::Files(action, path.to_path_buf()));
+            entries.push(NativeMenuEntry::new(label, tag));
+            if let Some((al, aa)) = alt {
+                let atag = actions.len() as i32;
+                actions.push(NativeAction::Files(aa, path.to_path_buf()));
+                let mut ae = NativeMenuEntry::new(al, atag);
+                ae.alternate = true;
+                entries.push(ae);
+            }
+        };
+        let parent = path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| path.to_path_buf());
+        if path.is_dir() {
+            push(
+                "Open in Files",
+                FilesMenuAction::OpenInFiles,
+                Some(("Open in File Manager", FilesMenuAction::OpenInFileManager)),
+                &mut entries,
+                &mut actions,
+            );
+        } else {
+            push(
+                "Open",
+                FilesMenuAction::Open,
+                Some(("Open externally", FilesMenuAction::OpenExternally)),
+                &mut entries,
+                &mut actions,
+            );
+            push(
+                "Open in split below",
+                FilesMenuAction::SplitBelow,
+                None,
+                &mut entries,
+                &mut actions,
+            );
+            push(
+                "Open in split right",
+                FilesMenuAction::SplitRight,
+                None,
+                &mut entries,
+                &mut actions,
+            );
+            push(
+                "Open Containing Folder in Files",
+                FilesMenuAction::ContainingFolder,
+                None,
+                &mut entries,
+                &mut actions,
+            );
+        }
+        push(
+            "New file or directory…",
+            FilesMenuAction::New,
+            None,
+            &mut entries,
+            &mut actions,
+        );
+        push(
+            "Rename…",
+            FilesMenuAction::Rename,
+            None,
+            &mut entries,
+            &mut actions,
+        );
+        push(
+            "Cut",
+            FilesMenuAction::Cut,
+            None,
+            &mut entries,
+            &mut actions,
+        );
+        push(
+            "Copy",
+            FilesMenuAction::Copy,
+            Some(("Duplicate", FilesMenuAction::Duplicate)),
+            &mut entries,
+            &mut actions,
+        );
+        {
+            let tag = actions.len() as i32;
+            let dest = if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                parent.clone()
+            };
+            actions.push(NativeAction::Files(
+                FilesMenuAction::Paste(dest),
+                path.to_path_buf(),
+            ));
+            let mut e = NativeMenuEntry::new("Paste", tag);
+            e.enabled = self.file_clipboard.is_some();
+            entries.push(e);
+        }
+        push(
+            "Copy path",
+            FilesMenuAction::CopyPath,
+            None,
+            &mut entries,
+            &mut actions,
+        );
+        push(
+            "Move to Trash",
+            FilesMenuAction::Trash,
+            None,
+            &mut entries,
+            &mut actions,
+        );
+        (entries, actions)
+    }
+
+    fn try_native_files_menu(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let (entries, actions) = self.native_files_entries(path);
+        self.spawn_native_menu(entries, actions, cx)
+    }
+
+    /// Show the native menu from a foreground task, OUTSIDE GPUI
+    /// event dispatch: NSMenu tracking pumps its own modal event
+    /// loop, which must not re-enter GPUI's event handler.
+    /// Returns false when native menus are unsupported here.
+    fn spawn_native_menu(
+        &mut self,
+        entries: Vec<orgpaper_platform::NativeMenuEntry>,
+        actions: Vec<NativeAction>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Probe support without showing: platform reports via the
+        // outer Option of a zero-item call is wrong, so instead the
+        // caller pre-checks support through `native_menu_supported`.
+        if !self.service.native_menu_supported() {
+            return false;
+        }
+        let svc = self.service.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(
+            async move |_this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
+                let result = svc.popup_menu(&entries);
+                if let Some(Some(tag)) = result {
+                    if let Some(act) = actions.get(tag.max(0) as usize).cloned() {
+                        let _ = weak.update(cx, |ws, cx| ws.exec_native_action(act, cx));
+                    }
+                }
+            },
+        )
+        .detach();
+        true
+    }
+
+    /// Execute a native-menu selection on the main window (deferred
+    /// to the next effect cycle: we are inside a right-click update).
+    fn exec_native_action(&mut self, act: NativeAction, cx: &mut Context<Self>) {
+        let Some(main) = self.main_window_handle else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |view, win, cx| {
+                if let Ok(ent) = view.downcast::<WorkspaceView>() {
+                    ent.update(cx, |ws, cx| match &act {
+                        NativeAction::Editor(a) => {
+                            let a = *a;
+                            ws.exec_editor_menu_action(a, win, cx)
+                        }
+                        NativeAction::Files(a, p) => ws.exec_files_menu_action(a, p, win, cx),
+                    });
+                }
+            });
+            let _ = &weak;
+        });
+    }
+
+    fn build_files_menu_items(&self, path: &Path, shift: bool) -> Vec<FilesMenuItem> {
+        let parent = path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| path.to_path_buf());
+        let act = |label: &str, action: FilesMenuAction| FilesMenuItem::Action {
+            label: label.to_string(),
+            action,
+            enabled: true,
+        };
+        let mut items = Vec::new();
+        if path.is_dir() {
+            if shift {
+                items.push(act(
+                    "Open in File Manager",
+                    FilesMenuAction::OpenInFileManager,
+                ));
+            } else {
+                items.push(act("Open in Files", FilesMenuAction::OpenInFiles));
+            }
+            items.push(act("New file or directory…", FilesMenuAction::New));
+            items.push(act("Rename…", FilesMenuAction::Rename));
+            items.push(FilesMenuItem::ClipRow {
+                paste_dest: path.to_path_buf(),
+                paste_enabled: self.file_clipboard.is_some(),
+                duplicate: shift,
+            });
+        } else {
+            if shift {
+                items.push(act("Open externally", FilesMenuAction::OpenExternally));
+            } else {
+                items.push(act("Open", FilesMenuAction::Open));
+            }
+            items.push(act("Open in split below", FilesMenuAction::SplitBelow));
+            items.push(act("Open in split right", FilesMenuAction::SplitRight));
+            items.push(act(
+                "Open Containing Folder in Files",
+                FilesMenuAction::ContainingFolder,
+            ));
+            items.push(act("New file or directory…", FilesMenuAction::New));
+            items.push(act("Rename…", FilesMenuAction::Rename));
+            items.push(FilesMenuItem::ClipRow {
+                paste_dest: parent,
+                paste_enabled: self.file_clipboard.is_some(),
+                duplicate: shift,
+            });
+        }
+        items.push(FilesMenuItem::Action {
+            label: "Copy path".to_string(),
+            action: FilesMenuAction::CopyPath,
+            enabled: true,
+        });
+        items.push(FilesMenuItem::Action {
+            label: "Move to Trash".to_string(),
+            action: FilesMenuAction::Trash,
+            enabled: true,
+        });
+        items
+    }
+
+    fn exec_files_menu_action(
+        &mut self,
+        action: &FilesMenuAction,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| path.to_path_buf());
+        match action {
+            FilesMenuAction::Open => {
+                self.open_file_replace(path, None, cx);
+                self.focus_editor_view(window, cx);
+            }
+            FilesMenuAction::OpenExternally | FilesMenuAction::OpenInFileManager => {
+                if let Err(e) = self.service.open_external(path) {
+                    self.set_status(e, cx);
+                }
+            }
+            FilesMenuAction::SplitBelow => self.open_in_split(path, false, cx),
+            FilesMenuAction::SplitRight => self.open_in_split(path, true, cx),
+            FilesMenuAction::ContainingFolder => self.show_dir_in_files(&parent, cx),
+            FilesMenuAction::OpenInFiles => self.show_dir_in_files(path, cx),
+            FilesMenuAction::New => {
+                let dest = if path.is_dir() {
+                    path.to_path_buf()
+                } else {
+                    parent
+                };
+                self.prompt_create_in(dest, window, cx);
+            }
+            FilesMenuAction::Rename => self.prompt_rename(path, window, cx),
+            FilesMenuAction::Cut => self.files_cut(path, cx),
+            FilesMenuAction::Copy => self.files_copy(path, cx),
+            FilesMenuAction::Duplicate => self.files_duplicate(path, cx),
+            FilesMenuAction::Paste(dest) => self.file_clipboard_paste(dest, cx),
+            FilesMenuAction::CopyPath => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
+                self.set_status("Path copied", cx);
+            }
+            FilesMenuAction::Trash => self.trash_sidebar_path(path, window, cx),
+        }
+    }
+
+    fn open_files_context_menu(
+        &mut self,
+        path: PathBuf,
+        pos: Point<Pixels>,
+        shift: bool,
+        parent_bounds: gpui::Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_selected = Some(path.clone());
+        self.files_menu_ctx = Some((path.clone(), pos));
+        self.context_menu = Some((path.clone(), pos));
+        self.context_menu_shift = shift;
+        if self.try_native_files_menu(&path.clone(), cx) {
+            self.context_menu = None;
+            cx.notify();
+            return;
+        }
+        let items = self.build_files_menu_items(&path, shift);
+        let model = PopupModel::Files(items, path);
+        self.try_open_context_popup(model, pos, parent_bounds, cx);
+    }
+
+    fn popup_fallback(&mut self, model: PopupModel) {
+        match model {
+            PopupModel::Editor(items) => {
+                if let Some((pos, _)) = self.editor_menu_ctx {
+                    self.editor_menu = Some((pos, items));
+                }
+            }
+            PopupModel::Files(_, path) => {
+                if let Some((_, pos)) = self.files_menu_ctx.clone() {
+                    self.context_menu = Some((path, pos));
+                }
+            }
+        }
+    }
+
+    fn close_context_popup(&mut self, cx: &mut Context<Self>) {
+        self.context_popup = None;
+        if let Some(handle) = self.context_popup_handle.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn refresh_context_popup(&mut self, cx: &mut Context<Self>) {
+        let Some(ent) = self.context_popup.clone() else {
+            return;
+        };
+        let current = ent.read(cx).model.clone();
+        let model = match &current {
+            PopupModel::Editor(_) => {
+                if self.editor_menu_ctx.is_none() {
+                    return;
+                }
+                PopupModel::Editor(self.build_editor_menu_items(self.titlebar_shift, cx))
+            }
+            PopupModel::Files(_, path) => {
+                let items = self.build_files_menu_items(path, self.titlebar_shift);
+                PopupModel::Files(items, path.clone())
+            }
+        };
+        ent.update(cx, |v, vcx| v.set_model(model, vcx));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_open_context_popup(
+        &mut self,
+        model: PopupModel,
+        pos: Point<Pixels>,
+        parent_bounds: gpui::Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = self.main_window_handle else {
+            self.popup_fallback(model);
+            return;
+        };
+        // A previous popup must not linger.
+        self.close_context_popup(cx);
+        let (w, h) = (popup_model_width(&model), popup_base_height(&model));
+        // Screen-space origin for the plain PopUp attempt (macOS):
+        // flip/clamp against the display so it stays on-screen but
+        // may extend beyond the parent window.
+        let display = cx
+            .displays()
+            .first()
+            .map(|d| d.bounds())
+            .unwrap_or_else(|| {
+                gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), size(px(4000.0), px(4000.0)))
+            });
+        let mut ox = parent_bounds.origin.x + pos.x;
+        let mut oy = parent_bounds.origin.y + pos.y;
+        if ox + px(w) > display.right() {
+            ox = (display.right() - px(w)).max(display.left());
+        }
+        if oy + px(h) > display.bottom() {
+            oy = (parent_bounds.origin.y + pos.y - px(h)).max(display.top());
+        }
+        let ws_weak = cx.entity().downgrade();
+        let theme = self.theme;
+        let cell_a: std::rc::Rc<std::cell::RefCell<Option<Entity<ContextPopupView>>>> =
+            Default::default();
+        let cell_b: std::rc::Rc<std::cell::RefCell<Option<Entity<ContextPopupView>>>> =
+            Default::default();
+        let model_a = model.clone();
+        let model_b = model.clone();
+        let anchored_opts = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(px(0.0), px(0.0)),
+                size(px(w), px(h)),
+            ))),
+            kind: gpui::WindowKind::AnchoredPopup(gpui::popup::PopupOptions {
+                parent,
+                anchor_rect: gpui::Bounds::new(pos, size(px(1.0), px(1.0))),
+                anchor: gpui::popup::PopupAnchor::TopLeft,
+                gravity: gpui::popup::PopupGravity::BottomRight,
+                constraint_adjustment: gpui::popup::PopupConstraintAdjustment::SLIDE_X
+                    | gpui::popup::PopupConstraintAdjustment::SLIDE_Y
+                    | gpui::popup::PopupConstraintAdjustment::FLIP_X
+                    | gpui::popup::PopupConstraintAdjustment::FLIP_Y
+                    | gpui::popup::PopupConstraintAdjustment::RESIZE_X
+                    | gpui::popup::PopupConstraintAdjustment::RESIZE_Y,
+                offset: gpui::point(px(0.0), px(0.0)),
+                grab: false,
+            }),
+            ..Default::default()
+        };
+        let popup_opts = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(ox, oy),
+                size(px(w), px(h)),
+            ))),
+            kind: gpui::WindowKind::PopUp,
+            // Borderless menu panel: transparent titlebar, no traffic
+            // lights (macOS PopUp path; ignored elsewhere).
+            titlebar: Some(gpui::TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(px(-100.0), px(-100.0))),
+            }),
+            ..Default::default()
+        };
+        let cell_a2 = cell_a.clone();
+        let cell_b2 = cell_b.clone();
+        cx.spawn(
+            async move |_this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
+                let ws1 = ws_weak.clone();
+                let first = cx.open_window(anchored_opts, move |_window, cx| {
+                    let v = cx.new(|ec| ContextPopupView::new(ws1, model_a.clone(), theme, ec));
+                    *cell_a2.borrow_mut() = Some(v.clone());
+                    v
+                });
+                match first.await {
+                    Ok(handle) => {
+                        if let Some(ent) = cell_a.borrow_mut().take() {
+                            let _ = ws_weak.update(cx, |ws, cx| {
+                                ws.context_popup = Some(ent);
+                                ws.context_popup_handle = Some(handle.into());
+                                ws.context_menu = None;
+                                ws.editor_menu = None;
+                                cx.notify();
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        let ws2 = ws_weak.clone();
+                        let second = cx.open_window(popup_opts, move |_window, cx| {
+                            let v =
+                                cx.new(|ec| ContextPopupView::new(ws2, model_b.clone(), theme, ec));
+                            *cell_b2.borrow_mut() = Some(v.clone());
+                            v
+                        });
+                        match second.await {
+                            Ok(handle) => {
+                                if let Some(ent) = cell_b.borrow_mut().take() {
+                                    let _ = ws_weak.update(cx, |ws, cx| {
+                                        ws.context_popup = Some(ent);
+                                        ws.context_popup_handle = Some(handle.into());
+                                        ws.context_menu = None;
+                                        ws.editor_menu = None;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                            Err(_) => {
+                                let _ = ws_weak.update(cx, |ws, _cx| {
+                                    ws.popup_fallback(model);
+                                });
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn build_editor_menu_items(
+        &mut self,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<EditorMenuItem> {
         let ed = self.focused_editor();
         let (sel_a, sel_b) = ed.read(cx).buffer.selection_range();
         let has_sel = sel_a < sel_b;
-        let caret = ed.read(cx).buffer.cursor();
-        let mut items: Vec<(String, EditorMenuAction)> = Vec::new();
-        if has_sel {
-            for m in ["*", "/", "_", "+", "~", "="] {
-                items.push((format!("Wrap in {m}…{m}"), EditorMenuAction::Wrap(m)));
-            }
-        }
-        // Inside a table the document insert items would corrupt the
-        // grid — offer table operations only.
         let in_table = ed.update(cx, |e, _| e.table_at_caret()).is_some();
-        if !in_table {
-            items.push(("Heading".into(), EditorMenuAction::InsertHeading));
-            items.push(("Task".into(), EditorMenuAction::InsertTask));
-            items.push(("List item".into(), EditorMenuAction::InsertListItem));
-            items.push(("Checkbox item".into(), EditorMenuAction::InsertCheckbox));
-            items.push(("Link".into(), EditorMenuAction::InsertLink));
-            items.push(("Timestamp".into(), EditorMenuAction::InsertTimestamp));
-            items.push(("Horizontal rule".into(), EditorMenuAction::InsertHr));
-            items.push(("Source block".into(), EditorMenuAction::InsertSrc));
-            items.push(("Table".into(), EditorMenuAction::InsertTable));
-            if ed.update(cx, |e, _| e.entry_start_at(caret)).is_some() {
-                items.push(("Cycle TODO".into(), EditorMenuAction::CycleTodo));
-                items.push(("Clock in/out".into(), EditorMenuAction::ClockToggle));
-                items.push(("Fold/unfold".into(), EditorMenuAction::FoldToggle));
-            }
-        }
+        let in_heading = !in_table && ed.update(cx, |e, _| e.heading_line_at_caret()).is_some();
+        let link = if in_table || has_sel || in_heading {
+            None
+        } else {
+            ed.update(cx, |e, _| e.link_at_caret())
+        };
+        let paste_ok = cx
+            .read_from_clipboard()
+            .and_then(|i| i.text().map(|t| !t.is_empty()))
+            .unwrap_or(false);
+        let act = |label: &str, action: EditorMenuAction| EditorMenuItem::Action {
+            label: label.to_string(),
+            action,
+        };
+        let mut items: Vec<EditorMenuItem> = Vec::new();
         if in_table {
-            // No explicit align item: structural edits auto-align.
-            items.push(("Table: recalculate".into(), EditorMenuAction::TableRecalc));
-            items.push((
-                "Table: insert row below".into(),
-                EditorMenuAction::TableInsertRow,
+            // Table structure only (text ops live in source mode).
+            items.push(act(
+                "Insert row above",
+                EditorMenuAction::TableInsertRowAbove,
             ));
-            items.push(("Table: delete row".into(), EditorMenuAction::TableDeleteRow));
-            items.push((
-                "Table: insert column right".into(),
+            items.push(act("Insert row below", EditorMenuAction::TableInsertRow));
+            items.push(act("Delete row", EditorMenuAction::TableDeleteRow));
+            items.push(EditorMenuItem::Separator);
+            items.push(act(
+                "Insert column left",
+                EditorMenuAction::TableInsertColumnLeft,
+            ));
+            items.push(act(
+                "Insert column right",
                 EditorMenuAction::TableInsertColumn,
             ));
-            items.push((
-                "Table: delete column".into(),
-                EditorMenuAction::TableDeleteColumn,
+            items.push(act("Delete column", EditorMenuAction::TableDeleteColumn));
+        } else if has_sel {
+            // Operations on the selection only.
+            items.push(EditorMenuItem::ClipRow {
+                cut: true,
+                copy: true,
+                paste: paste_ok,
+            });
+            items.push(act("Link", EditorMenuAction::InsertLink));
+            items.push(act("Bold", EditorMenuAction::Wrap("*")));
+            items.push(act("Italic", EditorMenuAction::Wrap("/")));
+            items.push(act("Underline", EditorMenuAction::Wrap("_")));
+            items.push(act("Strikethrough", EditorMenuAction::Wrap("+")));
+            items.push(act("Code", EditorMenuAction::Wrap("~")));
+        } else if in_heading {
+            items.push(act(
+                "Insert heading above",
+                EditorMenuAction::InsertHeadingAbove,
             ));
-        }
-        if has_sel {
-            items.push(("Cut".into(), EditorMenuAction::Cut));
-            items.push(("Copy".into(), EditorMenuAction::Copy));
-        }
-        items.push(("Paste".into(), EditorMenuAction::Paste));
-        items.push((
-            if self.source_mode {
-                "Preview (hide markup)".into()
+            items.push(act(
+                "Insert heading below",
+                EditorMenuAction::InsertHeadingBelow,
+            ));
+            items.push(act("Insert subheading", EditorMenuAction::InsertSubheading));
+            items.push(act("Toggle TODO state", EditorMenuAction::CycleTodo));
+            items.push(act("Promote subtree", EditorMenuAction::PromoteSubtree));
+            items.push(act("Demote subtree", EditorMenuAction::DemoteSubtree));
+            items.push(act("Move subtree up", EditorMenuAction::MoveSubtreeUp));
+            items.push(act("Move subtree down", EditorMenuAction::MoveSubtreeDown));
+        } else if link.is_some() {
+            items.push(EditorMenuItem::ClipRow {
+                cut: false,
+                copy: false,
+                paste: paste_ok,
+            });
+            items.push(act("Open Link", EditorMenuAction::OpenLink));
+            items.push(act("Copy Link Address", EditorMenuAction::CopyLinkAddress));
+        } else {
+            items.push(EditorMenuItem::ClipRow {
+                cut: false,
+                copy: false,
+                paste: paste_ok,
+            });
+            items.push(act("Heading", EditorMenuAction::InsertHeading));
+            items.push(act("Task", EditorMenuAction::InsertTask));
+            if shift {
+                items.push(act("Checkbox item", EditorMenuAction::InsertCheckbox));
             } else {
-                "Source (show markup)".into()
-            },
-            EditorMenuAction::SourceToggle,
-        ));
-        self.editor_menu = Some((pos, items));
-        cx.notify();
+                items.push(act("List item", EditorMenuAction::InsertListItem));
+            }
+            items.push(act("Link", EditorMenuAction::InsertLink));
+            if shift {
+                items.push(act(
+                    "Inactive timestamp",
+                    EditorMenuAction::InsertInactiveTimestamp,
+                ));
+            } else {
+                items.push(act("Timestamp", EditorMenuAction::InsertTimestamp));
+            }
+            items.push(act("Source block", EditorMenuAction::InsertSrc));
+            items.push(act("Table", EditorMenuAction::InsertTable));
+            items.push(EditorMenuItem::Submenu {
+                label: "Insert".into(),
+                items: vec![
+                    ("Blockquote".into(), EditorMenuAction::InsertQuote),
+                    ("Comment".into(), EditorMenuAction::InsertComment),
+                    ("Footnote".into(), EditorMenuAction::InsertFootnote),
+                    (
+                        "Property drawer".into(),
+                        EditorMenuAction::InsertPropertyDrawer,
+                    ),
+                    ("Drawer".into(), EditorMenuAction::InsertDrawer),
+                    ("Horizontal rule".into(), EditorMenuAction::InsertHr),
+                ],
+            });
+        }
+        items
     }
 
     fn exec_editor_menu_action(
@@ -2838,26 +5679,149 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.editor_menu = None;
+        self.do_editor_action(action, window, cx);
+    }
+
+    /// org-open-at-point: follow the Org link at the caret.
+    fn open_link_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ed = self.focused_editor();
+        let Some((_, _, raw)) = ed.update(cx, |e, _| e.link_at_caret()) else {
+            self.set_status("No link at point", cx);
+            return;
+        };
+        let source = ed
+            .read(cx)
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("scratch.org"));
+        match self.service.resolve_link(&source, &raw) {
+            orgpaper_core::link::Resolution::File { path, search } => {
+                if path.is_dir() {
+                    self.show_dir_in_files(&path, cx);
+                } else if is_org_path(&path) {
+                    self.open_file_replace(&path, search, cx);
+                    self.focus_editor_view(window, cx);
+                } else if let Err(e) = self.service.open_external(&path) {
+                    self.set_status(e, cx);
+                }
+            }
+            orgpaper_core::link::Resolution::External(url) => {
+                if let Err(e) = self.service.open_url(&url) {
+                    self.set_status(e, cx);
+                }
+            }
+            orgpaper_core::link::Resolution::Id(id) => match self.service.entry_by_id(&id) {
+                Some(entry) => {
+                    self.open_file(&entry.file, None, cx);
+                    let ed2 = self.focused_editor();
+                    let start = entry.start;
+                    ed2.update(cx, |e, ecx| {
+                        e.buffer.collapse(start.min(e.buffer.text.len()));
+                        ecx.notify();
+                    });
+                    self.focus_editor_view(window, cx);
+                }
+                None => self.set_status(format!("No entry with ID {id}"), cx),
+            },
+            orgpaper_core::link::Resolution::Fuzzy(heading) => {
+                let text = ed.read(cx).buffer.text.clone();
+                let doc = orgcst::parse_with(&text, &self.service.config().core.parse_config());
+                match orgpaper_core::link::find_heading(&doc, &heading) {
+                    Some(off) => {
+                        ed.update(cx, |e, ecx| {
+                            e.buffer.collapse(off);
+                            ecx.notify();
+                        });
+                        self.focus_editor_view(window, cx);
+                    }
+                    None => self.set_status(format!("No heading {heading:?}"), cx),
+                }
+            }
+            orgpaper_core::link::Resolution::CustomId(id) => {
+                self.set_status(format!("Custom ID link not resolved: {id}"), cx)
+            }
+            orgpaper_core::link::Resolution::Coderef(label) => {
+                self.set_status(format!("Coderef not resolved: ({label})"), cx)
+            }
+            orgpaper_core::link::Resolution::Unsupported(msg) => self.set_status(msg, cx),
+        }
+    }
+
+    /// Copy the address of the link at the caret to the clipboard.
+    fn copy_link_at_caret(&mut self, cx: &mut Context<Self>) {
+        let ed = self.focused_editor();
+        let Some((_, _, raw)) = ed.update(cx, |e, _| e.link_at_caret()) else {
+            self.set_status("No link at point", cx);
+            return;
+        };
+        let source = ed
+            .read(cx)
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("scratch.org"));
+        let addr = match self.service.resolve_link(&source, &raw) {
+            orgpaper_core::link::Resolution::File { path, .. } => path.display().to_string(),
+            orgpaper_core::link::Resolution::External(url) => url,
+            orgpaper_core::link::Resolution::Id(id) => format!("id:{id}"),
+            _ => raw.clone(),
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(addr));
+        self.set_status("Link address copied", cx);
+    }
+
+    /// Execute an editor-menu/M-x action without menu bookkeeping.
+    fn do_editor_action(
+        &mut self,
+        action: EditorMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ed = self.focused_editor();
         match action {
             EditorMenuAction::Wrap(m) => {
                 ed.update(cx, |e, ecx| {
                     let (a, b) = e.buffer.selection_range();
                     if a < b {
-                        let sel = e.buffer.text[a..b].to_string();
-                        e.buffer.replace_range(
-                            a,
-                            b,
-                            &format!("{m}{sel}{m}"),
-                            crate::buffer::Group::New,
-                        );
-                        e.buffer.anchor = a + m.len();
-                        e.buffer.head = b + m.len();
+                        let text = e.buffer.text.clone();
+                        let sel = text[a..b].to_string();
+                        let ml = m.len();
+                        // Already emphasized? Unwrap instead of doubling.
+                        let outside = a >= ml && text[a - ml..a] == *m && text[b..].starts_with(m);
+                        let inside = sel.len() > 2 * ml && sel.starts_with(m) && sel.ends_with(m);
+                        if outside {
+                            e.buffer
+                                .replace_range(a - ml, b + ml, &sel, crate::buffer::Group::New);
+                            e.buffer.anchor = a - ml;
+                            e.buffer.head = b - ml;
+                        } else if inside {
+                            let inner = sel[ml..sel.len() - ml].to_string();
+                            e.buffer
+                                .replace_range(a, b, &inner, crate::buffer::Group::New);
+                            e.buffer.anchor = a;
+                            e.buffer.head = a + inner.len();
+                        } else {
+                            e.buffer.replace_range(
+                                a,
+                                b,
+                                &format!("{m}{sel}{m}"),
+                                crate::buffer::Group::New,
+                            );
+                            e.buffer.anchor = a + ml;
+                            e.buffer.head = b + ml;
+                        }
                     }
                     ecx.notify();
                 });
             }
             EditorMenuAction::InsertHeading
+            | EditorMenuAction::InsertTodoHeading
+            | EditorMenuAction::InsertInactiveTimestamp
+            | EditorMenuAction::InsertQuote
+            | EditorMenuAction::InsertComment
+            | EditorMenuAction::InsertDrawer
+            | EditorMenuAction::InsertPropertyDrawer
             | EditorMenuAction::InsertTask
             | EditorMenuAction::InsertCheckbox
             | EditorMenuAction::InsertListItem
@@ -2908,12 +5872,52 @@ impl WorkspaceView {
                                 insert(e, "\n- [ ] ", 7, crate::buffer::Group::New);
                             }
                         }
+                        EditorMenuAction::InsertTodoHeading => {
+                            if at_line_start {
+                                insert(e, "* TODO ", 7, crate::buffer::Group::New);
+                            } else {
+                                insert(e, "\n* TODO ", 8, crate::buffer::Group::New);
+                            }
+                        }
                         EditorMenuAction::InsertLink => {
-                            insert(e, "[[]]", 2, crate::buffer::Group::New);
+                            if a < b {
+                                // Selected text becomes the description;
+                                // caret lands inside the target brackets.
+                                let sel = e.buffer.text[a..b].to_string();
+                                insert(e, &format!("[[|{sel}]]"), 2, crate::buffer::Group::New);
+                            } else {
+                                insert(e, "[[]]", 2, crate::buffer::Group::New);
+                            }
                         }
                         EditorMenuAction::InsertTimestamp => {
                             let stamp = now.stamp(true);
                             insert(e, &stamp, stamp.len(), crate::buffer::Group::New);
+                        }
+                        EditorMenuAction::InsertInactiveTimestamp => {
+                            let stamp = now.stamp(false);
+                            insert(e, &stamp, stamp.len(), crate::buffer::Group::New);
+                        }
+                        EditorMenuAction::InsertQuote => {
+                            insert(
+                                e,
+                                "#+begin_quote\n\n#+end_quote\n",
+                                14,
+                                crate::buffer::Group::New,
+                            );
+                        }
+                        EditorMenuAction::InsertComment => {
+                            insert(
+                                e,
+                                "#+begin_comment\n\n#+end_comment\n",
+                                16,
+                                crate::buffer::Group::New,
+                            );
+                        }
+                        EditorMenuAction::InsertDrawer => {
+                            insert(e, ":DRAWER:\n\n:END:\n", 1, crate::buffer::Group::New);
+                        }
+                        EditorMenuAction::InsertPropertyDrawer => {
+                            insert(e, ":PROPERTIES:\n\n:END:\n", 13, crate::buffer::Group::New);
                         }
                         EditorMenuAction::InsertHr => {
                             insert(e, "\n\n-----\n\n", 7, crate::buffer::Group::New);
@@ -2927,18 +5931,62 @@ impl WorkspaceView {
                             );
                         }
                         EditorMenuAction::InsertTable => {
-                            insert(
-                                e,
-                                "\n|  |  |\n|---+---|\n|  |  |\n",
-                                4,
-                                crate::buffer::Group::New,
-                            );
+                            let sel_text = e.buffer.text[a..b].to_string();
+                            if sel_text.contains('\n') && !sel_text.trim().is_empty() {
+                                // org-table-create-or-convert-from-region:
+                                // whitespace-separated columns per line.
+                                let rows: Vec<String> = sel_text
+                                    .lines()
+                                    .filter(|l| !l.trim().is_empty())
+                                    .map(|l| {
+                                        format!(
+                                            "| {} |",
+                                            l.split_whitespace().collect::<Vec<_>>().join(" | ")
+                                        )
+                                    })
+                                    .collect();
+                                let table = format!("{}\n", rows.join("\n"));
+                                insert(e, &table, 1, crate::buffer::Group::New);
+                            } else {
+                                insert(
+                                    e,
+                                    "\n|  |  |\n|---+---|\n|  |  |\n",
+                                    4,
+                                    crate::buffer::Group::New,
+                                );
+                            }
                         }
                         _ => unreachable!(),
                     }
                     ecx.notify();
                 });
             }
+            EditorMenuAction::InsertHeadingAbove => {
+                ed.update(cx, |e, ecx| e.insert_heading_above(ecx));
+            }
+            EditorMenuAction::InsertHeadingBelow => {
+                ed.update(cx, |e, ecx| e.insert_heading_after_subtree(ecx));
+            }
+            EditorMenuAction::InsertSubheading => {
+                ed.update(cx, |e, ecx| e.insert_subheading_at_caret(ecx));
+            }
+            EditorMenuAction::InsertFootnote => {
+                ed.update(cx, |e, ecx| e.insert_footnote(ecx));
+            }
+            EditorMenuAction::PromoteSubtree => {
+                ed.update(cx, |e, ecx| e.promote_demote_subtree(-1, ecx));
+            }
+            EditorMenuAction::DemoteSubtree => {
+                ed.update(cx, |e, ecx| e.promote_demote_subtree(1, ecx));
+            }
+            EditorMenuAction::MoveSubtreeUp => {
+                ed.update(cx, |e, ecx| e.move_subtree(false, ecx));
+            }
+            EditorMenuAction::MoveSubtreeDown => {
+                ed.update(cx, |e, ecx| e.move_subtree(true, ecx));
+            }
+            EditorMenuAction::OpenLink => self.open_link_at_caret(window, cx),
+            EditorMenuAction::CopyLinkAddress => self.copy_link_at_caret(cx),
             EditorMenuAction::CycleTodo => {
                 ed.update(cx, |e, ecx| e.cycle_todo_at_caret(ecx));
                 self.refresh_stats();
@@ -2951,8 +5999,10 @@ impl WorkspaceView {
             }
             EditorMenuAction::TableRecalc
             | EditorMenuAction::TableInsertRow
+            | EditorMenuAction::TableInsertRowAbove
             | EditorMenuAction::TableDeleteRow
             | EditorMenuAction::TableInsertColumn
+            | EditorMenuAction::TableInsertColumnLeft
             | EditorMenuAction::TableDeleteColumn => {
                 let found = ed.update(cx, |e, _| e.table_at_caret());
                 if let Some((table_start, row)) = found {
@@ -2960,15 +6010,35 @@ impl WorkspaceView {
                     let text = ed.read(cx).buffer.text.clone();
                     let result = match action {
                         EditorMenuAction::TableInsertColumn
+                        | EditorMenuAction::TableInsertColumnLeft
                         | EditorMenuAction::TableDeleteColumn => {
                             let col = ed
                                 .update(cx, |e, _| e.table_cell_at_caret())
                                 .map(|(_, _, c, _)| c)
                                 .unwrap_or(0);
-                            let r = if matches!(action, EditorMenuAction::TableInsertColumn) {
-                                orgpaper_core::table::insert_column(&text, &cfg, table_start, col + 1)
-                            } else {
-                                orgpaper_core::table::delete_column(&text, &cfg, table_start, col)
+                            let r = match action {
+                                EditorMenuAction::TableInsertColumn => {
+                                    orgpaper_core::table::insert_column(
+                                        &text,
+                                        &cfg,
+                                        table_start,
+                                        col + 1,
+                                    )
+                                }
+                                EditorMenuAction::TableInsertColumnLeft => {
+                                    orgpaper_core::table::insert_column(
+                                        &text,
+                                        &cfg,
+                                        table_start,
+                                        col,
+                                    )
+                                }
+                                _ => orgpaper_core::table::delete_column(
+                                    &text,
+                                    &cfg,
+                                    table_start,
+                                    col,
+                                ),
                             };
                             r.map(|e| e.text).map_err(|e| e.to_string())
                         }
@@ -2983,15 +6053,21 @@ impl WorkspaceView {
                                 Err(e) => Err(e.to_string()),
                             }
                         }
-                        EditorMenuAction::TableInsertRow => {
+                        EditorMenuAction::TableInsertRow
+                        | EditorMenuAction::TableInsertRowAbove => {
                             let cols = ed.update(cx, |e, _| {
                                 e.table_grid_pub(table_start).map(|g| g.cols).unwrap_or(2)
                             });
+                            let after = if matches!(action, EditorMenuAction::TableInsertRowAbove) {
+                                row.checked_sub(1)
+                            } else {
+                                Some(row)
+                            };
                             orgpaper_core::table::insert_row(
                                 &text,
                                 &cfg,
                                 table_start,
-                                Some(row),
+                                after,
                                 vec![String::new(); cols],
                             )
                             .map(|e| e.text)
@@ -3026,9 +6102,47 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        if ks.key == "shift" {
+            self.set_shift_held(true, cx);
+        }
         // Minibuffer keys first.
         if self.minibuffer.read(cx).is_open() {
-            let mode = self.minibuffer.read(cx).state.mode;
+            // Confirm prompts answer on a single keypress (y/n/r/s/d/c);
+            // C-h toggles the explanation panel.
+            if self.minibuffer.read(cx).state.mode == MiniMode::Confirm {
+                if ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && (ks.key == "h" || ks.key == "backspace")
+                {
+                    self.confirm_help = !self.confirm_help;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                    && ks.key.len() == 1
+                {
+                    let a = ks.key.to_lowercase();
+                    if ["y", "n", "r", "s", "d", "c"].contains(&a.as_str()) {
+                        self.dispatch_confirm_answer(&a, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+            let is_file = self.minibuffer.read(cx).state.is_file_mode();
+            let move_sel = |ws: &mut Self, delta: i32, cx: &mut Context<Self>| {
+                ws.minibuffer.update(cx, |mb, mcx| {
+                    if mb.state.is_file_mode() {
+                        mb.state.move_selection_file(delta);
+                    } else {
+                        mb.state.move_selection(delta);
+                    }
+                    mcx.notify();
+                });
+            };
             match ks.key.as_str() {
                 "escape" => {
                     self.close_minibuffer(window, cx);
@@ -3041,18 +6155,23 @@ impl WorkspaceView {
                     return;
                 }
                 "up" => {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.state.move_selection(-1);
-                        mcx.notify();
-                    });
+                    move_sel(self, -1, cx);
                     cx.stop_propagation();
                     return;
                 }
                 "down" => {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.state.move_selection(1);
-                        mcx.notify();
-                    });
+                    move_sel(self, 1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "tab" if is_file && !ks.modifiers.control && !ks.modifiers.alt => {
+                    self.find_file_tab(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" if is_file && ks.modifiers.control && !ks.modifiers.alt => {
+                    // C-Backspace is the C-w alias in find-file.
+                    self.find_file_kill_component(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -3065,22 +6184,20 @@ impl WorkspaceView {
                     return;
                 }
                 if chord == Chord::ctrl("n") {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.state.move_selection(1);
-                        mcx.notify();
-                    });
+                    move_sel(self, 1, cx);
                     cx.stop_propagation();
                     return;
                 }
                 if chord == Chord::ctrl("p") {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.state.move_selection(-1);
-                        mcx.notify();
-                    });
+                    move_sel(self, -1, cx);
                     cx.stop_propagation();
                     return;
                 }
-                let _ = mode;
+                if is_file && chord == Chord::ctrl("w") {
+                    self.find_file_kill_component(cx);
+                    cx.stop_propagation();
+                    return;
+                }
             }
             return;
         }
@@ -3158,8 +6275,7 @@ impl WorkspaceView {
                     let n = self.agenda_selectable_count();
                     if n > 0 {
                         let cur = self.agenda_selected as i32;
-                        self.agenda_selected =
-                            (cur + delta).clamp(0, n as i32 - 1) as usize;
+                        self.agenda_selected = (cur + delta).clamp(0, n as i32 - 1) as usize;
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -3453,8 +6569,9 @@ impl WorkspaceView {
             }
         }
 
-        if ks.key == "escape" && self.editor_menu.is_some() {
+        if ks.key == "escape" && (self.editor_menu.is_some() || self.context_popup.is_some()) {
             self.editor_menu = None;
+            self.close_context_popup(cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -3485,8 +6602,12 @@ impl WorkspaceView {
                 ed.update(cx, |e, ecx| e.table_tab_prev(ecx));
             } else if in_table {
                 ed.update(cx, |e, ecx| e.table_tab(ecx));
+            } else if ks.modifiers.shift {
+                // S-TAB outside a table behaves like TAB (org-cycle).
+                ed.update(cx, |e, ecx| e.org_cycle(ecx));
             } else {
-                ed.update(cx, |e, ecx| e.toggle_fold_at_caret(ecx));
+                // TAB: org-cycle.
+                ed.update(cx, |e, ecx| e.org_cycle(ecx));
             }
             cx.stop_propagation();
             return;
@@ -3518,7 +6639,7 @@ impl WorkspaceView {
                 return;
             }
             // Esc does not leave focus mode — the modeline Focus
-            // button (or C-c f) toggles it.
+            // button (or C-c C-f) toggles it.
             return;
         }
 
@@ -3544,10 +6665,9 @@ impl WorkspaceView {
                         | Cmd::ShrinkWindow
                         | Cmd::EnlargeWindowHorizontally
                         | Cmd::ShrinkWindowHorizontally => Some(RepeatKind::Resize),
-                        Cmd::OtherWindow
-                        | Cmd::PrevWindow
-                        | Cmd::NextBuffer
-                        | Cmd::PrevBuffer => Some(RepeatKind::OtherWindow),
+                        Cmd::OtherWindow | Cmd::PrevWindow | Cmd::NextBuffer | Cmd::PrevBuffer => {
+                            Some(RepeatKind::OtherWindow)
+                        }
                         _ => None,
                     };
                     if let Some(kind) = kind {
@@ -3575,6 +6695,37 @@ impl WorkspaceView {
 
     // -- drag handling ------------------------------------------------------------
 
+    /// Central Shift tracking: titlebar Undo/Redo swap plus dynamic
+    /// context-menu variants (Files labels and editor items rebuild).
+    fn set_shift_held(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if shift == self.titlebar_shift {
+            return;
+        }
+        self.titlebar_shift = shift;
+        self.context_menu_shift = shift;
+        if self.context_popup.is_some() {
+            self.refresh_context_popup(cx);
+            cx.notify();
+            return;
+        }
+        if self.editor_menu.is_some() {
+            if let Some((pos, _buf)) = self.editor_menu_ctx {
+                let items = self.build_editor_menu_items(shift, cx);
+                self.editor_menu = Some((pos, items));
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        ev: &gpui::ModifiersChangedEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_shift_held(ev.modifiers.shift, cx);
+    }
+
     fn on_sidebar_mouse_move(
         &mut self,
         _ev: &MouseMoveEvent,
@@ -3592,6 +6743,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_shift_held(ev.modifiers.shift, cx);
         let Some(drag) = self.drag else { return };
         let pos = ev.position;
         if let Some(start) = self.drag_start {
@@ -3630,12 +6782,19 @@ impl WorkspaceView {
             match self.drag {
                 Some(DragKind::Sidebar) => self.sidebar_open = !self.sidebar_open,
                 Some(DragKind::Inspector) => self.inspector_open = !self.inspector_open,
+                Some(DragKind::Agenda) => {
+                    self.agenda_open = false;
+                    self.agenda_focused = false;
+                }
                 _ => {}
             }
         }
         self.drag = None;
         self.drag_start = None;
         self.drag_moved = false;
+        if self.drag_source.is_some() {
+            self.clear_drag_state(cx);
+        }
         cx.notify();
     }
 
@@ -3643,6 +6802,11 @@ impl WorkspaceView {
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
+        // An open context menu owns hover: sidebar rows under it
+        // must not light up at the same time (8.8).
+        let menu_open = self.context_menu.is_some()
+            || self.editor_menu.is_some()
+            || self.context_popup.is_some();
         let this = cx.entity();
         let mut col = div()
             .flex()
@@ -3655,7 +6819,150 @@ impl WorkspaceView {
             .id("sidebar-scroll")
             .track_scroll(&self.sidebar_scroll)
             .overflow_y_scroll()
-            .on_mouse_move(cx.listener(Self::on_sidebar_mouse_move));
+            .on_mouse_move(cx.listener(Self::on_sidebar_mouse_move))
+            .on_mouse_up(MouseButton::Left, {
+                let this_up = this.clone();
+                move |_ev: &MouseUpEvent, _w: &mut Window, cx: &mut App| {
+                    this_up.update(cx, |ws, cx| {
+                        if ws.drag_source.is_some() {
+                            ws.clear_drag_state(cx);
+                        }
+                    });
+                }
+            })
+            .on_drag_move::<ExternalPaths>({
+                let this_dm = this.clone();
+                move |ev: &DragMoveEvent<ExternalPaths>, _w: &mut Window, cx: &mut App| {
+                    let pos = ev.event.position;
+                    let bounds = ev.bounds;
+                    let first = ev.drag(cx).paths().first().cloned();
+                    let copy_mod = is_copy_modifier(&ev.event.modifiers);
+                    this_dm.update(cx, |ws, cx| {
+                        if !bounds.contains(&pos) {
+                            ws.clear_drag_state(cx);
+                            return;
+                        }
+                        ws.kick_hover_scroll(pos, bounds, cx);
+                        let target = ws.files_target_at(pos);
+                        let target_dir = match &target {
+                            Some(DragTarget::EntryDir(p)) => Some(p.clone()),
+                            Some(DragTarget::Background) => Some(ws.files_root()),
+                            _ => None,
+                        };
+                        ws.hover_copy = copy_mod
+                            || target_dir.as_ref().is_some_and(|d| {
+                                first
+                                    .as_ref()
+                                    .is_some_and(|f| !ws.service.same_filesystem(f, d))
+                            });
+                        ws.drag_target = target;
+                        if let Some(DragTarget::EntryDir(d)) = &ws.drag_target.clone() {
+                            let d = d.clone();
+                            ws.kick_hover_expand(d, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .on_drag_move::<FileDragPayload>({
+                let this_dm = this.clone();
+                move |ev: &DragMoveEvent<FileDragPayload>, _w: &mut Window, cx: &mut App| {
+                    let pos = ev.event.position;
+                    let bounds = ev.bounds;
+                    let src = ev.drag(cx).0.clone();
+                    this_dm.update(cx, |ws, cx| {
+                        if !bounds.contains(&pos) {
+                            ws.clear_drag_state(cx);
+                            return;
+                        }
+                        ws.kick_hover_scroll(pos, bounds, cx);
+                        ws.drag_source = Some(DragSource::Files(src.clone()));
+                        ws.click_guard_file = Some((
+                            src,
+                            Instant::now() + Duration::from_millis(700),
+                        ));
+                        ws.drag_target = ws.files_target_at(pos);
+                        if let Some(DragTarget::EntryDir(d)) = &ws.drag_target.clone() {
+                            let d = d.clone();
+                            ws.kick_hover_expand(d, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .on_drag_move::<BufferDragPayload>({
+                let this_dm = this.clone();
+                move |ev: &DragMoveEvent<BufferDragPayload>, _w: &mut Window, cx: &mut App| {
+                    let pos = ev.event.position;
+                    let bounds = ev.bounds;
+                    let dragged = ev.drag(cx).0;
+                    this_dm.update(cx, |ws, cx| {
+                        if !bounds.contains(&pos) {
+                            ws.clear_drag_state(cx);
+                            return;
+                        }
+                        ws.kick_hover_scroll(pos, bounds, cx);
+                        ws.drag_source = Some(DragSource::Buffer(dragged));
+                        ws.click_guard_buffer = Some((
+                            dragged,
+                            Instant::now() + Duration::from_millis(700),
+                        ));
+                        // Central target computation from painted row
+                        // bounds (visual order, source row included at
+                        // its live position): slot walks smoothly in
+                        // both directions, no dead zones.
+                        let rows: Vec<gpui::Bounds<Pixels>> =
+                            ws.buffer_row_bounds.borrow().clone();
+                        if rows.is_empty() {
+                            return;
+                        }
+                        let src_ix = ws
+                            .editors
+                            .iter()
+                            .position(|e| e.read(cx).buffer.id == dragged);
+                        let Some(src_ix) = src_ix else { return };
+                        let mut slot = rows.len();
+                        for (v, b) in rows.iter().enumerate() {
+                            if pos.y < b.top() {
+                                slot = v;
+                                break;
+                            }
+                            if pos.y < b.bottom() {
+                                let mid = b.top() + (b.bottom() - b.top()) / 2.0;
+                                slot = if pos.y < mid { v } else { v + 1 };
+                                break;
+                            }
+                        }
+                        if slot != src_ix && slot != src_ix + 1 {
+                            ws.move_buffer_live(dragged, slot, cx);
+                        }
+                    });
+                }
+            })
+            .on_drop::<ExternalPaths>({
+                let this_drop = this.clone();
+                let root_drop = self.files_root();
+                move |paths: &ExternalPaths, window: &mut Window, cx: &mut App| {
+                    let copy = is_copy_modifier(&window.modifiers());
+                    let list: Vec<PathBuf> = paths.paths().to_vec();
+                    this_drop.update(cx, |ws, cx| {
+                        ws.handle_external_files_drop(&list, &root_drop, copy, cx)
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_exit({
+                let this_exit = this.clone();
+                move |_ev: &gpui::MouseExitEvent, _w: &mut Window, cx: &mut App| {
+                    this_exit.update(cx, |ws, cx| ws.clear_drag_state(cx));
+                }
+            })
+            .on_file_drop_exit({
+                let this_exit = this.clone();
+                move |_ev: &gpui::FileDropEvent, _w: &mut Window, cx: &mut App| {
+                    this_exit.update(cx, |ws, cx| ws.clear_drag_state(cx));
+                }
+            });
 
         // Pinned (only rendered when something is pinned; Capture and
         // Search live in the modeline now).
@@ -3698,7 +7005,7 @@ impl WorkspaceView {
                         .text_size(px(13.0))
                         .cursor_pointer()
                         .group(group.clone())
-                        .hover(|s| s.bg(t.chip_bg))
+                        .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
                         .on_mouse_down(
                             MouseButton::Left,
                             move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
@@ -3753,19 +7060,25 @@ impl WorkspaceView {
                 }
             },
         ));
+        let mut rows_col = div().flex().flex_col().gap(px(space(1.0)));
         if self.buffers_open {
             for (i, ed) in self.editors.clone().iter().enumerate() {
-                let (name, dirty, is_focused) = {
+                let (name, dirty, is_focused, buf_path, buf_bid) = {
                     let b = &ed.read(cx).buffer;
                     (
                         b.display_name(),
                         b.is_dirty(),
                         self.focused_buffer_idx() == i,
+                        b.path.clone(),
+                        b.id,
                     )
                 };
                 let this2 = this.clone();
                 let group = format!("buffer-row-{i}");
-                col = col.child(
+                let buf_name_drag = name.clone();
+                let this_bufmove = this.clone();
+                let this_bufdrop = this.clone();
+                rows_col = rows_col.child(
                     div()
                         .flex()
                         .flex_row()
@@ -3778,12 +7091,54 @@ impl WorkspaceView {
                         .rounded_sm()
                         .cursor_pointer()
                         .group(group.clone())
+                        .id(format!("buffer-drag-{i}"))
                         .bg(if is_focused { t.selection } else { t.sidebar_bg })
-                        .hover(|s| s.bg(t.chip_bg))
-                        .on_mouse_down(MouseButton::Left, {
+                        .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
+                        .on_drag(
+                            BufferDragPayload(buf_bid),
+                            move |_payload: &BufferDragPayload, _pos, _w, cx| {
+                                cx.new(|_| DragChipView {
+                                    label: buf_name_drag.clone(),
+                                    theme: t,
+                                    icon: 3,
+                                })
+                            },
+                        )
+                        .on_drop::<BufferDragPayload>({
+                            let this_d = this_bufdrop.clone();
+                            move |_payload: &BufferDragPayload,
+                                  _w: &mut Window,
+                                  cx: &mut App| {
+                                this_d.update(cx, |ws, cx| ws.clear_drag_state(cx));
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_click({
                             let this3 = this2.clone();
-                            move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
-                                this3.update(cx, |ws, cx| ws.switch_to_buffer(i, window, cx));
+                            move |_ev: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                                this3.update(cx, |ws, cx| {
+                                    if !ws.take_buffer_click_guard(buf_bid) {
+                                        ws.switch_to_buffer(i, window, cx)
+                                    }
+                                });
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Right, {
+                            let this_r = this2.clone();
+                            move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                this_r.update(cx, |ws, cx| {
+                                    if let Some(p) = &buf_path {
+                                        let pb = _w.bounds();
+                                        ws.open_files_context_menu(
+                                            p.clone(),
+                                            ev.position,
+                                            ev.modifiers.shift,
+                                            pb,
+                                            cx,
+                                        );
+                                    }
+                                });
+                                cx.stop_propagation();
                             }
                         })
                         .child(
@@ -3832,28 +7187,9 @@ impl WorkspaceView {
                                         .tooltip(tip("Save buffer", t))
                                         .invisible()
                                         .group_hover(group.clone(), |s| s.visible())
-                                        .on_mouse_down(MouseButton::Left, move |_ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
+                                        .on_mouse_down(MouseButton::Left, move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                                             this4.update(cx, |ws, cx| {
-                                                if i < ws.editors.len() {
-                                                    let ed = ws.editors[i].clone();
-                                                    let p = ed.read(cx).buffer.path.clone();
-                                                    match ed.update(cx, |e, _| e.save()) {
-                                                        Ok(_) => {
-                                                            if p.as_deref()
-                                                                .map(|x| ws.saved_path_is_init(x))
-                                                                .unwrap_or(false)
-                                                            {
-                                                                ws.after_saved_path(
-                                                                    p.as_deref(),
-                                                                    cx,
-                                                                );
-                                                            } else {
-                                                                ws.set_status("Saved", cx);
-                                                            }
-                                                        }
-                                                        Err(e) => ws.set_status(e, cx),
-                                                    }
-                                                }
+                                                ws.save_buffer_by_id(buf_bid, window, cx);
                                             });
                                             cx.stop_propagation();
                                         })
@@ -3889,18 +7225,104 @@ impl WorkspaceView {
             }
         }
 
+        let mut files_col = div().flex().flex_col().gap(px(space(1.0)));
         // Files — visually set apart from the other sections with a
-        // divider and extra breathing room above. The header itself
-        // does not collapse; right-clicking it opens the root menu.
-        col = col.child(div().h(px(1.0)).w_full().bg(t.border).mt(px(space(3.0))));
-        col = col.child(
-            div()
+        // divider and extra breathing room above. The header does not
+        // collapse; right-clicking it opens the root menu. A toggle
+        // switches the tree root between the configured org dir and
+        // a free-standing external dir; below it, the (width-shortened)
+        // root path with navigation buttons.
+            {
+                let bounds_cell = self.buffer_row_bounds.clone();
+                col = col.child(
+                    rows_col.on_children_prepainted(move |bounds, _w, _cx| {
+                        *bounds_cell.borrow_mut() = bounds;
+                    }),
+                );
+            }
+        // Bottom zone for buffer dragging: hovering it moves the
+        // dragged row to the end live.
+        if matches!(self.drag_source, Some(DragSource::Buffer(_))) {
+            let n = self.editors.len();
+            let this_end = this.clone();
+            let this_end2 = this.clone();
+            col = col.child(
+                div()
+                    .h(px(14.0))
+                    .w_full()
+                    .on_drop::<BufferDragPayload>({
+                        let this_d = this_end2.clone();
+                        move |_payload: &BufferDragPayload,
+                              _w: &mut Window,
+                              cx: &mut App| {
+                            this_d.update(cx, |ws, cx| ws.clear_drag_state(cx));
+                            cx.stop_propagation();
+                        }
+                    }),
+            );
+        }
+
+        files_col = files_col.child(div().h(px(1.0)).w_full().bg(t.border).mt(px(space(3.0))));
+        {
+            let pulse_bg = self.files_pulse_until.and_then(|until| {
+                let now = Instant::now();
+                if now < until {
+                    let frac = (until - now).as_secs_f32() / 0.95;
+                    let mut c = t.accent;
+                    c.a = 0.22 * frac.clamp(0.0, 1.0);
+                    Some(c)
+                } else {
+                    None
+                }
+            });
+            let seg = |label: &'static str,
+                       active: bool,
+                       this: Entity<WorkspaceView>,
+                       mode: FilesMode| {
+                let mut s = div()
+                    .px(px(space(1.5)))
+                    .py(px(2.0))
+                    .rounded_sm()
+                    .text_size(px(11.0))
+                    .cursor_pointer()
+                    .id(format!("files-mode-{label}"))
+                    .tooltip(tip(
+                        if mode == FilesMode::Org {
+                            "Show the org directory"
+                        } else {
+                            "Show the external directory"
+                        },
+                        t,
+                    ))
+                    .text_color(if active { t.ink } else { t.faint })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                            this.update(cx, |ws, cx| {
+                                if ws.files_mode != mode {
+                                    ws.files_mode = mode;
+                                    ws.refresh_files();
+                                    cx.notify();
+                                }
+                            });
+                            cx.stop_propagation();
+                        },
+                    );
+                if active {
+                    s = s.bg(t.chip_bg);
+                } else {
+                    s = s.hover(|st| st.bg(t.chip_bg));
+                }
+                s.child(label)
+            };
+            let mut header = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(space(1.0)))
                 .px(px(space(2.0)))
                 .py(px(space(1.5)))
+                .rounded_sm()
                 .child(
                     div()
                         .flex_none()
@@ -3909,18 +7331,179 @@ impl WorkspaceView {
                         .child(folder_icon(t)),
                 )
                 .child(div().text_size(px(12.0)).text_color(t.muted).child("Files"))
+                .child(div().flex_1())
+                .child(seg(
+                    "org",
+                    self.files_mode == FilesMode::Org,
+                    this.clone(),
+                    FilesMode::Org,
+                ))
+                .child(div().text_size(px(11.0)).text_color(t.faint).child("|"))
+                .child(seg(
+                    "external",
+                    self.files_mode == FilesMode::External,
+                    this.clone(),
+                    FilesMode::External,
+                ))
                 .on_mouse_down(MouseButton::Right, {
                     let this = this.clone();
-                    let root = canon_or(self.service.config().org_dir.clone());
-                    move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                    let root = self.files_root();
+                    move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                         this.update(cx, |ws, cx| {
-                            ws.context_menu = Some((root.clone(), ev.position));
-                            cx.notify();
+                            ws.open_files_context_menu(
+                                root.clone(),
+                                ev.position,
+                                ev.modifiers.shift,
+                                window.bounds(),
+                                cx,
+                            );
                         });
                         cx.stop_propagation();
                     }
-                }),
-        );
+                });
+            if let Some(c) = pulse_bg {
+                header = header.bg(c);
+            }
+            files_col = files_col.child(header);
+
+            // Shortened current-root path + navigation buttons. The
+            // shortening budget follows the live sidebar width and
+            // always reserves room for the two icon buttons.
+            let root = self.files_root();
+            let home = dirs_home();
+            let full_display = crate::nav::display_home_path(&root, &home);
+            let max_chars = ((self.sidebar_width - 96.0) / 6.0).clamp(10.0, 60.0) as usize;
+            let short_display = crate::nav::shorten_path_for_width(&full_display, max_chars);
+            let this_up = this.clone();
+            let this_eq = this.clone();
+            let this_home = this.clone();
+            let root_for_up = root.clone();
+            files_col = files_col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(space(1.0)))
+                    .pl(px(space(2.0) + 14.0))
+                    .pr(px(space(2.0)))
+                    .pb(px(space(1.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(t.faint)
+                            .id("files-path")
+                            .tooltip(tip(&full_display, t))
+                            .child(short_display),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(space(1.0)))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(t.muted)
+                            .id("files-nav-up")
+                            .tooltip(tip("Go to parent folder (..)", t))
+                            .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                    this_up.update(cx, |ws, cx| {
+                                        if let Some(parent) = root_for_up.parent() {
+                                            let parent = parent.to_path_buf();
+                                            ws.navigate_files_to(&parent);
+                                            cx.notify();
+                                        }
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            )
+                            .child(".."),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(space(1.0)))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(13.0))
+                            .text_color(t.muted)
+                            .id("files-nav-eq")
+                            .tooltip(tip("Go to active buffer's folder", t))
+                            .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                    this_eq.update(cx, |ws, cx| ws.goto_active_buffer_dir(cx));
+                                    cx.stop_propagation();
+                                },
+                            )
+                            .child("="),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .px(px(space(1.0)))
+                            .py(px(2.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(13.0))
+                            .text_color(t.muted)
+                            .id("files-nav-home")
+                            .tooltip(tip("Go to org root (or $HOME in external mode)", t))
+                            .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                    this_home.update(cx, |ws, cx| {
+                                        match ws.files_mode {
+                                            FilesMode::Org => {
+                                                ws.org_display_root = ws.org_root_lex();
+                                            }
+                                            FilesMode::External => {
+                                                ws.current_dir = dirs_home();
+                                            }
+                                        }
+                                        ws.refresh_files();
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            )
+                            .child("\u{2302}"),
+                    ),
+            );
+            if let Some(target) = &self.drag_target {
+                let target_dir = match target {
+                    DragTarget::EntryDir(p) => Some(p.clone()),
+                    DragTarget::Background => Some(self.files_root()),
+                    DragTarget::BufferIndex(_) => None,
+                };
+                if let Some(target_dir) = target_dir {
+                let label = format!(
+                    "{} to {}",
+                    if self.hover_copy { "Copy" } else { "Move" },
+                    crate::nav::display_home_path(&target_dir, &home)
+                );
+                files_col = files_col.child(
+                    div()
+                        .pl(px(space(2.0) + 14.0))
+                        .pb(px(space(1.0)))
+                        .text_size(px(11.0))
+                        .text_color(t.accent)
+                        .child(label),
+                );
+                }
+            }
+        }
+        let mut files_rows_col = div().flex().flex_col().gap(px(space(1.0)));
+        let mut files_visual: Vec<FilesRowKind> = Vec::new();
         {
             for row in self.sidebar_rows.clone() {
                 match row {
@@ -3928,6 +7511,7 @@ impl WorkspaceView {
                         if !self.ancestors_expanded(&dir) {
                             continue;
                         }
+                        files_visual.push(FilesRowKind::Dir(dir.clone()));
                         let expanded = self.expanded_dirs.contains(&dir);
                         let this2 = this.clone();
                         // Directories carry a trailing slash (`dev/`).
@@ -3943,7 +7527,21 @@ impl WorkspaceView {
                         let this_menu = this.clone();
                         let dir_plus = dir.clone();
                         let this_plus = this.clone();
-                        col = col.child(
+                        let is_drop_target = matches!(&self.drag_target, Some(DragTarget::EntryDir(p)) if p == &dir);
+                        let dir_drag = dir.clone();
+                        let this_drag = this.clone();
+                        let dir_dm = dir.clone();
+                        let dir_dm2 = dir.clone();
+                        let this_dm2 = this.clone();
+                        let dir_ext = dir.clone();
+                        let this_ext = this.clone();
+                        let dir_int = dir.clone();
+                        let this_int = this.clone();
+                        let dir_toggle = dir.clone();
+                        let this_toggle = this.clone();
+                        let dir_nav = dir.clone();
+                        let this_nav_row = this.clone();
+                        files_rows_col = files_rows_col.child(
                             div()
                                 .flex()
                                 .flex_row()
@@ -3956,40 +7554,154 @@ impl WorkspaceView {
                                 .rounded_sm()
                                 .text_size(px(13.0))
                                 .cursor_pointer()
+                                .relative()
+                                .border_1()
+                                .border_color(if is_drop_target {
+                                    t.accent
+                                } else {
+                                    gpui::Hsla::transparent_black()
+                                })
+                                .bg(if is_drop_target {
+                                    t.selection
+                                } else {
+                                    t.sidebar_bg
+                                })
                                 .group(group.clone())
-                                .hover(|s| s.bg(t.chip_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
-                                        this2.update(cx, |ws, cx| {
-                                            if ws.expanded_dirs.contains(&dir) {
-                                                ws.expanded_dirs.remove(&dir);
-                                            } else {
-                                                ws.expanded_dirs.insert(dir.clone());
+                                .id(format!("dir-drag-{}", dir.display()))
+                                .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
+                                .on_click(
+                                    move |_ev: &gpui::ClickEvent, _w: &mut Window, cx: &mut App| {
+                                        this_nav_row.update(cx, |ws, cx| {
+                                            if !ws.take_file_click_guard(&dir_nav) {
+                                                ws.navigate_files_to(&dir_nav);
+                                                cx.notify();
                                             }
-                                            cx.notify();
                                         });
                                     },
                                 )
                                 .on_mouse_down(
                                     MouseButton::Right,
-                                    move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                    move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                                         this_menu.update(cx, |ws, cx| {
-                                            ws.context_menu =
-                                                Some((dir_menu.clone(), ev.position));
-                                            cx.notify();
+                                            ws.open_files_context_menu(
+                                                dir_menu.clone(),
+                                                ev.position,
+                                                ev.modifiers.shift,
+                                                window.bounds(),
+                                                cx,
+                                            );
                                         });
                                         cx.stop_propagation();
                                     },
                                 )
+                                .on_drag(
+                                    FileDragPayload(dir_drag.clone()),
+                                    move |payload: &FileDragPayload, _pos, _w, cx| {
+                                        cx.new(|_| DragChipView {
+                                            label: payload
+                                                .0
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_default(),
+                                            theme: t,
+                                            icon: if payload.0.is_dir() { 1 } else { 2 },
+                                        })
+                                    },
+                                )
+                                .on_drop::<FileDragPayload>({
+                                    let this_d = this_int.clone();
+                                    move |payload: &FileDragPayload,
+                                          window: &mut Window,
+                                          cx: &mut App| {
+                                        let copy = is_copy_modifier(&window.modifiers());
+                                        let src = payload.0.clone();
+                                        this_d.update(cx, |ws, cx| {
+                                            ws.handle_internal_files_drop(
+                                                &src, &dir_int, copy, cx,
+                                            )
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_drop::<ExternalPaths>({
+                                    let this_d = this_ext.clone();
+                                    move |paths: &ExternalPaths,
+                                          window: &mut Window,
+                                          cx: &mut App| {
+                                        let copy = is_copy_modifier(&window.modifiers());
+                                        let list: Vec<PathBuf> = paths.paths().to_vec();
+                                        this_d.update(cx, |ws, cx| {
+                                            ws.handle_external_files_drop(
+                                                &list, &dir_ext, copy, cx,
+                                            )
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                })
                                 .child(
                                     div()
-                                        .w(px(14.0))
+                                        .w(px(3.0))
+                                        .h(px(14.0))
+                                        .rounded_full()
                                         .flex_none()
-                                        .text_size(px(11.0))
-                                        .text_color(t.faint)
-                                        .child(if expanded { "▾" } else { "▸" }),
+                                        .bg(if is_drop_target {
+                                            t.accent
+                                        } else {
+                                            gpui::Hsla::transparent_black()
+                                        }),
                                 )
+                                .child({
+                                    // Expand/collapse triangle: its own
+                                    // button left of the folder icon
+                                    // (Pin-style hover reveal; always
+                                    // visible while expanded).
+                                    let mut tri = div()
+                                        .w(px(12.0))
+                                        .h(px(18.0))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .text_color(t.faint)
+                                        .id(format!("dir-toggle-{}", dir_toggle.display()))
+                                        .tooltip(tip(
+                                            if expanded {
+                                                "Collapse folder"
+                                            } else {
+                                                "Expand folder"
+                                            },
+                                            t,
+                                        ))
+                                        .hover(|s| s.bg(t.chip_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            move |_ev: &MouseDownEvent,
+                                                  _w: &mut Window,
+                                                  cx: &mut App| {
+                                                this_toggle.update(cx, |ws, cx| {
+                                                    if ws.expanded_dirs.contains(&dir_toggle) {
+                                                        ws.expanded_dirs.remove(&dir_toggle);
+                                                    } else {
+                                                        ws.expanded_dirs
+                                                            .insert(dir_toggle.clone());
+                                                    }
+                                                    ws.refresh_files();
+                                                    cx.notify();
+                                                });
+                                                cx.stop_propagation();
+                                            },
+                                        )
+                                        .child(if expanded { "\u{25BE}" } else { "\u{25B8}" });
+                                    if !expanded {
+                                        tri = tri
+                                            .invisible()
+                                            .group_hover(group.clone(), |s| s.visible());
+                                    }
+                                    tri
+                                })
                                 .child(
                                     div()
                                         .flex_none()
@@ -4003,7 +7715,7 @@ impl WorkspaceView {
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .truncate()
-                                        .text_color(t.muted)
+                                        .text_color(if self.files_source_is(&dir) { t.faint } else { t.muted })
                                         .child(name),
                                 )
                                 .child(
@@ -4040,6 +7752,7 @@ impl WorkspaceView {
                         if !self.ancestors_expanded(&path) {
                             continue;
                         }
+                        files_visual.push(FilesRowKind::File(path.clone()));
                         let this2 = this.clone();
                         let name = path
                             .file_name()
@@ -4051,9 +7764,14 @@ impl WorkspaceView {
                         let is_pinned = self.pinned.contains(&path);
                         let this_pin = this.clone();
                         let path_pin = path.clone();
-                        let this_trash = this.clone();
-                        let path_trash = path.clone();
-                        col = col.child(
+                        let file_drag = path.clone();
+                        let this_filedrag = this.clone();
+                        let this_fileclear = this.clone();
+                        let row_parent = path
+                            .parent()
+                            .map(|d| d.to_path_buf())
+                            .unwrap_or_else(|| path.clone());
+                        files_rows_col = files_rows_col.child(
                             div()
                                 .flex()
                                 .flex_row()
@@ -4062,19 +7780,71 @@ impl WorkspaceView {
                                 .min_w(px(0.0))
                                 .pr(px(space(2.0)))
                                 .py(px(3.0))
-                                .pl(px(space(2.0) + (depth as f32) * 14.0 + 14.0))
+                                .pl(px(space(2.0) + (depth as f32) * 14.0))
                                 .rounded_sm()
                                 .text_size(px(13.0))
                                 .cursor_pointer()
+                                .border_1()
+                                .border_color(gpui::Hsla::transparent_black())
                                 .group(group.clone())
-                                .hover(|s| s.bg(t.chip_bg))
-                                .on_mouse_down(MouseButton::Left, {
+                                .id(format!("file-drag-{}", path.display()))
+                                .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
+                                .on_drag(
+                                    FileDragPayload(file_drag.clone()),
+                                    move |payload: &FileDragPayload, _pos, _w, cx| {
+                                        cx.new(|_| DragChipView {
+                                            label: payload
+                                                .0
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_default(),
+                                            theme: t,
+                                            icon: if payload.0.is_dir() { 1 } else { 2 },
+                                        })
+                                    },
+                                )
+                                .on_drop::<ExternalPaths>({
+                                    let this_c = this_filedrag.clone();
+                                    let parent_c = row_parent.clone();
+                                    move |paths: &ExternalPaths,
+                                          window: &mut Window,
+                                          cx: &mut App| {
+                                        let copy = is_copy_modifier(&window.modifiers());
+                                        let list: Vec<PathBuf> = paths.paths().to_vec();
+                                        this_c.update(cx, |ws, cx| {
+                                            ws.handle_external_files_drop(
+                                                &list, &parent_c, copy, cx,
+                                            )
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_drop::<FileDragPayload>({
+                                    let this_c = this_filedrag.clone();
+                                    let parent_c = row_parent.clone();
+                                    move |payload: &FileDragPayload,
+                                          window: &mut Window,
+                                          cx: &mut App| {
+                                        let copy = is_copy_modifier(&window.modifiers());
+                                        let src = payload.0.clone();
+                                        this_c.update(cx, |ws, cx| {
+                                            ws.handle_internal_files_drop(
+                                                &src, &parent_c, copy, cx,
+                                            )
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_click({
                                     let this4 = this2.clone();
                                     let path_c = path.clone();
-                                    move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                                    move |ev: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
                                         this4.update(cx, |ws, cx| {
+                                            if ws.take_file_click_guard(&path_c) {
+                                                return;
+                                            }
                                             if crate::workspace::is_org_path(&path_c) {
-                                                if ev.modifiers.platform || ev.modifiers.control {
+                                                if ev.modifiers().platform || ev.modifiers().control {
                                                     ws.open_in_split(&path_c, true, cx);
                                                 } else {
                                                     ws.open_file_replace(&path_c, None, cx);
@@ -4090,14 +7860,26 @@ impl WorkspaceView {
                                 })
                                 .on_mouse_down(MouseButton::Right, {
                                     let this5 = this3;
-                                    move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                    move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                                         this5.update(cx, |ws, cx| {
-                                            ws.context_menu =
-                                                Some((path_for_menu.clone(), ev.position));
-                                            cx.notify();
+                                            ws.open_files_context_menu(
+                                                path_for_menu.clone(),
+                                                ev.position,
+                                                ev.modifiers.shift,
+                                                window.bounds(),
+                                                cx,
+                                            );
                                         });
                                     }
                                 })
+                                .child(
+                                    div()
+                                        .w(px(3.0))
+                                        .h(px(14.0))
+                                        .flex_none()
+                                        .bg(gpui::Hsla::transparent_black()),
+                                )
+                                .child(div().w(px(12.0)).flex_none())
                                 .child(
                                     div()
                                         .flex_none()
@@ -4113,7 +7895,7 @@ impl WorkspaceView {
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .text_color(if is_org { t.ink } else { t.muted })
+                                        .text_color(if self.file_clipboard.as_ref().map(|(p, cut)| *cut && p == &path).unwrap_or(false) || self.files_source_is(&path) { t.faint } else if is_org { t.ink } else { t.muted })
                                         .child(
                                             div()
                                                 .truncate()
@@ -4163,31 +7945,6 @@ impl WorkspaceView {
                                                     },
                                                 )
                                                 .child(pin_icon(t, is_pinned)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .px(px(space(1.0)))
-                                                .cursor_pointer()
-                                                .id(format!("file-trash-{}", path.display()))
-                                                .tooltip(tip("Move to trash", t))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_ev: &MouseDownEvent,
-                                                          window: &mut Window,
-                                                          cx: &mut App| {
-                                                        this_trash.update(cx, |ws, cx| {
-                                                            ws.trash_sidebar_path(
-                                                                &path_trash,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                        cx.stop_propagation();
-                                                    },
-                                                )
-                                                .child(trash_icon(t)),
                                         ),
                                 ),
                         );
@@ -4196,6 +7953,16 @@ impl WorkspaceView {
             }
         }
 
+        self.files_visual_rows = files_visual;
+        {
+            let bounds_cell = self.files_row_bounds.clone();
+            files_col = files_col.child(
+                files_rows_col.on_children_prepainted(move |bounds, _w, _cx| {
+                    *bounds_cell.borrow_mut() = bounds;
+                }),
+            );
+        }
+        col = col.child(files_col);
         // Browse: divider + quiet subheader above Tags/Recent.
         col = col.child(div().h(px(1.0)).w_full().bg(t.border).mt(px(space(3.0))));
         col = col.child(
@@ -4316,7 +8083,8 @@ impl WorkspaceView {
             )
         };
         let caret = ed.read(cx).buffer.cursor();
-        let entries = orgpaper_core::model::parse_entries(&text, &path, &self.service.core_config());
+        let entries =
+            orgpaper_core::model::parse_entries(&text, &path, &self.service.core_config());
         let Some(entry) = entries.iter().rfind(|e| e.start <= caret).cloned() else {
             return div()
                 .p(px(space(3.0)))
@@ -4655,6 +8423,8 @@ impl WorkspaceView {
         let mut list = div()
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
             .id("agenda-list")
             .track_scroll(&self.agenda_scroll)
             .overflow_y_scroll()
@@ -4854,16 +8624,12 @@ impl WorkspaceView {
                                 .text_color(if day == today { t.accent } else { t.ink })
                                 .child(weekday_name(day).to_string()),
                         )
-                        .child(
-                            div()
-                                .text_color(t.muted)
-                                .child(format!(
-                                    "{} {} {}",
-                                    day.day,
-                                    MONTH_NAMES[(day.month.max(1).min(12) - 1) as usize],
-                                    day.year
-                                )),
-                        )
+                        .child(div().text_color(t.muted).child(format!(
+                            "{} {} {}",
+                            day.day,
+                            MONTH_NAMES[(day.month.max(1).min(12) - 1) as usize],
+                            day.year
+                        )))
                         .child(if off == 0 {
                             div().text_color(t.faint).child(format!("W{wk}"))
                         } else {
@@ -4983,6 +8749,41 @@ impl WorkspaceView {
                     });
                 },
             )
+            .child({
+                // Splitter strip INSIDE the panel (like the Sidebar
+                // strip): faint pill at rest, accent pill on hover;
+                // click closes, drag resizes.
+                let this_strip = this.clone();
+                div()
+                    .h(px(12.0))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .cursor_ns_resize()
+                    .group("agenda-strip")
+                    .hover(|s| s.bg(t.selection))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                            this_strip.update(cx, |ws, cx| {
+                                ws.drag = Some(DragKind::Agenda);
+                                ws.drag_start = Some(ev.position);
+                                ws.drag_moved = false;
+                                cx.notify();
+                            });
+                        },
+                    )
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .h(px(2.0))
+                            .rounded_full()
+                            .bg(t.faint)
+                            .group_hover("agenda-strip", |s| s.bg(t.accent).w(px(48.0)).h(px(4.0))),
+                    )
+            })
             .child(tabs)
             .child(list)
             .into_any_element()
@@ -5025,10 +8826,11 @@ impl WorkspaceView {
                 self.search_query.clone()
             };
             row = row
-                .child(div().text_color(t.faint).child(format!(
-                    "{}/{}",
-                    self.search_index, self.search_total
-                )))
+                .child(
+                    div()
+                        .text_color(t.faint)
+                        .child(format!("{}/{}", self.search_index, self.search_total)),
+                )
                 .child(div().text_color(t.muted).child(format!("{dir}:")))
                 .child(div().text_color(t.accent).child(query));
             if self.search_failed {
@@ -5050,7 +8852,14 @@ impl WorkspaceView {
                 .child(div().text_color(t.faint).child("…"));
         } else if let Some(msg) = &self.status {
             row = row
-                .child(div().flex_1().min_w(px(0.0)).truncate().text_color(t.muted).child(msg.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_color(t.muted)
+                        .child(msg.clone()),
+                )
                 .child(
                     div()
                         .flex()
@@ -5083,7 +8892,11 @@ impl WorkspaceView {
             return row.into_any_element();
         }
         // Right-aligned faint indicators (mark / repeat mode).
-        let mut right = div().flex().flex_row().gap(px(space(2.0))).text_size(px(11.0));
+        let mut right = div()
+            .flex()
+            .flex_row()
+            .gap(px(space(2.0)))
+            .text_size(px(11.0));
         let ed = self.focused_editor();
         if ed.read(cx).mark_active() {
             right = right.child(div().text_color(t.faint).child("Mark"));
@@ -5096,6 +8909,49 @@ impl WorkspaceView {
 
     /// which-key popup: after a short idle delay while a key prefix
     /// is pending, list the completions above the echo area.
+    /// C-h explanation panel for the external-change confirmation
+    /// (Emacs save-buffer conflict help text), which-key style.
+    fn render_confirm_help(&self) -> gpui::AnyElement {
+        if !self.confirm_help
+            || !matches!(self.pending_confirm, Some(ConfirmKind::SaveAnyway { .. }))
+        {
+            return div().into_any_element();
+        }
+        let t = self.theme;
+        let lines = [
+            "You want to modify a buffer whose disk file has changed",
+            "since you last read it in or saved it with this buffer.",
+            "",
+            "If you say y to go ahead and modify this buffer,",
+            "you risk ruining the work of whoever rewrote the file.",
+            "If you say r to revert, the contents of the buffer are refreshed",
+            "from the file on disk.",
+            "If you say n, the change you started to make will be aborted.",
+            "",
+            "Usually, you should type r to get the latest version of the",
+            "file, then make the change again.",
+        ];
+        let mut panel = div()
+            .absolute()
+            .bottom(px(150.0))
+            .left(px(12.0))
+            .w(px(520.0))
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border)
+            .rounded_md()
+            .p(px(space(3.0)))
+            .text_size(px(12.0));
+        for line in lines {
+            panel = panel.child(div().text_color(t.muted).child(if line.is_empty() {
+                " ".to_string()
+            } else {
+                line.to_string()
+            }));
+        }
+        panel.into_any_element()
+    }
+
     fn render_which_key(&self) -> gpui::AnyElement {
         let t = self.theme;
         if self.keymap.pending_len() == 0 {
@@ -5164,7 +9020,9 @@ impl WorkspaceView {
                     .pb(px(space(1.0)))
                     .child(div().text_color(t.accent).child(format!("{seq_disp} …")))
                     .child(if pages > 1 {
-                        div().text_color(t.muted).child(format!("({}/{})", page + 1, pages))
+                        div()
+                            .text_color(t.muted)
+                            .child(format!("({}/{})", page + 1, pages))
                     } else {
                         div()
                     }),
@@ -5204,22 +9062,14 @@ impl WorkspaceView {
     fn render_modeline(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
         let ed = self.focused_editor();
-        let (name, dirty, line, col, clock_running, can_undo, can_redo) = {
+        let (name, dirty, line, col, clock_running) = {
             let b = &ed.read(cx).buffer;
             let (l, c) = b.line_col();
             let running = b
                 .text
                 .lines()
                 .any(|l| l.contains("CLOCK: [") && !l.contains("]--"));
-            (
-                b.display_name(),
-                b.is_dirty(),
-                l,
-                c,
-                running,
-                b.can_undo(),
-                b.can_redo(),
-            )
+            (b.display_name(), b.is_dirty(), l, c, running)
         };
         let this = cx.entity();
         let btn = |label: String,
@@ -5257,55 +9107,12 @@ impl WorkspaceView {
             .gap(px(space(1.0)))
             .text_size(px(12.0))
             .child(btn(
-                if self.focus_mode {
-                    "Unfocus".into()
-                } else {
-                    "Focus".into()
-                },
-                "Toggle focus mode (C-c f)",
-                true,
-                this.clone(),
-                |ws, _w, cx| {
-                    ws.focus_mode = !ws.focus_mode;
-                    cx.notify();
-                },
-            ))
-            .child(btn(
                 "Capture".into(),
                 "Capture (C-c c)",
                 true,
                 this.clone(),
                 |ws, window, cx| {
                     ws.open_capture_picker(window, cx);
-                },
-            ))
-            .child(btn(
-                "⌕".into(),
-                "Search entries",
-                true,
-                this.clone(),
-                |ws, window, cx| {
-                    ws.open_search_entries(window, cx);
-                },
-            ))
-            .child(btn(
-                "↩".into(),
-                "Undo",
-                can_undo,
-                this.clone(),
-                |ws, _w, cx| {
-                    let ed = ws.focused_editor();
-                    ed.update(cx, |e, ecx| e.do_undo(ecx));
-                },
-            ))
-            .child(btn(
-                "↪".into(),
-                "Redo",
-                can_redo,
-                this.clone(),
-                |ws, _w, cx| {
-                    let ed = ws.focused_editor();
-                    ed.update(cx, |e, ecx| e.do_redo(ecx));
                 },
             ));
         // Focused file (icon like the Files tree, muted extension)
@@ -5361,6 +9168,7 @@ impl WorkspaceView {
                     .py(px(2.0))
                     .rounded_sm()
                     .cursor_pointer()
+                    .hover(|s| s.bg(t.selection))
                     .bg(if self.agenda_open {
                         t.selection
                     } else {
@@ -5436,15 +9244,12 @@ impl WorkspaceView {
                         },
                         t,
                     ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        {
-                            let this_mode = this.clone();
-                            move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
-                                this_mode.update(cx, |ws, cx| ws.toggle_source_mode(cx));
-                            }
-                        },
-                    )
+                    .on_mouse_down(MouseButton::Left, {
+                        let this_mode = this.clone();
+                        move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                            this_mode.update(cx, |ws, cx| ws.toggle_source_mode(cx));
+                        }
+                    })
                     .child(div().text_color(t.muted).child("Org/"))
                     .child(
                         div()
@@ -5452,7 +9257,11 @@ impl WorkspaceView {
                             .flex_row()
                             .items_center()
                             .rounded_sm()
-                            .bg(if self.source_mode { t.selection } else { t.sidebar_bg })
+                            .bg(if self.source_mode {
+                                t.selection
+                            } else {
+                                t.sidebar_bg
+                            })
                             .hover(|s| s.bg(t.chip_bg))
                             .child(div().w(px(1.0)).h(px(10.0)).bg(t.faint))
                             .child(
@@ -5480,10 +9289,7 @@ impl WorkspaceView {
                             .text_size(px(12.0))
                             .child(format!("!{spell_errors}"))
                     } else {
-                        div()
-                            .text_color(t.todo_done)
-                            .text_size(px(12.0))
-                            .child("✓")
+                        div().text_color(t.todo_done).text_size(px(12.0)).child("✓")
                     }),
             )
             .child(
@@ -5502,19 +9308,16 @@ impl WorkspaceView {
                         t.sidebar_bg
                     })
                     .hover(|s| s.bg(t.chip_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        {
-                            let this_ln = this.clone();
-                            move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
-                                this_ln.update(cx, |ws, cx| {
-                                    ws.line_numbers_global = !ws.line_numbers_global;
-                                    ws.apply_line_numbers(cx);
-                                    cx.notify();
-                                });
-                            }
-                        },
-                    )
+                    .on_mouse_down(MouseButton::Left, {
+                        let this_ln = this.clone();
+                        move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                            this_ln.update(cx, |ws, cx| {
+                                ws.line_numbers_global = !ws.line_numbers_global;
+                                ws.apply_line_numbers(cx);
+                                cx.notify();
+                            });
+                        }
+                    })
                     .child(line_numbers_icon(t, self.line_numbers_global)),
             )
             .child(
@@ -5591,9 +9394,19 @@ impl WorkspaceView {
                 children,
             } => {
                 let mut container = if *horizontal {
-                    div().flex().flex_row().flex_1().min_w(px(0.0)).min_h(px(0.0))
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
                 } else {
-                    div().flex().flex_col().flex_1().min_w(px(0.0)).min_h(px(0.0))
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
                 };
                 for (i, (child, weight)) in children.iter().enumerate() {
                     if i > 0 {
@@ -5624,16 +9437,38 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
         viewport: gpui::Size<Pixels>,
     ) -> gpui::AnyElement {
-        // (position adjusted by adjusted_menu_pos below)
         let Some((pos, items)) = self.editor_menu.clone() else {
             return div().into_any_element();
         };
         let t = self.theme;
         let this = cx.entity();
-        // Flip upward/leftward near the window edges so the menu
-        // never opens half off-screen.
         let est_h = (items.len() as f32 * 33.0 + 28.0).min(440.0);
         let (menu_x, menu_y) = adjusted_menu_pos(pos, 260.0, est_h, viewport);
+        // One menu row (label -> action). Submenu rows expand on hover.
+        fn action_row(
+            t: Theme,
+            label: String,
+            action: EditorMenuAction,
+            ws: Entity<WorkspaceView>,
+        ) -> gpui::Div {
+            div()
+                .px(px(space(3.0)))
+                .py(px(space(1.0)))
+                .rounded_sm()
+                .text_size(px(13.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.chip_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                        ws.update(cx, |ws, cx| {
+                            ws.exec_editor_menu_action(action, window, cx);
+                        });
+                        cx.stop_propagation();
+                    },
+                )
+                .child(label)
+        }
         let mut menu = div()
             .absolute()
             .top(px(menu_y))
@@ -5641,7 +9476,7 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             .min_w(px(200.0))
-            .max_h(px(420.0))
+            .max_h(px(440.0))
             .bg(t.panel_bg)
             .border_1()
             .border_color(t.border)
@@ -5650,29 +9485,101 @@ impl WorkspaceView {
             .id("editor-menu")
             .track_scroll(&self.editor_menu_scroll)
             .overflow_y_scroll();
-        for (label, action) in items {
-            let this2 = this.clone();
-            menu = menu.child(
-                div()
-                    .px(px(space(3.0)))
-                    .py(px(space(1.0)))
-                    .rounded_sm()
-                    .text_size(px(13.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.chip_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
-                            this2.update(cx, |ws, cx| {
-                                ws.exec_editor_menu_action(action, window, cx);
-                            });
-                            // Prevent the same click from falling through
-                            // to the editor underneath once the menu closes.
-                            cx.stop_propagation();
-                        },
-                    )
-                    .child(label),
-            );
+        for (idx, item) in items.into_iter().enumerate() {
+            match item {
+                EditorMenuItem::Separator => {
+                    menu = menu.child(
+                        div()
+                            .h(px(1.0))
+                            .w_full()
+                            .bg(t.border)
+                            .mx(px(space(2.0)))
+                            .my(px(space(1.0))),
+                    );
+                }
+                EditorMenuItem::ClipRow { cut, copy, paste } => {
+                    let seg = |label: &'static str,
+                               enabled: bool,
+                               action: EditorMenuAction,
+                               ws: Entity<WorkspaceView>| {
+                        let mut d = div()
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .px(px(space(2.0)))
+                            .py(px(space(1.0)))
+                            .rounded_sm()
+                            .text_size(px(13.0))
+                            .text_color(if enabled { t.ink } else { t.faint });
+                        if enabled {
+                            d = d.cursor_pointer().hover(|s| s.bg(t.chip_bg)).on_mouse_down(
+                                MouseButton::Left,
+                                move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                                    ws.update(cx, |ws, cx| {
+                                        ws.exec_editor_menu_action(action, window, cx)
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            );
+                        }
+                        d.child(label)
+                    };
+                    menu = menu.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .px(px(space(1.0)))
+                            .py(px(2.0))
+                            .child(seg("Cut", cut, EditorMenuAction::Cut, this.clone()))
+                            .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                            .child(seg("Copy", copy, EditorMenuAction::Copy, this.clone()))
+                            .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                            .child(seg("Paste", paste, EditorMenuAction::Paste, this.clone())),
+                    );
+                }
+                EditorMenuItem::Action { label, action } => {
+                    menu = menu.child(action_row(t, label, action, this.clone()));
+                }
+                EditorMenuItem::Submenu { label, items: sub } => {
+                    let group = format!("editor-submenu-{idx}");
+                    let mut panel = div()
+                        .absolute()
+                        .left_full()
+                        .top(px(-4.0))
+                        .flex()
+                        .flex_col()
+                        .min_w(px(180.0))
+                        .bg(t.panel_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .rounded_md()
+                        .p(px(space(1.0)))
+                        .invisible()
+                        .group_hover(group.clone(), |s| s.visible());
+                    for (slabel, sact) in sub {
+                        panel = panel.child(action_row(t, slabel, sact, this.clone()));
+                    }
+                    menu = menu.child(
+                        div()
+                            .relative()
+                            .group(group)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(space(3.0)))
+                            .py(px(space(1.0)))
+                            .rounded_sm()
+                            .text_size(px(13.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.chip_bg))
+                            .child(label)
+                            .child(div().text_color(t.faint).child("›"))
+                            .child(panel),
+                    );
+                }
+            }
         }
         menu.into_any_element()
     }
@@ -5685,23 +9592,28 @@ impl WorkspaceView {
         let Some((path, pos)) = self.context_menu.clone() else {
             return div().into_any_element();
         };
-        let est_h = if path.is_dir() { 150.0 } else { 350.0 };
+        let is_dir = path.is_dir();
+        // Flip near edges so the menu never opens half off-window.
+        let est_h = if is_dir { 280.0 } else { 360.0 };
         let (menu_x, menu_y) = adjusted_menu_pos(pos, 240.0, est_h, viewport);
+        let shift = self.context_menu_shift;
         let t = self.theme;
         let this = cx.entity();
+        // Menu item with optional disabled state (faint, inert).
         let item =
             |label: String,
+             enabled: bool,
              this: Entity<WorkspaceView>,
              f: fn(&mut WorkspaceView, &PathBuf, &mut Window, &mut Context<Self>)| {
                 let this2 = this.clone();
                 let path_c = path.clone();
-                div()
+                let mut d = div()
                     .px(px(space(3.0)))
                     .py(px(space(1.5)))
                     .text_size(px(13.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.chip_bg))
-                    .on_mouse_down(
+                    .text_color(if enabled { t.ink } else { t.faint });
+                if enabled {
+                    d = d.cursor_pointer().hover(|s| s.bg(t.chip_bg)).on_mouse_down(
                         MouseButton::Left,
                         move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                             this2.update(cx, |ws, cx| {
@@ -5710,120 +9622,252 @@ impl WorkspaceView {
                             });
                             cx.stop_propagation();
                         },
-                    )
-                    .child(label)
+                    );
+                }
+                d.child(label)
             };
-        let pinned = self.pinned.contains(&path);
-        if path.is_dir() {
-            return div()
-                .absolute()
-                .top(px(f32::from(pos.y)))
-                .left(px(f32::from(pos.x)))
-                .flex()
-                .flex_col()
-                .min_w(px(180.0))
-                .bg(t.panel_bg)
-                .border_1()
-                .border_color(t.border)
-                .rounded_md()
-                .p(px(space(1.0)))
-                .child(item(
-                    "New file or folder…".into(),
-                    this.clone(),
-                    |ws, p, window, cx| {
-                        ws.prompt_create_in(p.clone(), window, cx);
-                    },
-                ))
-                .child(item("Reveal".into(), this.clone(), |ws, p, _w, cx| {
-                    if let Err(e) = ws.service.reveal(p) {
-                        ws.set_status(e, cx);
+        // Cut | Copy | Paste as one segmented row. With Shift held,
+        // Copy becomes Duplicate. Paste is inert without a clipboard
+        // entry; its destination is `paste_dest`.
+        let clip_row = |paste_dest: PathBuf, this: Entity<WorkspaceView>| {
+            let seg =
+                |label: &'static str,
+                 enabled: bool,
+                 this: Entity<WorkspaceView>,
+                 f: Box<dyn Fn(&mut WorkspaceView, &mut Context<Self>)>| {
+                    let mut d = div()
+                        .flex_1()
+                        .flex()
+                        .justify_center()
+                        .px(px(space(2.0)))
+                        .py(px(space(1.5)))
+                        .rounded_sm()
+                        .text_size(px(13.0))
+                        .text_color(if enabled { t.ink } else { t.faint });
+                    if enabled {
+                        d = d.cursor_pointer().hover(|s| s.bg(t.chip_bg)).on_mouse_down(
+                            MouseButton::Left,
+                            move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                this.update(cx, |ws, cx| {
+                                    ws.context_menu = None;
+                                    f(ws, cx);
+                                });
+                                cx.stop_propagation();
+                            },
+                        );
                     }
-                }))
-                .child(item("Copy path".into(), this, |ws, p, _w, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.display().to_string()));
-                    ws.set_status("Path copied", cx);
-                }))
-                .into_any_element();
-        }
-        div()
+                    d.child(label)
+                };
+            let path_c = path.clone();
+            let dest_c = paste_dest.clone();
+            let paste_enabled = self.file_clipboard.is_some();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .px(px(space(1.0)))
+                .py(px(2.0))
+                .child(seg(
+                    "Cut",
+                    true,
+                    this.clone(),
+                    Box::new({
+                        let pc = path_c.clone();
+                        move |ws: &mut WorkspaceView, cx: &mut Context<Self>| ws.files_cut(&pc, cx)
+                    }),
+                ))
+                .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                .child(if shift {
+                    seg(
+                        "Duplicate",
+                        true,
+                        this.clone(),
+                        Box::new({
+                            let pc = path_c.clone();
+                            move |ws: &mut WorkspaceView, cx: &mut Context<Self>| {
+                                ws.files_duplicate(&pc, cx)
+                            }
+                        }),
+                    )
+                } else {
+                    seg(
+                        "Copy",
+                        true,
+                        this.clone(),
+                        Box::new({
+                            let pc = path_c.clone();
+                            move |ws: &mut WorkspaceView, cx: &mut Context<Self>| {
+                                ws.files_copy(&pc, cx)
+                            }
+                        }),
+                    )
+                })
+                .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                .child(seg(
+                    "Paste",
+                    paste_enabled,
+                    this,
+                    Box::new({
+                        move |ws: &mut WorkspaceView, cx: &mut Context<Self>| {
+                            ws.file_clipboard_paste(&dest_c, cx)
+                        }
+                    }),
+                ))
+        };
+        let parent_of = |p: &Path| {
+            p.parent()
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| p.to_path_buf())
+        };
+        let mut menu = div()
             .absolute()
             .top(px(menu_y))
             .left(px(menu_x))
             .flex()
             .flex_col()
-            .min_w(px(180.0))
+            .min_w(px(200.0))
             .bg(t.panel_bg)
             .border_1()
             .border_color(t.border)
             .rounded_md()
-            .p(px(space(1.0)))
-            .child(item("Open".into(), this.clone(), |ws, p, window, cx| {
-                ws.open_file_replace(p, None, cx);
-                ws.focus_editor_view(window, cx);
-            }))
-            .child(item(
-                "Open in split below".into(),
-                this.clone(),
-                |ws, p, _w, cx| {
-                    ws.open_in_split(p, false, cx);
-                },
-            ))
-            .child(item(
-                "Open in split right".into(),
-                this.clone(),
-                |ws, p, _w, cx| {
-                    ws.open_in_split(p, true, cx);
-                },
-            ))
-            .child(item(
-                "New file or folder…".into(),
-                this.clone(),
-                |ws, p, window, cx| {
-                    let parent = p
-                        .parent()
-                        .map(|d| d.to_path_buf())
-                        .unwrap_or_else(|| p.clone());
-                    ws.prompt_create_in(parent, window, cx);
-                },
-            ))
-            .child(item(
-                "Open externally".into(),
-                this.clone(),
-                |ws, p, _w, cx| {
-                    if let Err(e) = ws.service.open_external(p) {
-                        ws.set_status(e, cx);
-                    }
-                },
-            ))
-            .child(item("Reveal".into(), this.clone(), |ws, p, _w, cx| {
-                if let Err(e) = ws.service.reveal(p) {
-                    ws.set_status(e, cx);
-                }
-            }))
-            .child(item("Copy path".into(), this.clone(), |ws, p, _w, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.display().to_string()));
-                ws.set_status("Path copied", cx);
-            }))
-            .child(item(
-                if pinned { "Unpin".into() } else { "Pin".into() },
-                this.clone(),
-                |ws, p, _w, cx| {
-                    if ws.pinned.contains(p) {
-                        ws.pinned.retain(|x| x != p);
-                    } else {
-                        ws.pinned.push(p.clone());
-                    }
-                    cx.notify();
-                },
-            ))
-            .child(item(
-                "Delete (to trash)".into(),
-                this,
-                |ws, p, window, cx| {
-                    ws.trash_sidebar_path(p, window, cx);
-                },
-            ))
-            .into_any_element()
+            .p(px(space(1.0)));
+        if is_dir {
+            if shift {
+                menu = menu.child(item(
+                    "Open in File Manager".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, _w, cx| {
+                        if let Err(e) = ws.service.open_external(p) {
+                            ws.set_status(e, cx);
+                        }
+                    },
+                ));
+            } else {
+                menu = menu.child(item(
+                    "Open in Files".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, _w, cx| ws.show_dir_in_files(p, cx),
+                ));
+            }
+            menu = menu
+                .child(item(
+                    "New file or directory…".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, window, cx| ws.prompt_create_in(p.clone(), window, cx),
+                ))
+                .child(item(
+                    "Rename…".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, window, cx| ws.prompt_rename(p, window, cx),
+                ))
+                .child(clip_row(path.clone(), this.clone()))
+                .child(item(
+                    "Copy path".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, _w, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            p.display().to_string(),
+                        ));
+                        ws.set_status("Path copied", cx);
+                    },
+                ))
+                .child(item(
+                    "Move to Trash".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, window, cx| ws.trash_sidebar_path(p, window, cx),
+                ));
+        } else {
+            if shift {
+                menu = menu.child(item(
+                    "Open externally".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, _w, cx| {
+                        if let Err(e) = ws.service.open_external(p) {
+                            ws.set_status(e, cx);
+                        }
+                    },
+                ));
+            } else {
+                menu = menu.child(item(
+                    "Open".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, window, cx| {
+                        ws.open_file_replace(p, None, cx);
+                        ws.focus_editor_view(window, cx);
+                    },
+                ));
+            }
+            menu = menu
+                .child(item(
+                    "Open in split below".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, _w, cx| ws.open_in_split(p, false, cx),
+                ))
+                .child(item(
+                    "Open in split right".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, _w, cx| ws.open_in_split(p, true, cx),
+                ))
+                .child(item(
+                    "Open Containing Folder in Files".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, _w, cx| {
+                        let parent = p
+                            .parent()
+                            .map(|d| d.to_path_buf())
+                            .unwrap_or_else(|| p.to_path_buf());
+                        ws.show_dir_in_files(&parent, cx);
+                    },
+                ))
+                .child(item(
+                    "New file or directory…".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, window, cx| {
+                        let parent = p
+                            .parent()
+                            .map(|d| d.to_path_buf())
+                            .unwrap_or_else(|| p.to_path_buf());
+                        ws.prompt_create_in(parent, window, cx);
+                    },
+                ))
+                .child(item(
+                    "Rename…".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, window, cx| ws.prompt_rename(p, window, cx),
+                ))
+                .child(clip_row(parent_of(&path), this.clone()))
+                .child(item(
+                    "Copy path".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, _w, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            p.display().to_string(),
+                        ));
+                        ws.set_status("Path copied", cx);
+                    },
+                ))
+                .child(item(
+                    "Move to Trash".into(),
+                    true,
+                    this.clone(),
+                    |ws, p, window, cx| ws.trash_sidebar_path(p, window, cx),
+                ));
+        }
+        menu.into_any_element()
     }
 }
 
@@ -5848,8 +9892,39 @@ fn adjusted_menu_pos(
     (x, y)
 }
 
+/// Zed copy modifier: Alt on macOS, Ctrl elsewhere.
+fn is_copy_modifier(m: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.alt
+    } else {
+        m.control
+    }
+}
+
 fn canon_or(p: PathBuf) -> PathBuf {
     orgpaper_service::service::canon_path(&p)
+}
+
+/// Lexical absolute path (no symlink resolution): display paths
+/// stay as configured/typed (`~/org` stays `~/org`).
+fn lex_abs(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    };
+    crate::nav::normalize_lexical(&abs)
+}
+
+/// Canonical-parent join for a not-yet-existing rename target.
+fn join_canon(parent: PathBuf, new: &Path) -> PathBuf {
+    if new.is_absolute() {
+        new.to_path_buf()
+    } else {
+        canon_or(parent).join(new)
+    }
 }
 
 fn is_org_path(p: &Path) -> bool {
@@ -6143,12 +10218,7 @@ fn tip(text: &str, t: Theme) -> impl Fn(&mut Window, &mut App) -> AnyView + 'sta
 /// "123" style line-numbers icon: a digit column plus text lines.
 fn line_numbers_icon(t: Theme, active: bool) -> gpui::Div {
     let col = if active { t.accent } else { t.muted };
-    let mut icon = div()
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .w(px(18.0))
-        .py(px(1.0));
+    let mut icon = div().flex().flex_col().gap(px(3.0)).w(px(18.0)).py(px(1.0));
     for _ in 0..3 {
         icon = icon.child(
             div()
@@ -6161,6 +10231,116 @@ fn line_numbers_icon(t: Theme, active: bool) -> gpui::Div {
         );
     }
     icon
+}
+
+#[derive(Clone, Copy)]
+enum TitleAction {
+    Focus,
+    Search,
+    UndoRedo,
+}
+
+/// Titlebar icon/text button (Focus, Search, Undo/Redo). Disabled
+/// buttons are faint with no hover and no pointer cursor. The
+/// Undo/Redo button keeps one fixed box: holding Shift swaps the
+/// glyph to Redo in place (handled by the caller passing the
+/// redo-preview state); a Shift+click performs Redo.
+#[allow(clippy::too_many_arguments)]
+fn titlebar_button(
+    t: Theme,
+    label: String,
+    tip_text: &str,
+    enabled: bool,
+    fixed_w: Option<f32>,
+    action: TitleAction,
+    ws: Entity<WorkspaceView>,
+) -> gpui::Stateful<gpui::Div> {
+    let mut btn = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(26.0))
+        .px(px(space(2.0)))
+        .rounded_sm()
+        .text_size(px(12.0))
+        .text_color(if enabled { t.ink } else { t.faint })
+        .id(format!("titlebar-{label}"))
+        .tooltip(tip(tip_text, t));
+    if let Some(w) = fixed_w {
+        btn = btn.w(px(w)).flex_none();
+    }
+    if enabled {
+        btn = btn
+            .cursor_pointer()
+            .hover(|s| s.bg(t.chip_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                    let shift = ev.modifiers.shift;
+                    ws.update(cx, |ws, cx| match action {
+                        TitleAction::Focus => {
+                            ws.focus_mode = !ws.focus_mode;
+                            cx.notify();
+                        }
+                        TitleAction::Search => ws.open_search_entries(window, cx),
+                        TitleAction::UndoRedo => {
+                            let ed = ws.focused_editor();
+                            let (can_undo, can_redo) = {
+                                let b = &ed.read(cx).buffer;
+                                (b.can_undo(), b.can_redo())
+                            };
+                            if shift && can_redo {
+                                ed.update(cx, |e, ecx| e.do_redo(ecx));
+                            } else if !shift && can_undo {
+                                ed.update(cx, |e, ecx| e.do_undo(ecx));
+                            }
+                        }
+                    });
+                    cx.stop_propagation();
+                },
+            );
+    }
+    btn.child(label)
+}
+
+/// Invisible window-edge resize strip (Linux client decorations):
+/// hands the drag to the compositor via `start_window_resize`.
+#[allow(clippy::too_many_arguments)]
+fn resize_strip(
+    edge: gpui::ResizeEdge,
+    cursor: gpui::CursorStyle,
+    top: Option<f32>,
+    left: Option<f32>,
+    right: Option<f32>,
+    bottom: Option<f32>,
+    w: f32,
+    h: f32,
+) -> gpui::Div {
+    let mut d = div()
+        .absolute()
+        .w(px(w))
+        .h(px(h))
+        .cursor(cursor)
+        .on_mouse_down(
+            MouseButton::Left,
+            move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                window.start_window_resize(edge);
+                cx.stop_propagation();
+            },
+        );
+    if let Some(v) = top {
+        d = d.top(px(v));
+    }
+    if let Some(v) = left {
+        d = d.left(px(v));
+    }
+    if let Some(v) = right {
+        d = d.right(px(v));
+    }
+    if let Some(v) = bottom {
+        d = d.bottom(px(v));
+    }
+    d
 }
 
 #[derive(Clone, Copy)]
@@ -6649,22 +10829,22 @@ where
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.main_window_handle = Some(window.window_handle());
         let t = self.theme;
-        // Window title follows the focused buffer's file name.
-        let window_title = {
+        // Title bar text: "<buffer name> — Org Paper" (middle-truncated
+        // to the available width; the OS window title stays full).
+        let buffer_name = {
             let ed = self.focused_editor();
-            match ed.read(cx).buffer.path.clone() {
-                Some(p) => p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Org Paper".to_string()),
-                None => "Org Paper".to_string(),
-            }
+            ed.read(cx).buffer.display_name()
         };
+        let window_title = format!("{buffer_name} — Org Paper");
         if window_title != self.last_window_title {
             window.set_window_title(&window_title);
             self.last_window_title = window_title.clone();
         }
+        let viewport_w = f32::from(window.viewport_size().width);
+        let title_max_chars = ((viewport_w - 2.0 * 150.0 - 32.0) / 7.5).clamp(24.0, 90.0) as usize;
+        let drawn_title = crate::nav::middle_truncate_title(&buffer_name, title_max_chars);
         let viewport = window.viewport_size();
         let this = cx.entity();
         let traffic_ws = this.clone();
@@ -6676,8 +10856,72 @@ impl Render for WorkspaceView {
         // The leading box matches the trailing width so the title
         // stays truly centered on Linux.
         let on_linux = cfg!(target_os = "linux");
+        // Focus / Search / Undo-Redo live in the title bar. Their side
+        // follows the OS window-control position: right on macOS,
+        // left on Linux. Both header side boxes share one width so
+        // the centered title stays centered. Undo swaps to Redo
+        // while Shift is held (fixed box, no animation).
+        let (can_undo, can_redo) = {
+            let b = &self.focused_editor().read(cx).buffer;
+            (b.can_undo(), b.can_redo())
+        };
+        let redo_preview = self.titlebar_shift;
+        let undo_enabled = if redo_preview { can_redo } else { can_undo };
+        let titlebar_actions = |ws_ent: Entity<WorkspaceView>| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(titlebar_button(
+                    t,
+                    if self.focus_mode {
+                        "Unfocus".into()
+                    } else {
+                        "Focus".into()
+                    },
+                    "Toggle focus mode (C-c C-f)",
+                    true,
+                    None,
+                    TitleAction::Focus,
+                    ws_ent.clone(),
+                ))
+                .child(titlebar_button(
+                    t,
+                    "⌕".into(),
+                    "Search entries",
+                    true,
+                    Some(28.0),
+                    TitleAction::Search,
+                    ws_ent.clone(),
+                ))
+                .child(titlebar_button(
+                    t,
+                    if redo_preview {
+                        "↪".into()
+                    } else {
+                        "↩".into()
+                    },
+                    if redo_preview {
+                        "Redo"
+                    } else {
+                        "Undo (hold Shift for Redo)"
+                    },
+                    undo_enabled,
+                    Some(28.0),
+                    TitleAction::UndoRedo,
+                    ws_ent,
+                ))
+        };
         let header_leading: gpui::Div = if on_linux {
-            div().w(px(112.0)).flex_none()
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .pl(px(8.0))
+                .w(px(150.0))
+                .flex_none()
+                .child(titlebar_actions(traffic_ws.clone()))
         } else {
             div()
                 .flex()
@@ -6685,11 +10929,32 @@ impl Render for WorkspaceView {
                 .items_center()
                 .gap(px(8.0))
                 .pl(px(16.0))
-                .w(px(80.0))
+                .w(px(150.0))
                 .flex_none()
-                .child(traffic_light(t, TrafficKind::Close, t.error, "×", "traffic-close", traffic_ws.clone()))
-                .child(traffic_light(t, TrafficKind::Minimize, t.accent, "−", "traffic-min", traffic_ws.clone()))
-                .child(traffic_light(t, TrafficKind::Zoom, t.todo_done, "+", "traffic-zoom", traffic_ws.clone()))
+                .child(traffic_light(
+                    t,
+                    TrafficKind::Close,
+                    t.error,
+                    "×",
+                    "traffic-close",
+                    traffic_ws.clone(),
+                ))
+                .child(traffic_light(
+                    t,
+                    TrafficKind::Minimize,
+                    t.accent,
+                    "−",
+                    "traffic-min",
+                    traffic_ws.clone(),
+                ))
+                .child(traffic_light(
+                    t,
+                    TrafficKind::Zoom,
+                    t.todo_done,
+                    "+",
+                    "traffic-zoom",
+                    traffic_ws.clone(),
+                ))
         };
         let header_trailing: gpui::Div = if on_linux {
             let maximized = window.is_maximized();
@@ -6700,13 +10965,39 @@ impl Render for WorkspaceView {
                 .justify_end()
                 .gap(px(6.0))
                 .pr(px(8.0))
-                .w(px(112.0))
+                .w(px(150.0))
                 .flex_none()
-                .child(header_window_button(t, TrafficKind::Minimize, maximized, "win-min", traffic_ws.clone()))
-                .child(header_window_button(t, TrafficKind::Zoom, maximized, "win-zoom", traffic_ws.clone()))
-                .child(header_window_button(t, TrafficKind::Close, maximized, "win-close", traffic_ws.clone()))
+                .child(header_window_button(
+                    t,
+                    TrafficKind::Minimize,
+                    maximized,
+                    "win-min",
+                    traffic_ws.clone(),
+                ))
+                .child(header_window_button(
+                    t,
+                    TrafficKind::Zoom,
+                    maximized,
+                    "win-zoom",
+                    traffic_ws.clone(),
+                ))
+                .child(header_window_button(
+                    t,
+                    TrafficKind::Close,
+                    maximized,
+                    "win-close",
+                    traffic_ws.clone(),
+                ))
         } else {
-            div().w(px(80.0))
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .pr(px(8.0))
+                .w(px(150.0))
+                .flex_none()
+                .child(titlebar_actions(traffic_ws.clone()))
         };
 
         // Edge strips (click to toggle the same panel). The grip is
@@ -6811,18 +11102,7 @@ impl Render for WorkspaceView {
         let mut main_col = div().flex().flex_col().flex_1().min_w(px(0.0)).relative();
         main_col = main_col.child(self.render_panes(cx));
         if self.agenda_open && !self.focus_mode {
-            // Drag handle on top of the agenda panel.
-            let this2 = cx.entity();
-            let handle = div().h(px(6.0)).cursor_ns_resize().on_mouse_down(
-                MouseButton::Left,
-                move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
-                    this2.update(cx, |ws, cx| {
-                        ws.drag = Some(DragKind::Agenda);
-                        cx.notify();
-                    });
-                },
-            );
-            main_col = main_col.child(handle).child(self.render_agenda(cx));
+            main_col = main_col.child(self.render_agenda(cx));
         }
         let mut middle = div().flex().flex_row().flex_1().min_h(px(0.0));
         if !self.focus_mode {
@@ -6853,12 +11133,14 @@ impl Render for WorkspaceView {
             .font_family(crate::theme::UI_FONT)
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_down(
                 MouseButton::Left,
                 move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                     this.update(cx, |ws, cx| {
                         ws.context_menu = None;
                         ws.editor_menu = None;
+                        ws.close_context_popup(cx);
                         cx.notify();
                     });
                 },
@@ -6878,6 +11160,13 @@ impl Render for WorkspaceView {
                         |ev: &MouseDownEvent, window: &mut Window, _cx: &mut App| {
                             if ev.click_count >= 2 {
                                 window.zoom_window();
+                            } else if cfg!(target_os = "linux") {
+                                // Linux/Wayland: GPUI Drag areas alone do
+                                // not move the window — hand the gesture
+                                // to the compositor. Interactive titlebar
+                                // buttons stop propagation, so they never
+                                // start a move.
+                                window.start_window_move();
                             }
                         },
                     )
@@ -6894,7 +11183,7 @@ impl Render for WorkspaceView {
                                 FontWeight::NORMAL
                             })
                             .text_size(px(13.0))
-                            .child(window_title.clone()),
+                            .child(drawn_title.clone()),
                     )
                     .child(header_trailing),
             )
@@ -6907,10 +11196,97 @@ impl Render for WorkspaceView {
             })
             .child(self.render_echo_area(cx))
             .child(self.minibuffer.clone())
-            .child(self.render_which_key());
+            .child(self.render_which_key())
+            .child(self.render_confirm_help())
+            .children(if cfg!(target_os = "linux") {
+                use gpui::CursorStyle as CS;
+                use gpui::ResizeEdge as E;
+                vec![
+                    resize_strip(
+                        E::Left,
+                        CS::ResizeLeftRight,
+                        Some(0.0),
+                        Some(0.0),
+                        None,
+                        None,
+                        6.0,
+                        f32::from(viewport.height),
+                    ),
+                    resize_strip(
+                        E::Right,
+                        CS::ResizeLeftRight,
+                        Some(0.0),
+                        None,
+                        Some(0.0),
+                        None,
+                        6.0,
+                        f32::from(viewport.height),
+                    ),
+                    resize_strip(
+                        E::Top,
+                        CS::ResizeUpDown,
+                        Some(0.0),
+                        Some(0.0),
+                        None,
+                        None,
+                        f32::from(viewport.width),
+                        6.0,
+                    ),
+                    resize_strip(
+                        E::Bottom,
+                        CS::ResizeUpDown,
+                        None,
+                        Some(0.0),
+                        None,
+                        Some(0.0),
+                        f32::from(viewport.width),
+                        6.0,
+                    ),
+                    resize_strip(
+                        E::TopLeft,
+                        CS::ResizeUpLeftDownRight,
+                        Some(0.0),
+                        Some(0.0),
+                        None,
+                        None,
+                        12.0,
+                        12.0,
+                    ),
+                    resize_strip(
+                        E::TopRight,
+                        CS::ResizeUpRightDownLeft,
+                        Some(0.0),
+                        None,
+                        Some(0.0),
+                        None,
+                        12.0,
+                        12.0,
+                    ),
+                    resize_strip(
+                        E::BottomLeft,
+                        CS::ResizeUpRightDownLeft,
+                        None,
+                        Some(0.0),
+                        None,
+                        Some(0.0),
+                        12.0,
+                        12.0,
+                    ),
+                    resize_strip(
+                        E::BottomRight,
+                        CS::ResizeUpLeftDownRight,
+                        None,
+                        None,
+                        Some(0.0),
+                        Some(0.0),
+                        12.0,
+                        12.0,
+                    ),
+                ]
+            } else {
+                Vec::new()
+            });
 
         root
     }
 }
-
-

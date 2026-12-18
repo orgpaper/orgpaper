@@ -3,6 +3,7 @@ mod decorations;
 mod editor;
 mod keymap;
 mod minibuffer;
+mod nav;
 mod theme;
 mod workspace;
 
@@ -56,14 +57,16 @@ fn main() {
             None,
         );
         #[cfg(target_os = "linux")]
-        let (titlebar, window_decorations) =
-            (None, Some(gpui::WindowDecorations::Client));
+        let (titlebar, window_decorations) = (None, Some(gpui::WindowDecorations::Client));
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let (titlebar, window_decorations) = (Some(gpui::TitlebarOptions {
-            title: Some(gpui::SharedString::from("Org Paper")),
-            appears_transparent: true,
-            traffic_light_position: Some(gpui::point(px(-100.0), px(-100.0))),
-        }), None);
+        let (titlebar, window_decorations) = (
+            Some(gpui::TitlebarOptions {
+                title: Some(gpui::SharedString::from("Org Paper")),
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(px(-100.0), px(-100.0))),
+            }),
+            None,
+        );
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -72,7 +75,11 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let ws = cx.new(|cx| WorkspaceView::new(service2.clone(), cx));
+                // File-association / argv launch: `orgpaper <path>`
+                // seeds the first buffer and the Files root.
+                let initial = std::env::args().nth(1).map(std::path::PathBuf::from);
+                let ws =
+                    cx.new(|cx| WorkspaceView::new_with_initial(service2.clone(), initial, cx));
                 WorkspaceView::install_interceptor(ws.downgrade(), cx);
                 let dark = matches!(
                     window.appearance(),

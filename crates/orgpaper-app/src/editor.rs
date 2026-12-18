@@ -14,19 +14,19 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AsyncApp, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, WeakEntity, Window, actions, div, fill, point, px, size,
+    App, AsyncApp, Bounds, ClipboardItem, Context, DragMoveEvent, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Style, Styled, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, div, fill, point, px, size,
 };
+use orgcst::{AstNode as OrgAstNode, Document};
 use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::Date;
 use orgpaper_core::model::Priority;
 use orgpaper_core::spell::Misspelling;
 use orgpaper_service::OrgService;
-use orgcst::{AstNode as OrgAstNode, Document};
 use unicode_width::UnicodeWidthStr;
 
 use crate::buffer::{Buffer, Group, next_grapheme_boundary, prev_grapheme_boundary};
@@ -93,6 +93,9 @@ pub fn bind_editor_keys(cx: &mut App) {
 const PAGE_PAD_X: f32 = 20.0;
 const PAGE_PAD_TOP: f32 = 28.0;
 const PAGE_MAX_WIDTH: f32 = 780.0;
+/// Fringe width reserved left of the text column for fold
+/// indicators. Always reserved, so toggling never shifts text.
+const FRINGE_W: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableMode {
@@ -365,11 +368,14 @@ fn cookie_segments(text: &str) -> Vec<(String, bool)> {
     let mut rest = text;
     while let Some(lt) = rest.find('<') {
         let after = &rest[lt..];
-        let valid = after.find('>').map(|gt| {
-            let tok = &after[..=gt];
-            let c = parse_cookie_segment(tok);
-            c.align.is_some() || c.width.is_some()
-        }).unwrap_or(false);
+        let valid = after
+            .find('>')
+            .map(|gt| {
+                let tok = &after[..=gt];
+                let c = parse_cookie_segment(tok);
+                c.align.is_some() || c.width.is_some()
+            })
+            .unwrap_or(false);
         if valid {
             let gt = after.find('>').unwrap();
             if lt > 0 {
@@ -466,6 +472,8 @@ enum LayoutEntry {
         src_line_start: usize,
         src_line_end: usize,
         bounds_h: f32,
+        disp_w: f32,
+        disp_h: f32,
         path: PathBuf,
     },
 }
@@ -517,6 +525,16 @@ struct HitWidget {
     kind: WidgetKind,
 }
 
+struct FoldHit {
+    /// Content coordinates (x relative to the text column, so the
+    /// fringe sits at negative x).
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    key: usize,
+}
+
 struct CellHit {
     table_start: usize,
     addr_row: usize,
@@ -536,10 +554,15 @@ struct LayoutCache {
     /// Width reserved left of the text column for line numbers
     /// (0 when line numbers are off).
     gutter_w: f32,
+    /// Line-number strip width inside `gutter_w` (0 when off);
+    /// the remainder of the gutter is the always-on fringe strip
+    /// that sits BEFORE the numbers.
+    numbers_w: f32,
     entries: Vec<LayoutEntry>,
     y_tops: Vec<f32>,
     widgets: Vec<HitWidget>,
     cells: Vec<CellHit>,
+    fold_hits: Vec<FoldHit>,
 }
 
 pub struct EditorView {
@@ -595,6 +618,8 @@ pub struct EditorView {
     search_highlight: Option<(String, Option<(usize, usize)>)>,
     /// Show absolute line numbers in the left gutter.
     pub line_numbers: bool,
+    /// Last external-drag position (on_drop carries no position).
+    drag_pos: Option<Point<Pixels>>,
 }
 
 impl EditorView {
@@ -635,6 +660,7 @@ impl EditorView {
             goggles: Vec::new(),
             goggle_armed: false,
             line_numbers: false,
+            drag_pos: None,
             search_highlight: None,
             last_caret: usize::MAX,
             last_sel: (usize::MAX, usize::MAX),
@@ -744,9 +770,7 @@ impl EditorView {
                 let Some(outline) = task.as_outline() else {
                     continue;
                 };
-                let hs = u32::from(
-                    orgcst::AstNode::range(&outline.heading()).start(),
-                ) as usize;
+                let hs = u32::from(orgcst::AstNode::range(&outline.heading()).start()) as usize;
                 let vis = task.property_drawer().and_then(|pd| {
                     pd.properties()
                         .find(|p| p.key_eq("VISIBILITY"))
@@ -759,9 +783,8 @@ impl EditorView {
                     }
                     Some("children") => {
                         for child in outline.children() {
-                            let cs = u32::from(
-                                orgcst::AstNode::range(&child.heading()).start(),
-                            ) as usize;
+                            let cs = u32::from(orgcst::AstNode::range(&child.heading()).start())
+                                as usize;
                             self.folds.insert(cs);
                         }
                     }
@@ -871,9 +894,12 @@ impl EditorView {
     /// Current pane size in px (from the last layout), for split
     /// size limits in the workspace.
     pub fn pane_size(&self) -> Option<(f32, f32)> {
-        self.last_layout
-            .as_ref()
-            .map(|c| (f32::from(c.bounds.right() - c.bounds.left()), f32::from(c.bounds.bottom() - c.bounds.top())))
+        self.last_layout.as_ref().map(|c| {
+            (
+                f32::from(c.bounds.right() - c.bounds.left()),
+                f32::from(c.bounds.bottom() - c.bounds.top()),
+            )
+        })
     }
 
     /// (Re)start the typing quiet period: the word under the caret
@@ -997,6 +1023,21 @@ impl EditorView {
         let hash = self
             .service
             .write_file(&path, &self.buffer.text.clone(), self.buffer.saved_hash)
+            .map_err(|e| e.to_string())?;
+        self.buffer.mark_saved(hash);
+        Ok(Some(hash))
+    }
+
+    /// Save ignoring the visited-hash check (user confirmed
+    /// overwriting a file that changed on disk — see workspace).
+    /// Emacs-lock and IO errors still refuse the write.
+    pub fn save_force(&mut self) -> Result<Option<u64>, String> {
+        let Some(path) = self.buffer.path.clone() else {
+            return Ok(None);
+        };
+        let hash = self
+            .service
+            .write_file(&path, &self.buffer.text.clone(), None)
             .map_err(|e| e.to_string())?;
         self.buffer.mark_saved(hash);
         Ok(Some(hash))
@@ -1211,10 +1252,10 @@ impl EditorView {
         }
     }
 
-    pub fn toggle_fold_at_caret(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_fold_at_caret(&mut self, cx: &mut Context<Self>) -> bool {
         self.ensure_decorations();
         let Some(dec) = self.decorations.clone() else {
-            return;
+            return false;
         };
         let caret = self.buffer.cursor();
         // Foldable whose header line contains the caret: subtree folds are
@@ -1233,15 +1274,246 @@ impl EditorView {
                 break;
             }
         }
-        if let Some(key) = candidate {
-            if self.folds.contains(&key) {
-                self.folds.remove(&key);
-            } else {
-                self.folds.insert(key);
+        match candidate {
+            Some(key) => {
+                self.toggle_fold_key(key, cx);
+                true
             }
-            self.shape_cache.clear();
-            cx.notify();
+            None => false,
         }
+    }
+
+    /// Toggle one fold by key (fringe click, org-cycle).
+    pub fn toggle_fold_key(&mut self, key: usize, cx: &mut Context<Self>) {
+        if self.folds.contains(&key) {
+            self.folds.remove(&key);
+        } else {
+            self.folds.insert(key);
+        }
+        self.shape_cache.clear();
+        cx.notify();
+    }
+
+    /// org-cycle: TAB on a foldable header toggles it; elsewhere the
+    /// innermost fold containing the caret toggles.
+    pub fn org_cycle(&mut self, cx: &mut Context<Self>) {
+        if self.toggle_fold_at_caret(cx) {
+            return;
+        }
+        self.ensure_decorations();
+        let Some(dec) = self.decorations.clone() else {
+            return;
+        };
+        let caret = self.buffer.cursor();
+        let mut best: Option<usize> = None;
+        for f in &dec.folds {
+            if caret >= f.start && caret < f.end {
+                if best.map(|b| f.start >= b).unwrap_or(true) {
+                    best = Some(f.key);
+                }
+            }
+        }
+        if let Some(key) = best {
+            self.toggle_fold_key(key, cx);
+        }
+    }
+
+    /// Org link range + raw target at the caret, if any.
+    /// Returns (start, end, target-as-written before any description).
+    pub fn link_at_caret(&mut self) -> Option<(usize, usize, String)> {
+        self.ensure_decorations();
+        let doc = self.document.as_ref()?;
+        let caret = self.buffer.cursor();
+        for link in doc.links() {
+            let r = link.range();
+            let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
+            if caret >= s && caret <= e && e <= self.buffer.text.len() {
+                let raw = &self.buffer.text[s..e];
+                let inner = raw
+                    .strip_prefix("[[")
+                    .and_then(|r| r.strip_suffix("]]"))
+                    .unwrap_or(raw);
+                let target = inner.split("][").next().unwrap_or(inner).to_string();
+                return Some((s, e, target));
+            }
+        }
+        None
+    }
+
+    fn entry_at_caret_entry(&self) -> Option<orgpaper_core::model::Entry> {
+        let path = self
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
+        let entries = orgpaper_core::model::parse_entries(&self.buffer.text, &path, &self.core_cfg);
+        let caret = self.buffer.cursor();
+        entries
+            .into_iter()
+            .rev()
+            .find(|e| e.start <= caret && caret < e.subtree_end.max(e.start + 1))
+            .or_else(|| {
+                // Caret exactly at subtree_end (last line without newline).
+                let path2 = self
+                    .buffer
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
+                orgpaper_core::model::parse_entries(&self.buffer.text, &path2, &self.core_cfg)
+                    .into_iter()
+                    .rev()
+                    .find(|e| e.start <= caret)
+            })
+    }
+
+    /// Insert an empty heading above the heading at the caret.
+    pub fn insert_heading_above(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.entry_at_caret_entry() else {
+            return;
+        };
+        // Only when the caret is on the heading line itself.
+        let caret = self.buffer.cursor();
+        if caret > entry.heading_end {
+            return;
+        }
+        let stars = "*".repeat(entry.level.max(1));
+        let insert = format!("{stars} \n");
+        self.buffer
+            .replace_range(entry.start, entry.start, &insert, Group::New);
+        self.buffer.collapse(entry.start + stars.len() + 1);
+        self.after_text_change(cx);
+    }
+
+    /// Insert a subheading right after the heading line at the caret.
+    pub fn insert_subheading_at_caret(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.entry_at_caret_entry() else {
+            return;
+        };
+        let caret = self.buffer.cursor();
+        if caret > entry.heading_end {
+            return;
+        }
+        let stars = "*".repeat(entry.level + 1);
+        let at = entry.heading_end.min(self.buffer.text.len());
+        let insert = format!("\n{stars} ");
+        self.buffer.replace_range(at, at, &insert, Group::New);
+        self.buffer.collapse(at + 1 + stars.len() + 1);
+        self.after_text_change(cx);
+    }
+
+    fn apply_subtree_text(
+        &mut self,
+        entry_start: usize,
+        entry_end: usize,
+        new_sub: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut full = String::with_capacity(
+            self.buffer.text.len() + new_sub.len().saturating_sub(entry_end - entry_start),
+        );
+        full.push_str(&self.buffer.text[..entry_start]);
+        full.push_str(&new_sub);
+        full.push_str(&self.buffer.text[entry_end..]);
+        let edited = orgpaper_core::ops::Edited::from_texts(&self.buffer.text.clone(), full);
+        self.apply_edited(edited, cx);
+    }
+
+    /// org-promote-subtree (delta=-1) / org-demote-subtree (+1):
+    /// relevels the whole subtree at point, like Emacs.
+    pub fn promote_demote_subtree(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(entry) = self.entry_at_caret_entry() else {
+            return;
+        };
+        let new_level = entry.level as i32 + delta;
+        if new_level < 1 {
+            return;
+        }
+        let subtree = self.buffer.text[entry.start..entry.subtree_end].to_string();
+        match orgpaper_core::ops::relevel_text(&subtree, &self.core_cfg, new_level as usize) {
+            Ok(new_sub) => {
+                let (s, e) = (entry.start, entry.subtree_end);
+                self.apply_subtree_text(s, e, new_sub, cx);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// org-move-subtree-up / -down: swap with the previous/next
+    /// sibling heading of the same level (whole subtrees move).
+    pub fn move_subtree(&mut self, down: bool, cx: &mut Context<Self>) {
+        let path = self
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
+        let entries = orgpaper_core::model::parse_entries(&self.buffer.text, &path, &self.core_cfg);
+        let caret = self.buffer.cursor();
+        let Some(idx) = entries
+            .iter()
+            .position(|e| e.start <= caret && caret < e.subtree_end.max(e.start + 1))
+            .or_else(|| entries.iter().rposition(|e| e.start <= caret))
+        else {
+            return;
+        };
+        let entry = &entries[idx];
+        let level = entry.level;
+        let other_idx = if down {
+            entries[idx + 1..]
+                .iter()
+                .position(|e| e.level == level)
+                .map(|i| idx + 1 + i)
+        } else {
+            entries[..idx].iter().rposition(|e| e.level == level)
+        };
+        let Some(other_idx) = other_idx else {
+            return; // first/last sibling: Emacs errors; we stay put.
+        };
+        let (a, b) = if down {
+            (entries[idx].clone(), entries[other_idx].clone())
+        } else {
+            (entries[other_idx].clone(), entries[idx].clone())
+        };
+        // a = earlier sibling, b = later sibling; swap spans.
+        let text = &self.buffer.text;
+        let mut full = String::new();
+        full.push_str(&text[..a.start]);
+        full.push_str(&text[b.start..b.subtree_end]);
+        full.push_str(&text[a.subtree_end..b.start]);
+        full.push_str(&text[a.start..a.subtree_end]);
+        full.push_str(&text[b.subtree_end..]);
+        let edited = orgpaper_core::ops::Edited::from_texts(text, full);
+        // Keep the caret inside the moved subtree (shift by span delta).
+        let caret = self.buffer.cursor();
+        let (s, e) = (entry.start, entry.subtree_end);
+        let new_caret = if down {
+            let other = &entries[other_idx];
+            caret + (other.subtree_end - other.start)
+        } else {
+            let other = &entries[other_idx];
+            caret.saturating_sub(other.subtree_end - other.start)
+        };
+        let _ = (s, e);
+        self.apply_edited(edited, cx);
+        self.buffer.collapse(new_caret.min(self.buffer.text.len()));
+        self.shape_cache.clear();
+        cx.notify();
+    }
+
+    /// org-footnote-new (simple form): insert `[fn:1]` at point and
+    /// its definition at the end of the buffer, caret in the definition.
+    pub fn insert_footnote(&mut self, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
+        self.buffer
+            .replace_range(caret, caret, "[fn:1] ", Group::New);
+        let mut tail = String::new();
+        if !self.buffer.text.ends_with('\n') {
+            tail.push('\n');
+        }
+        tail.push_str("\n[fn:1] ");
+        let at = self.buffer.text.len();
+        self.buffer.replace_range(at, at, &tail, Group::New);
+        self.buffer.collapse(self.buffer.text.len());
+        self.after_text_change(cx);
     }
 
     // -- movement ---------------------------------------------------------------
@@ -1707,7 +1979,9 @@ impl EditorView {
         let rel_x = f32::from(pos.x - cache.bounds.left()) - cache.content_x;
         let rel_y = f32::from(pos.y - cache.bounds.top()) + self.scroll_y;
         for (ei, entry) in cache.entries.iter().enumerate() {
-            let LayoutEntry::Table(tv) = entry else { continue };
+            let LayoutEntry::Table(tv) = entry else {
+                continue;
+            };
             let top = cache.y_tops[ei];
             let w: f32 = tv.col_widths.iter().sum();
             let paint_h: f32 = tv.row_heights.iter().sum();
@@ -2597,7 +2871,10 @@ impl EditorView {
 
     // -- table navigation ---------------------------------------------------------
 
-    pub fn table_grid_pub(&self, table_start: usize) -> Option<Rc<orgpaper_core::table::TableGrid>> {
+    pub fn table_grid_pub(
+        &self,
+        table_start: usize,
+    ) -> Option<Rc<orgpaper_core::table::TableGrid>> {
         self.table_grid(table_start)
     }
 
@@ -2874,6 +3151,18 @@ impl EditorView {
         Some(self.buffer.text.len())
     }
 
+    fn fold_at(&self, pos: Point<Pixels>) -> Option<usize> {
+        let cache = self.last_layout.as_ref()?;
+        let cx_rel = f32::from(pos.x) - f32::from(cache.bounds.left()) - cache.content_x;
+        let cy = f32::from(pos.y) - f32::from(cache.bounds.top()) + self.scroll_y;
+        for f in &cache.fold_hits {
+            if cx_rel >= f.x && cx_rel < f.x + f.w && cy >= f.y && cy < f.y + f.h {
+                return Some(f.key);
+            }
+        }
+        None
+    }
+
     fn widget_at(&self, pos: Point<Pixels>) -> Option<WidgetKind> {
         let cache = self.last_layout.as_ref()?;
         let cx_rel = f32::from(pos.x) - f32::from(cache.bounds.left()) - cache.content_x;
@@ -2913,6 +3202,10 @@ impl EditorView {
         window.request_virtual_keyboard();
         if !ev.modifiers.shift {
             self.mark_mode = false;
+        }
+        if let Some(key) = self.fold_at(ev.position) {
+            self.toggle_fold_key(key, cx);
+            return;
         }
         if let Some(widget) = self.widget_at(ev.position) {
             self.widget_action(&widget, ev.modifiers.shift, cx);
@@ -3016,12 +3309,79 @@ impl EditorView {
         cx.notify();
     }
 
+    fn on_external_drag_move(
+        &mut self,
+        ev: &DragMoveEvent<ExternalPaths>,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let first = self.drag_pos.is_none();
+        self.drag_pos = Some(ev.event.position);
+        if first {
+            // Leaving the Files sidebar area: clear its drop
+            // highlight/hint (deferred like the context menu).
+            if let Some(target) = self.context_menu_target.clone() {
+                cx.defer(move |cx| {
+                    let _ = target.update(cx, |ws, cx| ws.clear_drag_state(cx));
+                });
+            }
+        }
+    }
+
+    fn on_external_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.context_menu_target.clone() {
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |ws, cx| ws.clear_drag_state(cx));
+            });
+        }
+        let pos = self
+            .drag_pos
+            .take()
+            .unwrap_or_else(|| window.mouse_position());
+        self.insert_dropped_links(paths.paths(), pos, window, cx);
+    }
+
+    /// Insert Org links for externally dropped files at `pos`.
+    /// Directories are ignored; an existing selection is NOT
+    /// replaced (the caret collapses to the drop point first).
+    pub fn insert_dropped_links(
+        &mut self,
+        paths: &[PathBuf],
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files: Vec<&PathBuf> = paths.iter().filter(|p| !p.is_dir()).collect();
+        if files.is_empty() {
+            return;
+        }
+        let Some(off) = self.offset_for_point(pos, window) else {
+            return;
+        };
+        self.buffer.collapse(off);
+        let source = self.buffer.path.clone();
+        let links: Vec<String> = files
+            .iter()
+            .map(|f| crate::nav::org_link_for_file(source.as_deref(), f))
+            .collect();
+        let text = links.join("\n");
+        self.buffer.replace_range(off, off, &text, Group::New);
+        self.buffer.collapse(off + text.len());
+        self.after_text_change(cx);
+    }
+
     fn on_mouse_down_right(
         &mut self,
         ev: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let shift = ev.modifiers.shift;
         window.focus(&self.focus_handle, cx);
         if let Some(off) = self.offset_for_point(ev.position, window) {
             let (a, b) = self.buffer.selection_range();
@@ -3035,9 +3395,10 @@ impl EditorView {
             // Deferred: we are inside this editor's own update (listener);
             // GPUI panics on read/update of another entity that reads us
             // back reentrantly. Run after the current effect cycle.
+            let parent_bounds = window.bounds();
             cx.defer(move |cx| {
                 let _ = target.update(cx, |ws, cx| {
-                    ws.open_editor_context_menu(pos, buffer_id, cx);
+                    ws.open_editor_context_menu(pos, buffer_id, shift, parent_bounds, cx);
                 });
             });
         }
@@ -3056,7 +3417,11 @@ impl EditorView {
         self.on_paste(&EditorPaste, window, cx);
     }
 
-    pub fn apply_core_edited(&mut self, edited: orgpaper_core::ops::Edited, cx: &mut Context<Self>) {
+    pub fn apply_core_edited(
+        &mut self,
+        edited: orgpaper_core::ops::Edited,
+        cx: &mut Context<Self>,
+    ) {
         self.apply_edited(edited, cx);
     }
 
@@ -3475,7 +3840,8 @@ impl EditorView {
                     | RunStyle::MonoNumber
                     | RunStyle::MonoKeyword
                     | RunStyle::Code
-            ) || matches!(block, BlockClass::SrcBody | BlockClass::DrawerBody);
+            )
+            || matches!(block, BlockClass::SrcBody | BlockClass::DrawerBody);
         let base_font = if mono {
             mono_font(FontWeight::NORMAL)
         } else {
@@ -3857,10 +4223,7 @@ impl EditorView {
                 continue;
             }
             for (ci, cell) in row.cells.iter().enumerate() {
-                if ci < cols
-                    && cookies[ci].align.is_none()
-                    && cookies[ci].width.is_none()
-                {
+                if ci < cols && cookies[ci].align.is_none() && cookies[ci].width.is_none() {
                     if let Some(tok) = find_cookie_token(cell) {
                         cookies[ci] = parse_cookie_segment(&tok);
                     }
@@ -3918,9 +4281,7 @@ impl EditorView {
             let mut w = 8.0f32;
             for row in &grid.rows {
                 if let Some(cell) = row.cells.get(c) {
-                    w = w.max(
-                        UnicodeWidthStr::width(strip_cookie_tokens(cell).as_str()) as f32,
-                    );
+                    w = w.max(UnicodeWidthStr::width(strip_cookie_tokens(cell).as_str()) as f32);
                 }
             }
             desired[c] = (w * CHAR_W + 16.0).max(48.0);
@@ -3936,8 +4297,7 @@ impl EditorView {
                     let mut lines = 1usize;
                     for (ci, cell) in row.cells.iter().enumerate() {
                         if let Some(n) = cookies.get(ci).and_then(|k| k.width) {
-                            lines =
-                                lines.max(wrap_cell_text(&strip_cookie_tokens(cell), n).len());
+                            lines = lines.max(wrap_cell_text(&strip_cookie_tokens(cell), n).len());
                         }
                     }
                     (lines as f32 * 19.0 + 11.0).max(30.0)
@@ -4405,7 +4765,11 @@ fn fill_tokens(text: &str) -> Vec<String> {
         } else if rest.starts_with('<') {
             rest.find('>').map(|j| i + j + 1).unwrap_or(text.len())
         } else if rest.starts_with('[')
-            && rest[1..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && rest[1..]
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
         {
             rest.find(']').map(|j| i + j + 1).unwrap_or(text.len())
         } else {
@@ -4509,9 +4873,7 @@ pub fn word_range_at(text: &str, offset: usize) -> (usize, usize) {
     let mut j = idx;
     while j < chars.len() {
         let (pos, c) = chars[j];
-        if is_word(c)
-            || (c == '\'' && j + 1 < chars.len() && is_word(chars[j + 1].1) && j > idx)
-        {
+        if is_word(c) || (c == '\'' && j + 1 < chars.len() && is_word(chars[j + 1].1) && j > idx) {
             end = pos + c.len_utf8();
             j += 1;
         } else {
@@ -4611,10 +4973,10 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> EditorPrepaint {
-        let (cache, scroll) = self.view.update(cx, |view, _cx| {
+        let (cache, scroll) = self.view.update(cx, |view, ecx| {
             view.ensure_decorations();
             let scroll = view.scroll_y;
-            let cache = build_layout(view, bounds, window);
+            let cache = build_layout(view, bounds, window, ecx);
             (cache, scroll)
         });
         let _ = scroll;
@@ -4649,19 +5011,23 @@ fn build_layout(
     view: &mut EditorView,
     bounds: Bounds<Pixels>,
     window: &mut Window,
+    cx: &mut App,
 ) -> Rc<LayoutCache> {
     let dec = view.decorations.clone().expect("decorations ensured");
     let bw = f32::from(bounds.right() - bounds.left());
     let bh = f32::from(bounds.bottom() - bounds.top());
     // Line-number gutter: width grows with the digit count; the
     // text column shifts right (and narrows) to make room.
-    let gutter_w = if view.line_numbers {
+    let numbers_w = if view.line_numbers {
         let digits = dec.lines.len().max(1).to_string().len() as f32;
         digits * 8.0 + 20.0
     } else {
         0.0
     };
-    let content_w = (bw - PAGE_PAD_X * 2.0 - gutter_w).min(PAGE_MAX_WIDTH).max(120.0);
+    let gutter_w = FRINGE_W + numbers_w;
+    let content_w = (bw - PAGE_PAD_X * 2.0 - gutter_w)
+        .min(PAGE_MAX_WIDTH)
+        .max(120.0);
     let content_x = (bw - content_w - gutter_w) / 2.0 + gutter_w;
     let caret_in_table = view
         .table_nav
@@ -4673,6 +5039,7 @@ fn build_layout(
     let mut y_tops: Vec<f32> = Vec::new();
     let mut widgets: Vec<HitWidget> = Vec::new();
     let mut cells: Vec<CellHit> = Vec::new();
+    let mut fold_hits: Vec<FoldHit> = Vec::new();
     let mut y = PAGE_PAD_TOP;
 
     let mut idx = 0usize;
@@ -4750,20 +5117,32 @@ fn build_layout(
             }
         }
 
-        // Standalone image line.
-        if matches!(line.block, BlockClass::Body) {
-            if let Some(path) = view.image_line_path(line) {
-                let (_image, h) = load_image_sized(window, &path, content_w);
-                y_tops.push(y);
-                entries.push(LayoutEntry::Image {
-                    src_line_start: line.src_start,
-                    src_line_end: line.src_end,
-                    bounds_h: h,
-                    path,
-                });
-                y += h + 12.0;
-                idx += 1;
-                continue;
+        // Standalone image line. When the caret/selection touches
+        // the line, fall through to the raw text line so the Org
+        // link stays editable (13.3). Unloadable images likewise
+        // render as the plain link text — no grey placeholder (13.2).
+        if matches!(line.block, BlockClass::Body) && !view.source_mode {
+            let caret = view.buffer.cursor();
+            let (sel_a, sel_b) = view.buffer.selection_range();
+            let touched = (caret >= line.src_start && caret <= line.src_end)
+                || (sel_b > line.src_start && sel_a < line.src_end);
+            if !touched {
+                if let Some(path) = view.image_line_path(line) {
+                    if let Some((disp_w, disp_h)) = load_image_size(window, &path, content_w, cx) {
+                        y_tops.push(y);
+                        entries.push(LayoutEntry::Image {
+                            src_line_start: line.src_start,
+                            src_line_end: line.src_end,
+                            bounds_h: disp_h,
+                            disp_w,
+                            disp_h,
+                            path,
+                        });
+                        y += disp_h + 12.0;
+                        idx += 1;
+                        continue;
+                    }
+                }
             }
         }
 
@@ -4771,6 +5150,16 @@ fn build_layout(
         // ideal; v1 shapes all and relies on the text-system cache).
         let visual = view.build_text_visual(idx, line, window, content_w);
         y_tops.push(y);
+        // Fringe fold indicator hitbox for foldable header lines.
+        if dec.folds.iter().any(|f| f.key == line.src_start) {
+            fold_hits.push(FoldHit {
+                x: -gutter_w,
+                y,
+                w: FRINGE_W,
+                h: visual.line_height,
+                key: line.src_start,
+            });
+        }
         // Widget hit rects for this line.
         collect_widgets(view, line, &visual, y, content_w, &mut widgets);
         entries.push(LayoutEntry::Text((*visual).clone()));
@@ -4835,10 +5224,12 @@ fn build_layout(
         content_x,
         content_w,
         gutter_w,
+        numbers_w,
         entries,
         y_tops,
         widgets,
         cells,
+        fold_hits,
     })
 }
 
@@ -4882,14 +5273,145 @@ fn collect_widgets(
     }
 }
 
-fn load_image_sized(
+/// Aspect-preserving display size for an image file, from its
+/// header dimensions (PNG/JPEG/GIF/WebP/BMP/ICO/SVG). Returns None
+/// when the content is not a recognized image (checked by magic
+/// bytes) — callers then render the plain Org link text.
+fn load_image_size(
     _window: &mut Window,
-    _path: &std::path::Path,
+    path: &std::path::Path,
     content_w: f32,
-) -> (Option<Arc<gpui::RenderImage>>, f32) {
-    // The asset is loaded during paint (needs &mut App there); prepaint
-    // only reserves a placeholder height.
-    (None, (content_w * 0.55).min(340.0))
+    _cx: &mut App,
+) -> Option<(f32, f32)> {
+    let (iw, ih) = image_dimensions(path)?;
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    let iw = iw as f32;
+    let ih = ih as f32;
+    let max_w = content_w.min(720.0).max(1.0);
+    let max_h = 520.0f32;
+    let scale = (max_w / iw).min(max_h / ih).min(2.0);
+    Some((iw * scale, ih * scale))
+}
+
+/// Decode (width, height) from an image file header.
+fn image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut f = std::fs::File::open(path).ok()?;
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let b = &buf[..];
+    // PNG: signature, IHDR width/height BE at 16/20.
+    if b.len() >= 24 && b[..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+        let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+        let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+        return Some((w, h));
+    }
+    // GIF: "GIF8", LE u16 at 6/8.
+    if b.len() >= 10 && &b[..4] == b"GIF8" {
+        let w = u16::from_le_bytes([b[6], b[7]]) as u32;
+        let h = u16::from_le_bytes([b[8], b[9]]) as u32;
+        return Some((w, h));
+    }
+    // BMP: "BM", LE i32 at 18/22.
+    if b.len() >= 26 && &b[..2] == b"BM" {
+        let w = i32::from_le_bytes([b[18], b[19], b[20], b[21]]);
+        let h = i32::from_le_bytes([b[22], b[23], b[24], b[25]]);
+        return Some((w.max(0) as u32, h.unsigned_abs()));
+    }
+    // JPEG: scan segments for SOF0..SOF15 (excl. DHT/JPG/DAC).
+    if b.len() >= 4 && b[0] == 0xFF && b[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 9 < b.len() {
+            if b[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = b[i + 1];
+            if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                let h = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
+                let w = u16::from_be_bytes([b[i + 7], b[i + 8]]) as u32;
+                return Some((w, h));
+            }
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+            if len < 2 {
+                break;
+            }
+            i += 2 + len;
+        }
+        return None;
+    }
+    // WebP RIFF.
+    if b.len() >= 30 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        match &b[12..16] {
+            b"VP8X" if b.len() >= 30 => {
+                let w = 1 + u32::from_le_bytes([b[24], b[25], b[26], 0]);
+                let h = 1 + u32::from_le_bytes([b[27], b[28], b[29], 0]);
+                return Some((w, h));
+            }
+            b"VP8 " if b.len() >= 30 => {
+                // Lossy keyframe: 14-bit dims at offsets 26/28 after
+                // the 3-byte frame tag + 3-byte magic (rough scan).
+                let w = u16::from_le_bytes([b[26], b[27]]) & 0x3FFF;
+                let h = u16::from_le_bytes([b[28], b[29]]) & 0x3FFF;
+                return Some((w as u32, h as u32));
+            }
+            b"VP8L" if b.len() >= 25 => {
+                let v = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
+                return Some(((v & 0x3FFF) + 1, ((v >> 14) & 0x3FFF) + 1));
+            }
+            _ => return None,
+        }
+    }
+    // ICO: reserved/count header, first entry w/h bytes (0 = 256).
+    if b.len() >= 8 && b[0] == 0 && b[1] == 0 && b[2] == 1 && b[3] == 0 {
+        let dim = |v: u8| if v == 0 { 256 } else { v as u32 };
+        return Some((dim(b[6]), dim(b[7])));
+    }
+    // SVG: look for width/height attributes or viewBox.
+    let head = String::from_utf8_lossy(&b[..b.len().min(4096)]);
+    if head.contains("<svg") {
+        let attr = |name: &str| -> Option<u32> {
+            let idx = head.find(name)?;
+            let rest = &head[idx + name.len()..];
+            let rest = rest.trim_start_matches(['=', '"', '\'', ' ']);
+            let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            num.parse().ok()
+        };
+        if let (Some(w), Some(h)) = (attr("width"), attr("height")) {
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        if let Some(vb) = head.find("viewBox") {
+            let rest = &head[vb..];
+            let nums: Vec<f64> = rest
+                .chars()
+                .skip_while(|c| *c != '"')
+                .skip(1)
+                .take_while(|c| *c != '"')
+                .collect::<String>()
+                .split([' ', ',', '\t'])
+                .filter_map(|t| t.parse().ok())
+                .collect();
+            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                return Some((nums[2] as u32, nums[3] as u32));
+            }
+        }
+    }
+    None
+}
+
+fn dec_has_fold(view: &EditorView, src_start: usize) -> bool {
+    view.decorations
+        .as_ref()
+        .map(|dec| dec.folds.iter().any(|f| f.key == src_start))
+        .unwrap_or(false)
 }
 
 fn paint_layout(
@@ -4933,14 +5455,18 @@ fn paint_layout(
         }
         let entry_origin = point(origin.x + px(cache.content_x), origin.y + px(top));
         // Line-number gutter (absolute numbers; caret line accented).
-        if cache.gutter_w > 0.0 {
+        if cache.numbers_w > 0.0 {
             let num = match entry {
                 LayoutEntry::Text(t) => Some(t.line_idx + 1),
                 other => view.line_number_at(other.src_range().0),
             };
             if let Some(num) = num {
                 let is_caret_line = view.buffer.line_col().0 == num;
-                let color = if is_caret_line { theme.accent } else { theme.faint };
+                let color = if is_caret_line {
+                    theme.accent
+                } else {
+                    theme.faint
+                };
                 let num_str = num.to_string();
                 let style = window.text_style();
                 let run = TextRun {
@@ -4951,12 +5477,14 @@ fn paint_layout(
                     underline: None,
                     strikethrough: None,
                 };
-                let shaped = window
-                    .text_system()
-                    .shape_line(SharedString::from(num_str.clone()), px(12.0), &[run], None);
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(num_str.clone()),
+                    px(12.0),
+                    &[run],
+                    None,
+                );
                 let nw = f32::from(shaped.x_for_index(num_str.len()));
-                let gx = entry_origin.x - px(cache.gutter_w)
-                    + px((cache.gutter_w - nw - 8.0).max(2.0));
+                let gx = entry_origin.x - px(nw) - px(8.0);
                 let _ = shaped.paint(
                     point(gx, entry_origin.y),
                     px(h.min(30.0)),
@@ -4967,6 +5495,28 @@ fn paint_layout(
                 );
             }
         }
+        // Fringe fold/unfold indicator: a thin chevron icon drawn
+        // centered in the fringe strip (before line numbers).
+        if let LayoutEntry::Text(t) = entry {
+            if dec_has_fold(view, t.src_start) {
+                let folded = view.folds.contains(&t.src_start);
+                let cxp = entry_origin.x - px(cache.gutter_w) + px(FRINGE_W / 2.0);
+                let cyp = entry_origin.y + px(t.line_height / 2.0);
+                let mut pb = gpui::PathBuilder::stroke(px(1.3));
+                if folded {
+                    pb.move_to(point(cxp - px(2.5), cyp - px(4.0)));
+                    pb.line_to(point(cxp + px(2.5), cyp));
+                    pb.line_to(point(cxp - px(2.5), cyp + px(4.0)));
+                } else {
+                    pb.move_to(point(cxp - px(4.0), cyp - px(2.5)));
+                    pb.line_to(point(cxp, cyp + px(2.5)));
+                    pb.line_to(point(cxp + px(4.0), cyp - px(2.5)));
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, if folded { theme.muted } else { theme.faint });
+                }
+            }
+        }
         // Folded-range indicator chip at the end of the header line.
         if let LayoutEntry::Text(t) = entry {
             if folded_lines.contains(&t.line_idx) {
@@ -4975,10 +5525,8 @@ fn paint_layout(
                     let chip_h = 16.0f32;
                     let cxpos = entry_origin.x + px(last_row.width + 8.0);
                     let cypos = entry_origin.y
-                        + px(
-                            (t.rows.len().saturating_sub(1)) as f32 * t.line_height
-                                + (t.line_height - chip_h) / 2.0,
-                        );
+                        + px((t.rows.len().saturating_sub(1)) as f32 * t.line_height
+                            + (t.line_height - chip_h) / 2.0);
                     window.paint_quad(fill(
                         Bounds::new(point(cxpos, cypos), size(px(chip_w), px(chip_h))),
                         theme.chip_bg,
@@ -4992,9 +5540,12 @@ fn paint_layout(
                         underline: None,
                         strikethrough: None,
                     };
-                    let shaped = window
-                        .text_system()
-                        .shape_line(SharedString::from("…"), px(13.0), &[run], None);
+                    let shaped = window.text_system().shape_line(
+                        SharedString::from("…"),
+                        px(13.0),
+                        &[run],
+                        None,
+                    );
                     let tw = f32::from(shaped.x_for_index("…".len()));
                     let _ = shaped.paint(
                         point(cxpos + px((chip_w - tw) / 2.0), cypos),
@@ -5073,13 +5624,11 @@ fn paint_layout(
                 // (current match is covered by the selection overlay).
                 if let Some((query, current)) = &view.search_highlight {
                     if !query.is_empty() {
-                        let insensitive =
-                            query.chars().all(|c| !c.is_uppercase());
+                        let insensitive = query.chars().all(|c| !c.is_uppercase());
                         let hay_owned;
                         let needle_owned;
                         let hay: &str = if insensitive {
-                            hay_owned =
-                                view.buffer.text[t.src_start..t.src_end].to_lowercase();
+                            hay_owned = view.buffer.text[t.src_start..t.src_end].to_lowercase();
                             &hay_owned
                         } else {
                             &view.buffer.text[t.src_start..t.src_end]
@@ -5286,7 +5835,8 @@ fn paint_layout(
             }
             LayoutEntry::Image {
                 path,
-                bounds_h,
+                disp_w,
+                disp_h,
                 src_line_start,
                 src_line_end,
                 ..
@@ -5301,36 +5851,14 @@ fn paint_layout(
                         theme.accent,
                     ));
                 }
-                // Load now (paint phase has App) and paint if ready.
+                // Aspect-preserving paint at the layout size; when the
+                // asset fails here, paint nothing (no grey box).
                 let resource = gpui::Resource::Path(Arc::from(path.as_path()));
-                match window.use_asset::<gpui::ImgResourceLoader>(&resource, cx) {
-                    Some(Ok(image)) => {
-                        let img_size = image.size(0);
-                        let aspect = if img_size.width.0 > 0 {
-                            img_size.height.0 as f32 / img_size.width.0 as f32
-                        } else {
-                            0.6
-                        };
-                        let w = cache.content_w.min(720.0);
-                        let h = (w * aspect).min(380.0);
-                        let _ = bounds_h;
-                        let rect = Bounds::new(entry_origin, size(px(w), px(h)));
-                        let _ = window.paint_image(
-                            rect,
-                            rect,
-                            gpui::Corners::default(),
-                            image,
-                            0,
-                            false,
-                        );
-                    }
-                    _ => {
-                        let rect = Bounds::new(
-                            entry_origin,
-                            size(px(cache.content_w.min(720.0)), px((*bounds_h).min(340.0))),
-                        );
-                        window.paint_quad(fill(rect, theme.code_bg));
-                    }
+                if let Some(Ok(image)) = window.use_asset::<gpui::ImgResourceLoader>(&resource, cx)
+                {
+                    let rect = Bounds::new(entry_origin, size(px(*disp_w), px(*disp_h)));
+                    let _ =
+                        window.paint_image(rect, rect, gpui::Corners::default(), image, 0, false);
                 }
             }
         }
@@ -5392,10 +5920,8 @@ fn paint_table(
             }
         }
     }
-    let whole_table_selected = sel_b > sel_a
-        && sel_a < last_end
-        && sel_b > first_start
-        && !within_single_cell;
+    let whole_table_selected =
+        sel_b > sel_a && sel_a < last_end && sel_b > first_start && !within_single_cell;
     let mut caret_rect: Option<Bounds<Pixels>> = None;
     let mut caret_in_any_cell = false;
     let mut fallback: Option<(usize, Bounds<Pixels>)> = None;
@@ -5620,8 +6146,7 @@ fn paint_table(
                                 let local = caret.saturating_sub(rs);
                                 let last = li + 1 == ranges.len();
                                 if local >= *ls && (local < *le || (last && local <= *le)) {
-                                    let cxpos =
-                                        f32::from(seg_line.x_for_index(local - ls));
+                                    let cxpos = f32::from(seg_line.x_for_index(local - ls));
                                     caret_rect = Some(Bounds::new(
                                         point(origin.x + px(cx0 + 8.0 + cxpos), ly),
                                         size(px(2.0), px(16.0)),
@@ -5780,9 +6305,12 @@ fn paint_table(
                         underline: None,
                         strikethrough: None,
                     };
-                    let tline = window
-                        .text_system()
-                        .shape_line(SharedString::from(seg), px(14.5), &[trun], None);
+                    let tline = window.text_system().shape_line(
+                        SharedString::from(seg),
+                        px(14.5),
+                        &[trun],
+                        None,
+                    );
                     let tw = f32::from(tline.width());
                     token_total += tw + 4.0;
                     token_lines.push((tline, tw));
@@ -5825,7 +6353,10 @@ fn paint_table(
                 (theme.border, 1.0)
             };
             window.paint_quad(fill(
-                Bounds::new(point(origin.x, y + px(rh - sep_h)), size(px(total_w), px(sep_h))),
+                Bounds::new(
+                    point(origin.x, y + px(rh - sep_h)),
+                    size(px(total_w), px(sep_h)),
+                ),
                 sep_color,
             ));
         }
@@ -5848,7 +6379,10 @@ fn paint_table(
         theme.border,
     ));
     window.paint_quad(fill(
-        Bounds::new(point(origin.x + px(total_w - 1.0), origin.y), size(px(1.0), px(total_h))),
+        Bounds::new(
+            point(origin.x + px(total_w - 1.0), origin.y),
+            size(px(1.0), px(total_h)),
+        ),
         theme.border,
     ));
     // Hover affordance on the outer edges (not the top): accent bar
@@ -5875,19 +6409,14 @@ fn paint_table(
                 underline: None,
                 strikethrough: None,
             };
-            let plus = window
-                .text_system()
-                .shape_line(SharedString::from("+"), px(16.0), &[prun], None);
+            let plus =
+                window
+                    .text_system()
+                    .shape_line(SharedString::from("+"), px(16.0), &[prun], None);
             let pw = f32::from(plus.width());
             let (pxx, pyy) = match hover {
-                TableHover::Bottom => (
-                    origin.x + px((total_w - pw) / 2.0),
-                    y - px(26.0),
-                ),
-                TableHover::Top => (
-                    origin.x + px((total_w - pw) / 2.0),
-                    origin.y + px(4.0),
-                ),
+                TableHover::Bottom => (origin.x + px((total_w - pw) / 2.0), y - px(26.0)),
+                TableHover::Top => (origin.x + px((total_w - pw) / 2.0), origin.y + px(4.0)),
                 _ => (
                     bx + px((f32::from(bw) - pw) / 2.0) - px(1.0),
                     origin.y + px((total_h - 16.0) / 2.0),
@@ -5944,6 +6473,8 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down_right))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_drag_move(cx.listener(Self::on_external_drag_move))
+            .on_drop(cx.listener(Self::on_external_drop))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
@@ -6139,7 +6670,7 @@ impl EntityInputHandler for EditorView {
         // from last frame's cache anchors the IME candidate UI (and
         // its caret underline) at stale positions ("doubled caret"
         // while typing).
-        self.refresh_layout_for_ime(window);
+        self.refresh_layout_for_ime(window, _cx);
         self.rect_for_src_range(start, end, window).map(|mut b| {
             b.origin.x += bounds.left();
             b.origin.y += bounds.top();
@@ -6153,7 +6684,7 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        self.refresh_layout_for_ime(window);
+        self.refresh_layout_for_ime(window, _cx);
         let off = self.offset_for_point(point, window)?;
         Some(offset_to_utf16(&self.buffer.text.clone(), off))
     }
@@ -6162,10 +6693,14 @@ impl EntityInputHandler for EditorView {
 impl EditorView {
     /// Rebuild the layout synchronously so IME/platform queries never
     /// see a stale (previous-frame) layout.
-    fn refresh_layout_for_ime(&mut self, window: &mut Window) -> Option<Rc<LayoutCache>> {
+    fn refresh_layout_for_ime(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Rc<LayoutCache>> {
         self.ensure_decorations();
         let bounds = self.last_layout.as_ref()?.bounds;
-        let cache = build_layout(self, bounds, window);
+        let cache = build_layout(self, bounds, window, cx);
         self.last_layout = Some(cache.clone());
         Some(cache)
     }
@@ -6266,7 +6801,6 @@ impl EditorView {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6359,6 +6893,34 @@ mod tests {
         let u = "привіт світе";
         assert_eq!(&u[word_forward_pos(u, 0)..], " світе");
         assert_eq!(word_backward_pos(u, u.len()), 13);
+    }
+
+    #[test]
+    fn image_header_dimensions() {
+        let dir = std::env::temp_dir().join(format!("orgpaper-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // PNG 800x200
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&800u32.to_be_bytes());
+        png.extend_from_slice(&200u32.to_be_bytes());
+        let f = dir.join("a.png");
+        std::fs::write(&f, &png).unwrap();
+        assert_eq!(image_dimensions(&f), Some((800, 200)));
+        // GIF 16x32
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&16u16.to_le_bytes());
+        gif.extend_from_slice(&32u16.to_le_bytes());
+        let f2 = dir.join("b.gif");
+        std::fs::write(&f2, &gif).unwrap();
+        assert_eq!(image_dimensions(&f2), Some((16, 32)));
+        // Not an image
+        let f3 = dir.join("c.png");
+        std::fs::write(&f3, b"hello text not png").unwrap();
+        assert_eq!(image_dimensions(&f3), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

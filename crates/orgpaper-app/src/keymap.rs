@@ -243,7 +243,10 @@ pub enum Cmd {
     InspectorScheduled,
     InspectorDeadline,
     AgendaToggle,
+    SidebarToggle,
+    InspectorToggle,
     Save,
+    SaveAs,
     Undo,
     Redo,
     Abort,
@@ -283,7 +286,10 @@ pub fn cmd_info(cmd: Cmd) -> (&'static str, &'static str) {
         Cmd::InspectorScheduled => ("org-schedule", "Set SCHEDULED date"),
         Cmd::InspectorDeadline => ("org-deadline", "Set DEADLINE date"),
         Cmd::AgendaToggle => ("org-agenda", "Toggle agenda view"),
+        Cmd::SidebarToggle => ("toggle-sidebar", "Toggle sidebar"),
+        Cmd::InspectorToggle => ("toggle-inspector", "Toggle inspector"),
         Cmd::Save => ("save-buffer", "Save buffer"),
+        Cmd::SaveAs => ("write-file", "Save to file"),
         Cmd::Undo => ("undo", "Undo"),
         Cmd::Redo => ("undo-redo", "Redo"),
         Cmd::Abort => ("keyboard-quit", "Cancel / quit"),
@@ -303,17 +309,14 @@ pub fn cmd_info(cmd: Cmd) -> (&'static str, &'static str) {
         Cmd::SplitWindowRight => ("split-window-right", "Split window right"),
         Cmd::EnlargeWindow => ("enlarge-window", "Enlarge window height"),
         Cmd::ShrinkWindow => ("shrink-window", "Shrink window height"),
-        Cmd::EnlargeWindowHorizontally => {
-            ("enlarge-window-horizontally", "Enlarge window width")
-        }
-        Cmd::ShrinkWindowHorizontally => {
-            ("shrink-window-horizontally", "Shrink window width")
-        }
+        Cmd::EnlargeWindowHorizontally => ("enlarge-window-horizontally", "Enlarge window width"),
+        Cmd::ShrinkWindowHorizontally => ("shrink-window-horizontally", "Shrink window width"),
         Cmd::BalanceWindows => ("balance-windows", "Balance window sizes"),
         Cmd::LineNumberMode => ("line-number-mode", "Toggle line numbers in current window"),
-        Cmd::GlobalLineNumberMode => {
-            ("global-line-number-mode", "Toggle line numbers in all windows")
-        }
+        Cmd::GlobalLineNumberMode => (
+            "global-line-number-mode",
+            "Toggle line numbers in all windows",
+        ),
     }
 }
 
@@ -418,6 +421,7 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         (vec![C::ctrl("x"), C::new("n")], Cmd::NextBuffer),
         (vec![C::ctrl("x"), C::new("p")], Cmd::PrevBuffer),
         (vec![C::ctrl("x"), C::ctrl("s")], Cmd::Save),
+        (vec![C::ctrl("x"), C::ctrl("w")], Cmd::SaveAs),
         (vec![C::ctrl("x"), C::new("h")], Cmd::SelectAll),
         (vec![C::ctrl("x"), C::ctrl("x")], Cmd::ExchangeMark),
         (vec![C::ctrl("x"), C::new("1")], Cmd::DeleteOtherWindows),
@@ -438,18 +442,33 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         (vec![C::ctrl("x"), C::new("3")], Cmd::SplitWindowRight),
         (vec![C::ctrl("x"), C::new("up")], Cmd::EnlargeWindow),
         (vec![C::ctrl("x"), C::new("down")], Cmd::ShrinkWindow),
-        (vec![C::ctrl("x"), C::new("right")], Cmd::EnlargeWindowHorizontally),
-        (vec![C::ctrl("x"), C::new("left")], Cmd::ShrinkWindowHorizontally),
+        (
+            vec![C::ctrl("x"), C::new("right")],
+            Cmd::EnlargeWindowHorizontally,
+        ),
+        (
+            vec![C::ctrl("x"), C::new("left")],
+            Cmd::ShrinkWindowHorizontally,
+        ),
         (vec![C::ctrl("x"), C::shift("^")], Cmd::EnlargeWindow),
         (vec![C::ctrl("x"), C::new("-")], Cmd::ShrinkWindow),
         // Emacs window.el: "}" enlarges, "{" shrinks (counter-intuitive
         // but canonical); "v" is an additional shrink key.
-        (vec![C::ctrl("x"), C::shift("}")], Cmd::EnlargeWindowHorizontally),
-        (vec![C::ctrl("x"), C::shift("{")], Cmd::ShrinkWindowHorizontally),
+        (
+            vec![C::ctrl("x"), C::shift("}")],
+            Cmd::EnlargeWindowHorizontally,
+        ),
+        (
+            vec![C::ctrl("x"), C::shift("{")],
+            Cmd::ShrinkWindowHorizontally,
+        ),
         (vec![C::ctrl("x"), C::new("v")], Cmd::ShrinkWindow),
         (vec![C::ctrl("x"), C::shift("+")], Cmd::BalanceWindows),
-        // Default agenda key; Workspace overrides via config.
+        // Default agenda/sidebar/inspector keys; Workspace overrides
+        // all three from config (agenda_key/sidebar_key/inspector_key).
         (vec![C::ctrl("c"), C::new("a")], Cmd::AgendaToggle),
+        (vec![C::ctrl("c"), C::new("s")], Cmd::SidebarToggle),
+        (vec![C::ctrl("c"), C::new("i")], Cmd::InspectorToggle),
     ]
 }
 
@@ -480,7 +499,11 @@ pub fn parse_key_seq(s: &str) -> Option<Vec<Chord>> {
         if rest.is_empty() {
             return None;
         }
-        let had_upper = rest.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+        let had_upper = rest
+            .chars()
+            .next()
+            .map(|c| c.is_uppercase())
+            .unwrap_or(false);
         let key_l = rest.to_lowercase();
         let key = if key_l == "spc" || key_l == "space" {
             "space".to_string()
@@ -531,12 +554,37 @@ impl Keymap {
     /// Emacs bindings with the agenda toggle rebound to the
     /// configured sequence (falls back to C-c a).
     pub fn new_with_agenda_key(agenda_seq: Option<Vec<Chord>>) -> Keymap {
+        Self::new_with_keys(agenda_seq, None, None)
+    }
+
+    /// As above, plus sidebar/inspector toggle sequences from
+    /// config (defaults C-c s / C-c i).
+    pub fn new_with_keys(
+        agenda_seq: Option<Vec<Chord>>,
+        sidebar_seq: Option<Vec<Chord>>,
+        inspector_seq: Option<Vec<Chord>>,
+    ) -> Keymap {
         let mut bindings: Vec<(Vec<Chord>, Cmd)> = emacs_bindings()
             .into_iter()
-            .filter(|(_, cmd)| *cmd != Cmd::AgendaToggle)
+            .filter(|(_, cmd)| {
+                !matches!(
+                    cmd,
+                    Cmd::AgendaToggle | Cmd::SidebarToggle | Cmd::InspectorToggle
+                )
+            })
             .collect();
-        let seq = agenda_seq.unwrap_or_else(|| vec![Chord::ctrl("c"), Chord::new("a")]);
-        bindings.push((seq, Cmd::AgendaToggle));
+        bindings.push((
+            agenda_seq.unwrap_or_else(|| vec![Chord::ctrl("c"), Chord::new("a")]),
+            Cmd::AgendaToggle,
+        ));
+        bindings.push((
+            sidebar_seq.unwrap_or_else(|| vec![Chord::ctrl("c"), Chord::new("s")]),
+            Cmd::SidebarToggle,
+        ));
+        bindings.push((
+            inspector_seq.unwrap_or_else(|| vec![Chord::ctrl("c"), Chord::new("i")]),
+            Cmd::InspectorToggle,
+        ));
         Keymap::build(bindings)
     }
 
@@ -570,9 +618,7 @@ impl Keymap {
             .iter()
             .map(|(seq, cmd)| (seq.clone(), *cmd))
             .collect();
-        out.sort_by_key(|(seq, _)| {
-            seq.iter().map(chord_display).collect::<Vec<_>>().join(" ")
-        });
+        out.sort_by_key(|(seq, _)| seq.iter().map(chord_display).collect::<Vec<_>>().join(" "));
         out
     }
 
@@ -588,9 +634,7 @@ impl Keymap {
                 out.push((seq.clone(), *cmd));
             }
         }
-        out.sort_by_key(|(seq, _)| {
-            seq.iter().map(chord_display).collect::<Vec<_>>().join(" ")
-        });
+        out.sort_by_key(|(seq, _)| seq.iter().map(chord_display).collect::<Vec<_>>().join(" "));
         out
     }
 
