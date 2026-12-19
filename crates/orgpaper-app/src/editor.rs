@@ -188,6 +188,12 @@ struct VisualRow {
     disp_end: usize,
     line: Rc<gpui::ShapedLine>,
     width: f32,
+    /// Extra x shift for this sub-row relative to the text column:
+    /// block indent (greater blocks/footnote defs), hanging indent
+    /// (wrapped list-item continuations align under the item text),
+    /// or centering (center blocks). Baked at build time from the
+    /// shaped widths, so caret/click/paint all share it.
+    x_offset: f32,
 }
 
 #[derive(Clone)]
@@ -217,7 +223,7 @@ impl TextVisual {
         for (i, row) in self.rows.iter().enumerate() {
             if disp < row.disp_end {
                 let x = f32::from(row.line.x_for_index(disp - row.disp_start));
-                return (i, x, i as f32 * self.line_height);
+                return (i, x + row.x_offset, i as f32 * self.line_height);
             }
             if disp == row.disp_end {
                 // Boundary: prefer the next row's start unless this is
@@ -226,17 +232,21 @@ impl TextVisual {
                 if next_start == Some(disp) {
                     continue;
                 }
-                return (i, row.width, i as f32 * self.line_height);
+                return (i, row.width + row.x_offset, i as f32 * self.line_height);
             }
             if let Some(next) = self.rows.get(i + 1) {
                 if disp < next.disp_start {
                     // In a trimmed-space gap between visual rows.
-                    return (i, row.width, i as f32 * self.line_height);
+                    return (i, row.width + row.x_offset, i as f32 * self.line_height);
                 }
             }
         }
         let last = self.rows.len() - 1;
-        (last, self.rows[last].width, last as f32 * self.line_height)
+        (
+            last,
+            self.rows[last].width + self.rows[last].x_offset,
+            last as f32 * self.line_height,
+        )
     }
 
     /// Display byte index for a point in logical-line coordinates.
@@ -247,7 +257,9 @@ impl TextVisual {
         let row_idx = ((y_local / self.line_height).floor() as i64)
             .clamp(0, self.rows.len() as i64 - 1) as usize;
         let row = &self.rows[row_idx];
-        let local = row.line.closest_index_for_x(px(x.max(0.0)));
+        let local = row
+            .line
+            .closest_index_for_x(px((x - row.x_offset).max(0.0)));
         row.disp_start + local.min(row.disp_end - row.disp_start)
     }
 }
@@ -267,12 +279,8 @@ struct ShapeEntry {
 fn block_rel_key(block: BlockClass, line_start: usize) -> (u8, u8, i64) {
     match block {
         BlockClass::Heading { level, .. } => (0, level, 0),
-        BlockClass::Planning { entry_start } => {
-            (1, 0, entry_start as i64 - line_start as i64)
-        }
-        BlockClass::Table { table_start } => {
-            (2, 0, table_start as i64 - line_start as i64)
-        }
+        BlockClass::Planning { entry_start } => (1, 0, entry_start as i64 - line_start as i64),
+        BlockClass::Table { table_start } => (2, 0, table_start as i64 - line_start as i64),
         BlockClass::Keyword => (3, 0, 0),
         BlockClass::SrcHeader => (4, 0, 0),
         BlockClass::SrcBody => (5, 0, 0),
@@ -280,6 +288,28 @@ fn block_rel_key(block: BlockClass, line_start: usize) -> (u8, u8, i64) {
         BlockClass::DrawerBody => (7, 0, 0),
         BlockClass::HorizontalRule => (8, 0, 0),
         BlockClass::Body => (9, 0, 0),
+        BlockClass::GreaterBlock { start } => (10, 0, start as i64 - line_start as i64),
+        BlockClass::CenterBlock { start } => (11, 0, start as i64 - line_start as i64),
+        BlockClass::CommentBlock => (12, 0, 0),
+        BlockClass::ExportBlock => (13, 0, 0),
+        BlockClass::DynamicHeader => (14, 0, 0),
+        BlockClass::LatexBlock => (15, 0, 0),
+        BlockClass::FixedWidth => (16, 0, 0),
+        BlockClass::CommentLine => (17, 0, 0),
+        BlockClass::FootnoteDef { def_start } => (18, 0, def_start as i64 - line_start as i64),
+        BlockClass::ClockLine => (19, 0, 0),
+    }
+}
+
+/// Left inset for block-indented lines (greater blocks, footnote
+/// definitions): the bar paints at the text column edge, text starts
+/// this far right. On the 4px grid.
+fn indent_for_block(block: BlockClass) -> f32 {
+    match block {
+        BlockClass::GreaterBlock { .. }
+        | BlockClass::CenterBlock { .. }
+        | BlockClass::FootnoteDef { .. } => 12.0,
+        _ => 0.0,
     }
 }
 
@@ -5296,7 +5326,14 @@ impl EditorView {
             BlockClass::SrcBody
             | BlockClass::DrawerBody
             | BlockClass::DrawerHeader
-            | BlockClass::SrcHeader => (13.5, 20.0),
+            | BlockClass::SrcHeader
+            | BlockClass::CommentBlock
+            | BlockClass::ExportBlock
+            | BlockClass::DynamicHeader
+            | BlockClass::LatexBlock
+            | BlockClass::FixedWidth
+            | BlockClass::CommentLine
+            | BlockClass::ClockLine => (13.5, 20.0),
             BlockClass::Keyword => (13.5, 20.0),
             BlockClass::Planning { .. } => (15.0, 22.0),
             BlockClass::HorizontalRule => (13.0, 18.0),
@@ -5320,6 +5357,8 @@ impl EditorView {
                     | RunStyle::MonoComment
                     | RunStyle::MonoNumber
                     | RunStyle::MonoKeyword
+                    | RunStyle::MetaChip
+                    | RunStyle::MetaMono
                     | RunStyle::Code
             )
             || matches!(block, BlockClass::SrcBody | BlockClass::DrawerBody);
@@ -5380,6 +5419,11 @@ impl EditorView {
             ),
             RunStyle::LinkPathRaw => (t.muted, None, None, false),
             RunStyle::Checkbox => (t.accent, Some(t.chip_bg), None, false),
+            RunStyle::MetaChip => (t.muted, Some(t.chip_bg), None, false),
+            RunStyle::MetaMono => (t.muted, None, None, false),
+            RunStyle::NoteChip => (t.accent, Some(t.chip_bg), None, false),
+            RunStyle::WarningChip => (t.error, Some(t.chip_bg), None, false),
+            RunStyle::TipChip => (t.tip, Some(t.chip_bg), None, false),
         };
         (f, color, bg, underline, strike)
     }
@@ -5672,6 +5716,28 @@ impl EditorView {
         // Marked (IME) range underline is applied by splitting runs after
         // the fact is complex; the marked text is painted with underline
         // via a quad in paint instead (see EditorElement::paint).
+        let indent_px = indent_for_block(line.block);
+        let centered = matches!(line.block, BlockClass::CenterBlock { .. });
+        // Hanging-indent anchor (list item text column), interpolated
+        // over the segment breakpoints built above.
+        let hang_disp: Option<usize> = line.hang_src.map(|hs| {
+            let mut idx = 0usize;
+            for (i, (s, _)) in breakpoints.iter().enumerate() {
+                if *s <= hs {
+                    idx = i;
+                } else {
+                    break;
+                }
+            }
+            let (s0, d0) = breakpoints[idx];
+            if idx + 1 < breakpoints.len() {
+                let (s1, d1) = breakpoints[idx + 1];
+                if s1 > s0 && d1 >= d0 {
+                    return d0 + (hs - s0) * (d1 - d0) / (s1 - s0);
+                }
+            }
+            d0 + hs.saturating_sub(s0)
+        });
         let rows: Vec<Rc<VisualRow>> = if display.is_empty() {
             Vec::new()
         } else {
@@ -5687,10 +5753,12 @@ impl EditorView {
             let len = display.len();
             let x_at = |b: usize| f32::from(full.x_for_index(b));
             let total_w = x_at(len);
+            let hang_x = hang_disp.map(|hd| x_at(hd.min(len)).min(total_w));
+            let effective_w = (content_w - indent_px - hang_x.unwrap_or(0.0)).max(1.0);
             let mut specs: Vec<(usize, usize)> = Vec::new();
             let mut row_start = 0usize;
             while row_start < len {
-                if total_w - x_at(row_start) <= content_w {
+                if total_w - x_at(row_start) <= effective_w {
                     specs.push((row_start, len));
                     break;
                 }
@@ -5699,7 +5767,7 @@ impl EditorView {
                 let mut prev_was_space = false;
                 for (bi, ch) in display[row_start..].char_indices() {
                     let abs = row_start + bi + ch.len_utf8();
-                    if x_at(abs) - x_at(row_start) <= content_w {
+                    if x_at(abs) - x_at(row_start) <= effective_w {
                         hard = Some(abs);
                         if (ch == ' ' || ch == '-') && !prev_was_space {
                             best = Some(abs);
@@ -5732,7 +5800,7 @@ impl EditorView {
             let mut rows: Vec<Rc<VisualRow>> = Vec::new();
             let mut rest: Option<gpui::ShapedLine> = Some(full);
             let mut consumed = 0usize;
-            for (rs, re) in specs {
+            for (ri, (rs, re)) in specs.into_iter().enumerate() {
                 let Some(mut cur) = rest.take() else { break };
                 if rs > consumed {
                     let (_discard, r) = cur.split_at(rs - consumed);
@@ -5741,11 +5809,19 @@ impl EditorView {
                 }
                 let (frag, r) = cur.split_at(re - consumed);
                 let width = f32::from(frag.width());
+                let mut x_offset = indent_px;
+                if ri > 0 {
+                    x_offset += hang_x.unwrap_or(0.0);
+                }
+                if centered {
+                    x_offset += ((content_w - x_offset - width).max(0.0)) / 2.0;
+                }
                 rows.push(Rc::new(VisualRow {
                     disp_start: rs,
                     disp_end: re,
                     line: Rc::new(frag),
                     width,
+                    x_offset,
                 }));
                 consumed = re;
                 rest = Some(r);
@@ -7371,7 +7447,11 @@ fn collect_widgets(
         let x1 = if row1 == row0 {
             x1
         } else {
-            visual.rows.get(row0).map(|r| r.width).unwrap_or(x1)
+            visual
+                .rows
+                .get(row0)
+                .map(|r| r.width + r.x_offset)
+                .unwrap_or(x1)
         };
         out.push(HitWidget {
             x: x0,
@@ -7704,7 +7784,7 @@ fn paint_layout(
                 if let Some(last_row) = t.rows.last() {
                     let chip_w = 22.0f32;
                     let chip_h = 16.0f32;
-                    let cxpos = entry_origin.x + px(last_row.width + 8.0);
+                    let cxpos = entry_origin.x + px(last_row.x_offset + last_row.width + 8.0);
                     let cypos = entry_origin.y
                         + px((t.rows.len().saturating_sub(1)) as f32 * t.line_height
                             + (t.line_height - chip_h) / 2.0);
@@ -7756,7 +7836,7 @@ fn paint_layout(
             LayoutEntry::Text(t) => {
                 // Src bodies get one solid block background across the
                 // whole text column (not per-glyph strips).
-                if matches!(t.block, BlockClass::SrcBody) {
+                if matches!(t.block, BlockClass::SrcBody | BlockClass::FixedWidth) {
                     window.paint_quad(fill(
                         Bounds::new(entry_origin, size(px(cache.content_w), px(t.height))),
                         theme.code_bg,
@@ -7776,12 +7856,28 @@ fn paint_layout(
                         theme.faint,
                     ));
                 }
+                // Greater blocks (quote/center/special/verse) get a
+                // quiet left bar; the text itself is indented by the
+                // row x-offsets baked at build time.
+                if matches!(
+                    t.block,
+                    BlockClass::GreaterBlock { .. } | BlockClass::CenterBlock { .. }
+                ) && !view.source_mode
+                {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(entry_origin.x + px(2.0), entry_origin.y),
+                            size(px(2.0), px(t.height)),
+                        ),
+                        theme.border,
+                    ));
+                }
                 // Run backgrounds first, so the selection overlay below
                 // stays visible even over chips/code spans.
                 for (wi, row) in t.rows.iter().enumerate() {
                     let oy = entry_origin.y + px(wi as f32 * t.line_height);
                     let _ = row.line.paint_background(
-                        point(entry_origin.x, oy),
+                        point(entry_origin.x + px(row.x_offset), oy),
                         px(t.line_height),
                         TextAlign::Left,
                         None,
@@ -7804,7 +7900,7 @@ fn paint_layout(
                             let x1 = f32::from(row.line.x_for_index(b - row.disp_start));
                             let q = Bounds::new(
                                 point(
-                                    entry_origin.x + px(x0),
+                                    entry_origin.x + px(x0 + row.x_offset),
                                     entry_origin.y + px(wi as f32 * t.line_height),
                                 ),
                                 size(px((x1 - x0).max(0.0)), px(t.line_height)),
@@ -7853,7 +7949,7 @@ fn paint_layout(
                                     window.paint_quad(fill(
                                         Bounds::new(
                                             point(
-                                                entry_origin.x + px(x0),
+                                                entry_origin.x + px(x0 + row.x_offset),
                                                 entry_origin.y + px(wi as f32 * t.line_height),
                                             ),
                                             size(px((x1 - x0).max(0.0)), px(t.line_height)),
@@ -7940,7 +8036,7 @@ fn paint_layout(
                             window.paint_quad(fill(
                                 Bounds::new(
                                     point(
-                                        entry_origin.x + px(x0),
+                                        entry_origin.x + px(x0 + row.x_offset),
                                         entry_origin.y + px(wi as f32 * t.line_height),
                                     ),
                                     size(px((x1 - x0).max(0.0)), px(t.line_height)),
@@ -7953,7 +8049,7 @@ fn paint_layout(
                 for (wi, row) in t.rows.iter().enumerate() {
                     let oy = entry_origin.y + px(wi as f32 * t.line_height);
                     let _ = row.line.paint(
-                        point(entry_origin.x, oy),
+                        point(entry_origin.x + px(row.x_offset), oy),
                         px(t.line_height),
                         TextAlign::Left,
                         None,
@@ -7976,6 +8072,11 @@ fn paint_layout(
                         | RunStyle::MonoString
                         | RunStyle::MonoComment
                         | RunStyle::MonoNumber
+                        | RunStyle::MetaChip
+                        | RunStyle::MetaMono
+                        | RunStyle::NoteChip
+                        | RunStyle::WarningChip
+                        | RunStyle::TipChip
                         | RunStyle::MonoKeyword,
                     ) => theme.ink,
                     _ => theme.accent,
@@ -8003,7 +8104,7 @@ fn paint_layout(
                                 let x1 = f32::from(row.line.x_for_index(b - row.disp_start));
                                 window.paint_underline(
                                     point(
-                                        entry_origin.x + px(x0),
+                                        entry_origin.x + px(x0 + row.x_offset),
                                         entry_origin.y
                                             + px(wi as f32 * t.line_height + t.line_height - 2.0),
                                     ),

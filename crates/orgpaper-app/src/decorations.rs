@@ -11,13 +11,14 @@
 
 use std::collections::HashMap;
 
+use orgcst::{
+    AstNode, BlockKind, CheckboxState, ClockPart, Document, ExportSnippetPart, FootnotePart,
+    FootnoteShape, HasParts, Headline, InlineBabelCallPart, InlineSrcPart, Item, ItemPart,
+    MarkupKind, Object, ScriptPart, Task,
+};
 use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::{Date, month_short};
 use orgpaper_core::model::TimestampData;
-use orgcst::{
-    AstNode, BlockKind, CheckboxState, Document, HasParts, Headline, Item, ItemPart, MarkupKind,
-    Object, Task,
-};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunStyle {
@@ -47,6 +48,32 @@ pub enum RunStyle {
     TimestampChip,
     CookieChip,
     Checkbox,
+    /// Generic spaced chip (` name ` on chip_bg): macro/target/citation/
+    /// inline-src language/babel callee/export backend/ordered number.
+    MetaChip,
+    /// Monospace muted meta text without a chip background (src header
+    /// switches/params, keyword values, clock durations).
+    MetaMono,
+    /// Admonition label chips (`#+begin_note/warning/tip`).
+    NoteChip,
+    WarningChip,
+    TipChip,
+}
+
+fn is_chip_style(style: RunStyle) -> bool {
+    matches!(
+        style,
+        RunStyle::MetaChip
+            | RunStyle::NoteChip
+            | RunStyle::WarningChip
+            | RunStyle::TipChip
+            | RunStyle::TodoActive
+            | RunStyle::TodoDone
+            | RunStyle::TagChip
+            | RunStyle::PlanningChip
+            | RunStyle::TimestampChip
+            | RunStyle::PriorityChip
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -102,15 +129,49 @@ impl Seg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockClass {
-    Heading { level: u8, entry_start: usize },
-    Planning { entry_start: usize },
+    Heading {
+        level: u8,
+        entry_start: usize,
+    },
+    Planning {
+        entry_start: usize,
+    },
     Keyword,
     SrcHeader,
     SrcBody,
     DrawerHeader,
     DrawerBody,
-    Table { table_start: usize },
+    Table {
+        table_start: usize,
+    },
     HorizontalRule,
+    /// Interior (and begin/end) lines of a quote/special/verse block.
+    GreaterBlock {
+        start: usize,
+    },
+    /// Lines of a center block (painted centered, with the bar).
+    CenterBlock {
+        start: usize,
+    },
+    /// `#+BEGIN_COMMENT` block (all lines; header role per line).
+    CommentBlock,
+    /// `#+BEGIN_EXPORT` block (all lines; raw, highlighted like src).
+    ExportBlock,
+    /// `#+BEGIN:` dynamic block begin/end lines (interior is Body).
+    DynamicHeader,
+    /// LaTeX environment lines (markers raw, body undecorated).
+    LatexBlock,
+    /// Fixed-width area lines (`: …`), incl. `#​+RESULTS:` output.
+    FixedWidth,
+    /// `# comment` lines.
+    CommentLine,
+    /// Footnote definition lines.
+    FootnoteDef {
+        def_start: usize,
+    },
+    /// A `CLOCK:` line outside a drawer (drawer clocks stay DrawerBody
+    /// but get the same clock segments).
+    ClockLine,
     Body,
 }
 
@@ -121,6 +182,26 @@ pub struct LineDeco {
     pub src_end: usize,
     pub block: BlockClass,
     pub segs: Vec<Seg>,
+    /// Hanging-indent anchor: source offset where list item text
+    /// starts on this line. Soft-wrapped sub-rows of this line align
+    /// under that column (editor-side, from the shaped widths).
+    pub hang_src: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GreaterRole {
+    Begin,
+    Body,
+    End,
+}
+
+/// Per-line info for quote/center/special/verse block lines.
+#[derive(Debug, Clone)]
+pub struct GreaterLine {
+    pub start: usize,
+    pub label: String,
+    pub chip: RunStyle,
+    pub role: GreaterRole,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +209,8 @@ pub enum FoldKind {
     Subtree,
     Drawer,
     SrcBlock,
+    /// Quote/center/special/verse/comment/export/dynamic block body.
+    GreaterBlock,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,21 +256,37 @@ pub fn humanize_timestamp(ts: &TimestampData, today: Date) -> String {
         return ts.date.clone();
     };
     let mut s = format!("{} {}", month_short(d.month), d.day);
+    // Time part, including a range end (`10:00–11:30` same-day, or
+    // `10:00 – Dec 20 11:30` across days): the range end used to be
+    // dropped, so a closed CLOCK range chip lost its second stamp.
+    let mut timepart = String::new();
+    if let Some(t) = &ts.time {
+        timepart.push(' ');
+        timepart.push_str(t);
+        if let Some(et) = &ts.end_time {
+            let same_day =
+                ts.end_date.is_none() || ts.end_date.as_deref() == Some(ts.date.as_str());
+            if same_day {
+                timepart.push_str(&format!("–{et}"));
+            } else if let Some(ed) = ts.end_date.as_deref().and_then(Date::parse) {
+                timepart.push_str(&format!(" – {} {}", month_short(ed.month), ed.day));
+                timepart.push_str(&format!(" {et}"));
+            }
+        }
+    }
     let diff = d.diff_days(today);
     let rel = match diff {
         0 => "today",
         1 => "tomorrow",
         -1 => "yesterday",
         x if x < -1 => {
-            return format!("{s} · {}d overdue", -x);
+            return format!("{s} · {}d overdue{timepart}", -x);
         }
-        x => return format!("{s} · in {x}d"),
+        x => return format!("{s} · in {x}d{timepart}"),
     };
     s.push_str(" · ");
     s.push_str(rel);
-    if let Some(t) = &ts.time {
-        s.push_str(&format!(" {t}"));
-    }
+    s.push_str(&timepart);
     if let Some(r) = &ts.repeater {
         s.push_str(&format!(" {}", r.format()));
     }
@@ -217,6 +316,36 @@ pub struct DecoStore {
     drawer_header_lines: HashMap<usize, ()>,
     drawer_body_lines: HashMap<usize, ()>,
     keyword_lines: std::collections::HashSet<usize>,
+    keyword_by_line: HashMap<usize, orgcst::Keyword>,
+    babel_by_line: HashMap<usize, orgcst::BabelCall>,
+    /// `#+MACRO:` definitions by name: (arg names, body).
+    macros: HashMap<String, (Vec<String>, String)>,
+    /// Footnote label -> definition start; label -> first reference start.
+    footnote_defs: HashMap<String, usize>,
+    footnote_first_ref: HashMap<String, usize>,
+    clocks: Vec<orgcst::Clock>,
+    clock_line_starts: std::collections::HashSet<usize>,
+    /// Radio-link occurrence ranges (prose matching a `<<<target>>>`).
+    radio_occs: Vec<(usize, usize)>,
+    greater_by_line: HashMap<usize, GreaterLine>,
+    export_header_lines: HashMap<usize, ()>,
+    export_body_lines: HashMap<usize, ()>,
+    comment_header_lines: HashMap<usize, ()>,
+    comment_body_lines: HashMap<usize, ()>,
+    latex_header_lines: HashMap<usize, ()>,
+    latex_body_lines: HashMap<usize, ()>,
+    dynamic_header_lines: HashMap<usize, ()>,
+    fixed_width_lines: std::collections::HashSet<usize>,
+    comment_line_lines: std::collections::HashSet<usize>,
+    footnote_def_lines: HashMap<usize, usize>, // line start -> def start
+    /// Computed display labels for ordered items (`2.`, `b)` …).
+    ordered_labels: HashMap<usize, String>,
+    /// List item first line start -> source offset of item text.
+    hang_by_line: HashMap<usize, usize>,
+    /// `#+CAPTION:` lines consumed as the caption of a standalone
+    /// image below them (hidden off source-mode, like the image
+    /// replaces its link line).
+    image_caption_lines: std::collections::HashSet<usize>,
 }
 
 impl DecoStore {
@@ -233,14 +362,17 @@ impl DecoStore {
         &self.objects[lo..hi]
     }
 
+    /// Clocks whose range starts in `[start, end]`, in source order.
+    fn clocks_within(&self, start: usize, end: usize) -> &[orgcst::Clock] {
+        let lo = self.clocks.partition_point(|c| sz(c.range()).0 < start);
+        let hi = self.clocks.partition_point(|c| sz(c.range()).0 < end);
+        &self.clocks[lo..hi]
+    }
+
     /// Timestamps whose range starts in `[start, end]`, in source order.
     fn timestamps_within(&self, start: usize, end: usize) -> &[orgcst::Timestamp] {
-        let lo = self
-            .timestamps
-            .partition_point(|t| sz(t.range()).0 < start);
-        let hi = self
-            .timestamps
-            .partition_point(|t| sz(t.range()).0 < end);
+        let lo = self.timestamps.partition_point(|t| sz(t.range()).0 < start);
+        let hi = self.timestamps.partition_point(|t| sz(t.range()).0 < end);
         &self.timestamps[lo..hi]
     }
 }
@@ -342,28 +474,288 @@ pub fn build_with_doc(
     let mut src_body_lines: HashMap<usize, ()> = HashMap::new();
     let mut drawer_header_lines: HashMap<usize, ()> = HashMap::new();
     let mut drawer_body_lines: HashMap<usize, ()> = HashMap::new();
+    let mut export_header_lines: HashMap<usize, ()> = HashMap::new();
+    let mut export_body_lines: HashMap<usize, ()> = HashMap::new();
+    let mut comment_header_lines: HashMap<usize, ()> = HashMap::new();
+    let mut comment_body_lines: HashMap<usize, ()> = HashMap::new();
+    let mut latex_header_lines: HashMap<usize, ()> = HashMap::new();
+    let mut latex_body_lines: HashMap<usize, ()> = HashMap::new();
+    let mut dynamic_header_lines: HashMap<usize, ()> = HashMap::new();
+    let mut greater_by_line: HashMap<usize, GreaterLine> = HashMap::new();
     let mut folds: Vec<FoldRange> = Vec::new();
 
     for block in doc.map::<orgcst::Block>() {
         let (bs, be) = sz(block.range());
         let interior = sz(block.interior_range());
-        if matches!(block.kind(), BlockKind::Src | BlockKind::Example) {
-            src_header_lines.insert(bs, ());
-            for (ls, _) in &lines_spans {
-                if *ls >= interior.0 && *ls < interior.1 {
-                    src_body_lines.insert(*ls, ());
+        match block.kind() {
+            BlockKind::Src | BlockKind::Example => {
+                src_header_lines.insert(bs, ());
+                for (ls, _) in &lines_spans {
+                    if *ls >= interior.0 && *ls < interior.1 {
+                        src_body_lines.insert(*ls, ());
+                    }
+                    // The #+END_SRC line itself is a muted header too.
+                    if *ls >= interior.1 && *ls < be {
+                        src_header_lines.insert(*ls, ());
+                    }
                 }
-                // The #+END_SRC line itself is a muted header too.
-                if *ls >= interior.1 && *ls < be {
-                    src_header_lines.insert(*ls, ());
+                folds.push(FoldRange {
+                    key: bs,
+                    kind: FoldKind::SrcBlock,
+                    start: interior.0,
+                    end: interior.1,
+                });
+            }
+            BlockKind::Export | BlockKind::Comment => {
+                let (headers, bodies) = if block.kind() == BlockKind::Export {
+                    (&mut export_header_lines, &mut export_body_lines)
+                } else {
+                    (&mut comment_header_lines, &mut comment_body_lines)
+                };
+                headers.insert(bs, ());
+                for (ls, _) in &lines_spans {
+                    if *ls >= interior.0 && *ls < interior.1 {
+                        bodies.insert(*ls, ());
+                    }
+                    if *ls >= interior.1 && *ls < be {
+                        headers.insert(*ls, ());
+                    }
+                }
+                folds.push(FoldRange {
+                    key: bs,
+                    kind: FoldKind::GreaterBlock,
+                    start: interior.0,
+                    end: be,
+                });
+            }
+            BlockKind::Quote | BlockKind::Center | BlockKind::Special | BlockKind::Verse => {
+                let (label, chip) = match block.kind() {
+                    BlockKind::Quote => ("Quote".to_string(), RunStyle::MetaChip),
+                    BlockKind::Center => ("Center".to_string(), RunStyle::MetaChip),
+                    BlockKind::Verse => ("Verse".to_string(), RunStyle::MetaChip),
+                    _ => {
+                        let name = block.name().unwrap_or_else(|| block.block_name());
+                        let chip = match name.to_ascii_lowercase().as_str() {
+                            "note" => RunStyle::NoteChip,
+                            "warning" => RunStyle::WarningChip,
+                            "tip" => RunStyle::TipChip,
+                            _ => RunStyle::MetaChip,
+                        };
+                        // Display label title-cased (`note` -> `Note`).
+                        let label = match name.chars().next() {
+                            Some(f) if f.is_ascii_alphabetic() => {
+                                f.to_ascii_uppercase().to_string() + &name[f.len_utf8()..]
+                            }
+                            _ => name.clone(),
+                        };
+                        (label, chip)
+                    }
+                };
+                for (ls, _) in &lines_spans {
+                    let role = if *ls == bs {
+                        Some(GreaterRole::Begin)
+                    } else if *ls >= interior.0 && *ls < interior.1 {
+                        Some(GreaterRole::Body)
+                    } else if *ls >= interior.1 && *ls < be {
+                        Some(GreaterRole::End)
+                    } else {
+                        None
+                    };
+                    if let Some(role) = role {
+                        greater_by_line.insert(
+                            *ls,
+                            GreaterLine {
+                                start: bs,
+                                label: label.clone(),
+                                chip,
+                                role,
+                            },
+                        );
+                    }
+                }
+                folds.push(FoldRange {
+                    key: bs,
+                    kind: FoldKind::GreaterBlock,
+                    start: interior.0,
+                    end: be,
+                });
+            }
+            BlockKind::Dynamic => {
+                dynamic_header_lines.insert(bs, ());
+                for (ls, _) in &lines_spans {
+                    if *ls >= interior.1 && *ls < be {
+                        dynamic_header_lines.insert(*ls, ());
+                    }
+                }
+                folds.push(FoldRange {
+                    key: bs,
+                    kind: FoldKind::GreaterBlock,
+                    start: interior.0,
+                    end: be,
+                });
+            }
+        }
+    }
+    // LaTeX environments: begin/end lines are headers, the rest raw body.
+    for env in doc.map::<orgcst::LatexEnvironment>() {
+        let (bs, be) = sz(env.latex_range());
+        let begin_line = lines_spans
+            .iter()
+            .map(|(ls, _)| *ls)
+            .filter(|ls| *ls <= bs)
+            .last();
+        let end_line = lines_spans
+            .iter()
+            .map(|(ls, _)| *ls)
+            .filter(|ls| *ls <= be.saturating_sub(1).max(bs))
+            .last();
+        if let (Some(bl), Some(el)) = (begin_line, end_line) {
+            for (ls, _) in &lines_spans {
+                if *ls == bl || *ls == el {
+                    latex_header_lines.insert(*ls, ());
+                } else if *ls > bl && *ls < el {
+                    latex_body_lines.insert(*ls, ());
                 }
             }
-            folds.push(FoldRange {
-                key: bs,
-                kind: FoldKind::SrcBlock,
-                start: interior.0,
-                end: interior.1,
-            });
+        }
+    }
+    // Comment lines and fixed-width areas (incl. `#​+RESULTS:` output).
+    let mut comment_line_lines: std::collections::HashSet<usize> = Default::default();
+    for c in doc.map::<orgcst::Comment>() {
+        let (s, e) = sz(c.range());
+        for (ls, _) in &lines_spans {
+            if *ls >= s && *ls < e {
+                comment_line_lines.insert(*ls);
+            }
+        }
+    }
+    let mut fixed_width_lines: std::collections::HashSet<usize> = Default::default();
+    for fw in doc.map::<orgcst::FixedWidth>() {
+        let (s, e) = sz(fw.range());
+        for (ls, _) in &lines_spans {
+            if *ls >= s && *ls < e {
+                fixed_width_lines.insert(*ls);
+            }
+        }
+    }
+    // Footnote definitions and their first references.
+    let mut footnote_defs: HashMap<String, usize> = HashMap::new();
+    let mut footnote_def_lines: HashMap<usize, usize> = HashMap::new();
+    for def in doc.footnote_definitions() {
+        let (ds, de) = sz(def.range());
+        if let Some(lr) = def.part_content_range(FootnotePart::Label) {
+            let label = doc.slice(lr).to_string();
+            footnote_defs.insert(label, ds);
+        }
+        for (ls, _) in &lines_spans {
+            if *ls >= ds && *ls < de {
+                footnote_def_lines.insert(*ls, ds);
+            }
+        }
+    }
+    let mut footnote_first_ref: HashMap<String, usize> = HashMap::new();
+    for r in doc.footnote_references() {
+        if r.shape() == FootnoteShape::Named {
+            if let Some(lr) = r.label() {
+                let label = doc.slice(lr).to_string();
+                footnote_first_ref
+                    .entry(label)
+                    .or_insert_with(|| sz(r.range()).0);
+            }
+        }
+    }
+    // Clocks (their timestamps are excluded from doc.objects()).
+    let mut clocks: Vec<orgcst::Clock> = doc.clocks().collect();
+    clocks.sort_by_key(|c| sz(c.range()).0);
+    let mut clock_line_starts: std::collections::HashSet<usize> = Default::default();
+    for c in &clocks {
+        let (s, _) = sz(c.range());
+        if let Some(ls) = lines_spans
+            .iter()
+            .map(|(ls, _)| *ls)
+            .filter(|ls| *ls <= s)
+            .last()
+        {
+            clock_line_starts.insert(ls);
+        }
+    }
+    // Radio-link occurrences and macro definitions.
+    let radio_occs: Vec<(usize, usize)> = doc.radio_links().iter().map(|r| sz(r.range())).collect();
+    let mut macros: HashMap<String, (Vec<String>, String)> = HashMap::new();
+    for m in doc.macros() {
+        macros.insert(
+            m.name().to_string(),
+            (m.args().to_vec(), m.body().to_string()),
+        );
+    }
+    // Ordered-list display labels and hanging-indent anchors.
+    let mut ordered_labels: HashMap<usize, String> = HashMap::new();
+    let mut hang_by_line: HashMap<usize, usize> = HashMap::new();
+    for list in doc.map::<orgcst::PlainList>() {
+        let items: Vec<Item> = list.items().collect();
+        let mut next_num: Option<u64> = None;
+        let mut next_letter: Option<char> = None;
+        if list.kind() == orgcst::ListKind::Ordered {
+            if let Some(first) = items.first() {
+                match first.counter().and_then(|c| c.form()) {
+                    Some(orgcst::CounterForm::Number(n)) => next_num = Some(n as u64),
+                    Some(orgcst::CounterForm::Letter(c)) => next_letter = Some(c),
+                    None => match first.bullet().style() {
+                        orgcst::BulletStyle::Number(_) => {
+                            next_num = first
+                                .bullet()
+                                .text()
+                                .trim_end_matches(['.', ')'])
+                                .trim()
+                                .parse::<u64>()
+                                .ok();
+                        }
+                        orgcst::BulletStyle::LowerLetter(_) => {
+                            next_letter = first
+                                .bullet()
+                                .text()
+                                .chars()
+                                .find(|c| c.is_ascii_alphabetic())
+                                .map(|c| c.to_ascii_lowercase());
+                        }
+                        orgcst::BulletStyle::UpperLetter(_) => {
+                            next_letter = first
+                                .bullet()
+                                .text()
+                                .chars()
+                                .find(|c| c.is_ascii_alphabetic())
+                                .map(|c| c.to_ascii_uppercase());
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        }
+        for item in &items {
+            let (is, _) = sz(item.range());
+            if list.kind() == orgcst::ListKind::Ordered {
+                let delim = if item.bullet().text().trim_end().ends_with(')') {
+                    ")"
+                } else {
+                    "."
+                };
+                if let Some(n) = next_num {
+                    ordered_labels.insert(is, format!("{n}{delim}"));
+                    next_num = Some(n + 1);
+                } else if let Some(c) = next_letter {
+                    ordered_labels.insert(is, format!("{c}{delim}"));
+                    next_letter = char::from_u32(c as u32 + 1);
+                }
+            }
+            if let Some((ls, _)) = lines_spans
+                .iter()
+                .find(|(ls, le)| is >= *ls && is < *le.max(ls))
+            {
+                let text_start = sz(item.content_range()).0;
+                if text_start > *ls {
+                    hang_by_line.insert(*ls, text_start);
+                }
+            }
         }
     }
     for drawer in doc.drawers() {
@@ -451,8 +843,59 @@ pub fn build_with_doc(
         }
     }
 
-    let keyword_lines: std::collections::HashSet<usize> =
-        doc.keywords().map(|k| sz(k.range()).0).collect();
+    let mut keyword_lines: std::collections::HashSet<usize> = Default::default();
+    let mut keyword_by_line: HashMap<usize, orgcst::Keyword> = HashMap::new();
+    for k in doc.keywords() {
+        let ls = sz(k.range()).0;
+        keyword_lines.insert(ls);
+        keyword_by_line.insert(ls, k);
+    }
+    let mut babel_by_line: HashMap<usize, orgcst::BabelCall> = HashMap::new();
+    for bc in doc.map::<orgcst::BabelCall>() {
+        babel_by_line.insert(sz(bc.range()).0, bc);
+    }
+    // CAPTION lines affiliated to an element holding a standalone
+    // image link: the editor shows the caption under the image, so
+    // the keyword line itself hides (revealed in source mode).
+    let mut image_caption_lines: std::collections::HashSet<usize> = Default::default();
+    {
+        use orgcst::ElementView as _;
+        for el in doc.elements() {
+            let Some(aff) = el.affiliated() else { continue };
+            let caps: Vec<_> = aff.captions().collect();
+            if caps.is_empty() {
+                continue;
+            }
+            let (es, ee) = sz(el.range());
+            let has_image = objects
+                .iter()
+                .filter_map(|o| match o {
+                    Object::Link(l) => Some(l),
+                    _ => None,
+                })
+                .any(|l| {
+                    let (ls2, le2) = sz(l.range());
+                    ls2 >= es && le2 <= ee && {
+                        let c = l.classified();
+                        matches!(&c.target, orgcst::LinkTarget::File { path, .. }
+                            if orgpaper_core::link::is_image_path(path))
+                    }
+                });
+            if has_image {
+                for cap in caps {
+                    let (cs, _) = sz(cap.range());
+                    if let Some(ls) = lines_spans
+                        .iter()
+                        .map(|(ls, _)| *ls)
+                        .filter(|ls| *ls <= cs)
+                        .last()
+                    {
+                        image_caption_lines.insert(ls);
+                    }
+                }
+            }
+        }
+    }
 
     let store = DecoStore {
         heading_by_line,
@@ -467,6 +910,28 @@ pub fn build_with_doc(
         drawer_header_lines,
         drawer_body_lines,
         keyword_lines,
+        keyword_by_line,
+        babel_by_line,
+        macros,
+        footnote_defs,
+        footnote_first_ref,
+        clocks,
+        clock_line_starts,
+        radio_occs,
+        greater_by_line,
+        export_header_lines,
+        export_body_lines,
+        comment_header_lines,
+        comment_body_lines,
+        latex_header_lines,
+        latex_body_lines,
+        dynamic_header_lines,
+        fixed_width_lines,
+        comment_line_lines,
+        footnote_def_lines,
+        ordered_labels,
+        hang_by_line,
+        image_caption_lines,
     };
 
     let mut lines: Vec<LineDeco> = Vec::with_capacity(lines_spans.len());
@@ -477,6 +942,7 @@ pub fn build_with_doc(
             src_end: *le,
             block,
             segs,
+            hang_src: store.hang_by_line.get(ls).copied(),
         });
     }
 
@@ -511,12 +977,42 @@ fn classify_line(
             planning_segs(store, doc, ls, le, reveal, today),
         )
     } else if store.src_header_lines.contains_key(&ls) {
-        (
-            BlockClass::SrcHeader,
-            vec![Seg::plain(ls, le, line_text, RunStyle::SrcHeader)],
-        )
+        (BlockClass::SrcHeader, header_line_segs(ls, le, line_text))
     } else if store.src_body_lines.contains_key(&ls) {
         (BlockClass::SrcBody, src_body_segs(ls, line_text))
+    } else if let Some(gl) = store.greater_by_line.get(&ls) {
+        let class = if gl.label == "Center" {
+            BlockClass::CenterBlock { start: gl.start }
+        } else {
+            BlockClass::GreaterBlock { start: gl.start }
+        };
+        (class, greater_segs(store, doc, ls, le, reveal, today, gl))
+    } else if store.comment_header_lines.contains_key(&ls) {
+        (
+            BlockClass::CommentBlock,
+            header_line_segs(ls, le, line_text),
+        )
+    } else if store.comment_body_lines.contains_key(&ls) {
+        (
+            BlockClass::CommentBlock,
+            vec![Seg::plain(ls, le, line_text, RunStyle::MonoMuted)],
+        )
+    } else if store.export_header_lines.contains_key(&ls) {
+        (BlockClass::ExportBlock, header_line_segs(ls, le, line_text))
+    } else if store.export_body_lines.contains_key(&ls) {
+        (BlockClass::ExportBlock, src_body_segs(ls, line_text))
+    } else if store.latex_header_lines.contains_key(&ls) {
+        (BlockClass::LatexBlock, header_line_segs(ls, le, line_text))
+    } else if store.latex_body_lines.contains_key(&ls) {
+        (
+            BlockClass::LatexBlock,
+            vec![Seg::plain(ls, le, line_text, RunStyle::MonoMuted)],
+        )
+    } else if store.dynamic_header_lines.contains_key(&ls) {
+        (
+            BlockClass::DynamicHeader,
+            header_line_segs(ls, le, line_text),
+        )
     } else if store.drawer_header_lines.contains_key(&ls) {
         (
             BlockClass::DrawerHeader,
@@ -548,12 +1044,35 @@ fn classify_line(
         // A `#+TBLFM:` line gets its Recalculate button painted at
         // the right edge of the line by the editor (keyed off
         // `store.tblfm_lines`), so the line's own text is untouched.
+        (BlockClass::Keyword, keyword_segs(store, doc, ls, le))
+    } else if store.fixed_width_lines.contains(&ls) {
         (
-            BlockClass::Keyword,
+            BlockClass::FixedWidth,
+            vec![Seg::plain(ls, le, line_text, RunStyle::MonoMuted)],
+        )
+    } else if store.comment_line_lines.contains(&ls) {
+        (
+            BlockClass::CommentLine,
             vec![Seg::plain(ls, le, line_text, RunStyle::Muted)],
         )
+    } else if let Some(def_start) = store.footnote_def_lines.get(&ls) {
+        (
+            BlockClass::FootnoteDef {
+                def_start: *def_start,
+            },
+            footnote_def_segs(store, doc, ls, le, reveal, today, *def_start),
+        )
+    } else if store.clock_line_starts.contains(&ls) {
+        let mut sp = clock_specials(store, doc, ls, le, reveal, today);
+        (
+            BlockClass::ClockLine,
+            merge_line(ls, le, &mut sp, RunStyle::Body, line_text),
+        )
     } else {
-        (BlockClass::Body, body_segs(store, doc, ls, le, reveal, today))
+        (
+            BlockClass::Body,
+            body_segs(store, doc, ls, le, reveal, today),
+        )
     }
 }
 
@@ -619,6 +1138,278 @@ fn is_horizontal_rule(line: &str) -> bool {
     t.len() >= 5 && t.chars().all(|c| c == '-')
 }
 
+fn super_char(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '⁰',
+        '1' => '¹',
+        '2' => '²',
+        '3' => '³',
+        '4' => '⁴',
+        '5' => '⁵',
+        '6' => '⁶',
+        '7' => '⁷',
+        '8' => '⁸',
+        '9' => '⁹',
+        '+' => '⁺',
+        '-' => '⁻',
+        '=' => '⁼',
+        '(' => '⁽',
+        ')' => '⁾',
+        'a' => 'ᵃ',
+        'b' => 'ᵇ',
+        'c' => 'ᶜ',
+        'd' => 'ᵈ',
+        'e' => 'ᵉ',
+        'f' => 'ᶠ',
+        'g' => 'ᵍ',
+        'h' => 'ʰ',
+        'i' => 'ⁱ',
+        'j' => 'ʲ',
+        'k' => 'ᵏ',
+        'l' => 'ˡ',
+        'm' => 'ᵐ',
+        'n' => 'ⁿ',
+        'o' => 'ᵒ',
+        'p' => 'ᵖ',
+        'r' => 'ʳ',
+        's' => 'ˢ',
+        't' => 'ᵗ',
+        'u' => 'ᵘ',
+        'v' => 'ᵛ',
+        'w' => 'ʷ',
+        'x' => 'ˣ',
+        'y' => 'ʸ',
+        'z' => 'ᶻ',
+        'A' => 'ᴬ',
+        'B' => 'ᴮ',
+        'D' => 'ᴰ',
+        'E' => 'ᴱ',
+        'G' => 'ᴳ',
+        'H' => 'ᴴ',
+        'I' => 'ᴵ',
+        'J' => 'ᴶ',
+        'K' => 'ᴷ',
+        'L' => 'ᴸ',
+        'M' => 'ᴹ',
+        'N' => 'ᴺ',
+        'O' => 'ᴼ',
+        'P' => 'ᴾ',
+        'R' => 'ᴿ',
+        'T' => 'ᵀ',
+        'U' => 'ᵁ',
+        'V' => 'ⱽ',
+        'W' => 'ᵂ',
+        'β' => 'ᵝ',
+        'γ' => 'ᵞ',
+        'δ' => 'ᵟ',
+        'θ' => 'ᶿ',
+        'φ' => 'ᵠ',
+        'χ' => 'ᵡ',
+        _ => return None,
+    })
+}
+
+fn sub_char(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '₀',
+        '1' => '₁',
+        '2' => '₂',
+        '3' => '₃',
+        '4' => '₄',
+        '5' => '₅',
+        '6' => '₆',
+        '7' => '₇',
+        '8' => '₈',
+        '9' => '₉',
+        '+' => '₊',
+        '-' => '₋',
+        '=' => '₌',
+        '(' => '₍',
+        ')' => '₎',
+        'a' => 'ₐ',
+        'e' => 'ₑ',
+        'h' => 'ₕ',
+        'i' => 'ᵢ',
+        'j' => 'ⱼ',
+        'k' => 'ₖ',
+        'l' => 'ₗ',
+        'm' => 'ₘ',
+        'n' => 'ₙ',
+        'o' => 'ₒ',
+        'p' => 'ₚ',
+        'r' => 'ᵣ',
+        's' => 'ₛ',
+        't' => 'ₜ',
+        'u' => 'ᵤ',
+        'v' => 'ᵥ',
+        'x' => 'ₓ',
+        'β' => 'ᵦ',
+        'γ' => 'ᵧ',
+        _ => return None,
+    })
+}
+
+fn map_script_text(text: &str, superscript: bool) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(if superscript {
+            super_char(c)?
+        } else {
+            sub_char(c)?
+        });
+    }
+    Some(out)
+}
+
+/// Replace `\name` entity spellings in a plain text slice with their
+/// glyphs (used for script bodies, whose inner objects we do not
+/// segment in v1). Longest known-name prefix wins, like the parser.
+fn expand_entities_in_text(text: &str, doc: &Document) -> String {
+    if !text.contains('\\') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        if bytes[i] == b'\\' {
+            let start = i + 1;
+            let mut end = start;
+            while end < text.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            let mut done = false;
+            let mut l = end;
+            while l > start {
+                let name = &text[start..l];
+                if let Some(def) = doc.config().entity_get(name) {
+                    out.push_str(def.utf8());
+                    i = l;
+                    if text[i..].starts_with("{}") {
+                        i += 2;
+                    }
+                    done = true;
+                    break;
+                }
+                l -= 1;
+            }
+            if done {
+                continue;
+            }
+            out.push('\\');
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Substitute `$1`, `$2`… in a `#+MACRO:` body with call arguments
+/// (missing arguments expand to empty, as in Emacs).
+fn expand_macro_body(body: &str, args: &[String]) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            let mut num = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    num.push(chars.next().unwrap());
+                } else {
+                    break;
+                }
+            }
+            if num.is_empty() {
+                out.push('$');
+            } else if let Ok(n) = num.parse::<usize>() {
+                if n >= 1 {
+                    if let Some(a) = args.get(n - 1) {
+                        out.push_str(a);
+                    }
+                } else {
+                    out.push('$');
+                    out.push_str(&num);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Strip one markup layer (`=30=` / `~x~` → `30` / `x`) when the whole
+/// argument is wrapped; used for macro arguments shown as results.
+fn strip_one_markup_layer(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() >= 3 {
+        let (f, l) = (b[0], b[b.len() - 1]);
+        if f == l && matches!(f, b'=' | b'~') && !s[1..s.len() - 1].contains(f as char) {
+            return &s[1..s.len() - 1];
+        }
+    }
+    s
+}
+
+fn chip_seg(s: usize, e: usize, label: &str, style: RunStyle) -> Seg {
+    Seg {
+        src_start: s,
+        src_end: e,
+        display: format!(" {label} "),
+        style,
+        widget: None,
+    }
+}
+
+/// A chip carries one padding space inside each side; when the source
+/// already has a space next to it, swallow that space into the chip's
+/// range instead of doubling it. Chip-to-chip adjacency keeps both
+/// paddings (the gap belongs to both chips).
+fn tighten_chip_spaces(out: &mut Vec<Seg>) {
+    // Hidden (empty-display) segments may sit between a chip and its
+    // visible neighbour (e.g. `src_` before the language chip): look
+    // past them, and shrink the hidden span by the swallowed byte so
+    // ranges stay contiguous.
+    let mut i = 0usize;
+    while i < out.len() {
+        if is_chip_style(out[i].style) && out[i].display.starts_with(' ') {
+            if let Some(j) = (0..i).rev().find(|&j| !out[j].display.is_empty()) {
+                if !is_chip_style(out[j].style)
+                    && out[j].display.ends_with(' ')
+                    && out[j].src_end <= out[i].src_start
+                {
+                    out[j].display.pop();
+                    out[j].src_end -= 1;
+                    out[i].src_start -= 1;
+                    if i > j + 1 {
+                        out[i - 1].src_end -= 1;
+                    }
+                }
+            }
+        }
+        if is_chip_style(out[i].style) && out[i].display.ends_with(' ') {
+            if let Some(j) = (i + 1..out.len()).find(|&j| !out[j].display.is_empty()) {
+                if !is_chip_style(out[j].style)
+                    && out[j].display.starts_with(' ')
+                    && out[i].src_end <= out[j].src_start
+                {
+                    out[j].display.remove(0);
+                    out[j].src_start += 1;
+                    out[i].src_end += 1;
+                    if j > i + 1 {
+                        out[i + 1].src_start += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.retain(|s| !(s.display.is_empty() && s.src_start == s.src_end));
+}
+
 /// Merge sorted special segments (absolute source ranges within the line)
 /// with plain text between them.
 fn merge_line(
@@ -652,6 +1443,7 @@ fn merge_line(
             base_style,
         ));
     }
+    tighten_chip_spaces(&mut out);
     out
 }
 
@@ -773,7 +1565,14 @@ fn heading_segs(
     merge_line(ls, le, &mut specials, style, text)
 }
 
-fn planning_segs(store: &DecoStore, doc: &Document, ls: usize, le: usize, reveal: RevealCtx, today: Date) -> Vec<Seg> {
+fn planning_segs(
+    store: &DecoStore,
+    doc: &Document,
+    ls: usize,
+    le: usize,
+    reveal: RevealCtx,
+    today: Date,
+) -> Vec<Seg> {
     let text = &doc.source()[ls..le];
     if reveal.all {
         return vec![Seg::plain(ls, le, text, RunStyle::Faint)];
@@ -810,6 +1609,425 @@ fn planning_segs(store: &DecoStore, doc: &Document, ls: usize, le: usize, reveal
     merge_line(ls, le, &mut specials, RunStyle::Muted, text)
 }
 
+/// Segments for one Org object. `base` is the surrounding text style
+/// (Body in body lines, Heading in titles); `line_end` clips objects
+/// whose range runs past the line (line breaks include the newline).
+/// Shared by heading titles and body lines — the two used to carry
+/// copy-pasted match arms.
+fn one_object_segs(
+    store: &DecoStore,
+    doc: &Document,
+    obj: &Object,
+    reveal_el: bool,
+    base: RunStyle,
+    today: Date,
+    line_end: usize,
+) -> Vec<Seg> {
+    let mut out: Vec<Seg> = Vec::new();
+    let (s, e) = sz(obj.range());
+    let raw_of = |r: orgcst::TextRange| doc.slice(r).to_string();
+    match obj {
+        Object::Markup(m) => {
+            let raw = doc.slice(m.range());
+            let marker = m.kind().marker();
+            let dlen = raw
+                .chars()
+                .take_while(|c| *c == marker)
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            let style = match m.kind() {
+                MarkupKind::Bold => RunStyle::Bold,
+                MarkupKind::Italic => RunStyle::Italic,
+                MarkupKind::Underline => RunStyle::Underline,
+                MarkupKind::StrikeThrough => RunStyle::Strike,
+                MarkupKind::Code | MarkupKind::Verbatim => RunStyle::Code,
+            };
+            if dlen == 0 || dlen * 2 >= raw.len() {
+                // No content between delimiters (e.g. typing "***"
+                // bold opener): show the raw text as-is.
+                out.push(Seg::plain(s, e, raw, style));
+            } else {
+                if reveal_el {
+                    out.push(Seg::plain(s, s + dlen, &raw[..dlen], RunStyle::Faint));
+                } else {
+                    out.push(Seg::hidden(s, s + dlen));
+                }
+                out.push(Seg::plain(
+                    s + dlen,
+                    e - dlen,
+                    &raw[dlen..raw.len() - dlen],
+                    style,
+                ));
+                if reveal_el {
+                    out.push(Seg::plain(
+                        e - dlen,
+                        e,
+                        &raw[raw.len() - dlen..],
+                        RunStyle::Faint,
+                    ));
+                } else {
+                    out.push(Seg::hidden(e - dlen, e));
+                }
+            }
+        }
+        Object::Link(link) => {
+            if reveal_el {
+                out.push(Seg::plain(
+                    s,
+                    e,
+                    doc.slice(link.range()),
+                    RunStyle::LinkPathRaw,
+                ));
+            } else if let Some(desc) = link.description() {
+                let (ds, de) = sz(desc.range());
+                out.push(Seg::hidden(s, ds));
+                out.push(Seg::plain(
+                    ds,
+                    de,
+                    doc.slice(desc.range()),
+                    RunStyle::LinkText,
+                ));
+                out.push(Seg::hidden(de, e));
+            } else {
+                out.push(Seg::plain(
+                    s,
+                    e,
+                    doc.slice(link.range()),
+                    RunStyle::LinkText,
+                ));
+            }
+        }
+        Object::Timestamp(ts) => {
+            if reveal_el {
+                out.push(Seg::plain(
+                    s,
+                    e,
+                    doc.slice(ts.range()),
+                    RunStyle::TimestampChip,
+                ));
+            } else if let Some(data) = TimestampData::from_org(ts) {
+                out.push(Seg {
+                    src_start: s,
+                    src_end: e,
+                    display: format!(" {} ", humanize_timestamp(&data, today)),
+                    style: RunStyle::TimestampChip,
+                    widget: None,
+                });
+            }
+        }
+        Object::StatisticsCookie(_) => {
+            out.push(Seg {
+                src_start: s,
+                src_end: e,
+                display: doc.slice(obj.range()).to_string(),
+                style: RunStyle::CookieChip,
+                widget: None,
+            });
+        }
+        Object::Entity(ent) => {
+            let display = if reveal_el {
+                raw_of(ent.range())
+            } else {
+                doc.config()
+                    .entity_get(&ent.name())
+                    .map(|def| def.utf8().to_string())
+                    .unwrap_or_else(|| raw_of(ent.range()))
+            };
+            out.push(Seg::plain(s, e, &display, base));
+        }
+        Object::Subscript(v) => {
+            script_segs(
+                doc,
+                s,
+                e,
+                v.part_content_range(ScriptPart::Body),
+                false,
+                reveal_el,
+                base,
+                &mut out,
+            );
+        }
+        Object::Superscript(v) => {
+            script_segs(
+                doc,
+                s,
+                e,
+                v.part_content_range(ScriptPart::Body),
+                true,
+                reveal_el,
+                base,
+                &mut out,
+            );
+        }
+        Object::FootnoteReference(fr) => match fr.shape() {
+            FootnoteShape::Named => {
+                let label_range = fr.label().map(sz);
+                let label = label_range
+                    .map(|(ls, le)| doc.source()[ls..le].to_string())
+                    .unwrap_or_default();
+                let target = store.footnote_defs.get(&label).copied();
+                if reveal_el {
+                    out.push(Seg {
+                        src_start: s,
+                        src_end: e,
+                        display: raw_of(fr.range()),
+                        style: base,
+                        widget: target.map(|t| WidgetKind::FootnoteJump { target: t }),
+                    });
+                } else if let Some(mapped) = map_script_text(&label, true) {
+                    out.push(Seg {
+                        src_start: s,
+                        src_end: e,
+                        display: mapped,
+                        style: base,
+                        widget: target.map(|t| WidgetKind::FootnoteJump { target: t }),
+                    });
+                } else {
+                    let mut seg = chip_seg(s, e, &label, RunStyle::MetaChip);
+                    seg.widget = target.map(|t| WidgetKind::FootnoteJump { target: t });
+                    out.push(seg);
+                }
+            }
+            FootnoteShape::Inline | FootnoteShape::Anonymous => {
+                out.push(Seg::plain(s, e, &raw_of(fr.range()), RunStyle::Muted));
+            }
+        },
+        Object::Macro(m) => {
+            if reveal_el {
+                out.push(Seg::plain(s, e, &raw_of(m.range()), RunStyle::Muted));
+            } else {
+                let name = m.name();
+                let args = m.arguments();
+                out.push(chip_seg(
+                    s,
+                    e,
+                    &["{{{", &name, "}}}"].concat(),
+                    RunStyle::MetaChip,
+                ));
+                // Zero-width segment at the node end carries the
+                // expansion (defined macro body, or bare arguments).
+                if let Some((_, body)) = store.macros.get(&name) {
+                    let expanded = expand_macro_body(body, &args);
+                    if !expanded.is_empty() {
+                        out.push(Seg {
+                            src_start: e,
+                            src_end: e,
+                            display: expanded,
+                            style: RunStyle::Muted,
+                            widget: None,
+                        });
+                    }
+                } else if !args.is_empty() {
+                    let disp = args
+                        .iter()
+                        .map(|a| strip_one_markup_layer(a))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push(Seg {
+                        src_start: e,
+                        src_end: e,
+                        display: disp,
+                        style: RunStyle::Code,
+                        widget: None,
+                    });
+                }
+            }
+        }
+        Object::Target(t) => {
+            if reveal_el {
+                out.push(Seg::plain(s, e, &raw_of(t.range()), RunStyle::Muted));
+            } else {
+                let (ns, ne) = sz(t.name_range());
+                out.push(Seg::hidden(s, ns));
+                out.push(chip_seg(ns, ne, &t.name(), RunStyle::MetaChip));
+                out.push(Seg::hidden(ne, e));
+            }
+        }
+        Object::RadioTarget(r) => {
+            if reveal_el {
+                out.push(Seg::plain(s, e, &raw_of(r.range()), RunStyle::Muted));
+            } else {
+                let (ks, ke) = sz(r.key_range());
+                out.push(Seg::hidden(s, ks));
+                out.push(chip_seg(ks, ke, &raw_of(r.key_range()), RunStyle::MetaChip));
+                out.push(Seg::hidden(ke, e));
+            }
+        }
+        Object::Citation(c) => {
+            if reveal_el {
+                out.push(Seg::plain(s, e, &raw_of(c.range()), RunStyle::Muted));
+            } else {
+                // `[cite` (+ `/style`) and the closing `]` hide; each
+                // `@key` becomes a muted chip. Prefixes/suffixes and
+                // separators stay as muted plain text (visual only —
+                // no citation processor in v1).
+                let opener_end = match c.style() {
+                    Some(r) => sz(r).1 + 1, // + ':'
+                    None => s + 6,          // "[cite:"
+                }
+                .min(e);
+                out.push(Seg::hidden(s, opener_end));
+                let mut cur = opener_end;
+                for r in c.references() {
+                    let (rs, _re) = sz(r.range());
+                    if rs > cur {
+                        out.push(Seg::plain(cur, rs, &doc.source()[cur..rs], RunStyle::Muted));
+                        cur = rs;
+                    }
+                    if let Some(pr) = r.part_range(orgcst::CitationReferencePart::Prefix) {
+                        let (ps, pe) = sz(pr);
+                        if pe > ps {
+                            out.push(Seg::plain(ps, pe, &doc.source()[ps..pe], RunStyle::Muted));
+                            cur = pe;
+                        }
+                    }
+                    let key = r.key();
+                    if let Some(kr) = r.part_content_range(orgcst::CitationReferencePart::Key) {
+                        let (ks, ke) = sz(kr);
+                        let at = ks.saturating_sub(1);
+                        out.push(chip_seg(at, ke, &format!("@{key}"), RunStyle::MetaChip));
+                        cur = ke;
+                    }
+                    if let Some(sr) = r.part_range(orgcst::CitationReferencePart::Suffix) {
+                        let (ss, se) = sz(sr);
+                        if se > ss {
+                            out.push(Seg::plain(ss, se, &doc.source()[ss..se], RunStyle::Muted));
+                            cur = se;
+                        }
+                    }
+                }
+                if cur < e.saturating_sub(1) {
+                    out.push(Seg::plain(
+                        cur,
+                        e - 1,
+                        &doc.source()[cur..e - 1],
+                        RunStyle::Muted,
+                    ));
+                }
+                if e > s {
+                    out.push(Seg::hidden(e - 1, e));
+                }
+            }
+        }
+        Object::CitationReference(r) => {
+            if reveal_el {
+                out.push(Seg::plain(s, e, &raw_of(r.range()), RunStyle::Muted));
+            } else {
+                out.push(chip_seg(s, e, &format!("@{}", r.key()), RunStyle::MetaChip));
+            }
+        }
+        Object::InlineSrcBlock(v) => {
+            let lang = v.part_content_range(InlineSrcPart::Language).map(sz);
+            let body = v.part_content_range(InlineSrcPart::Body).map(sz);
+            match (lang, body) {
+                (Some((ls, le)), Some((bs, be))) if !reveal_el => {
+                    let lang_text = doc.source()[ls..le].to_string();
+                    out.push(Seg::hidden(s, ls));
+                    out.push(chip_seg(ls, le, &lang_text, RunStyle::MetaChip));
+                    if bs > le {
+                        // Parameters (if any) plus the `{` itself
+                        // (body content starts right after it).
+                        out.push(Seg::hidden(le, bs));
+                    }
+                    out.extend(src_body_segs(bs, &doc.source()[bs..be]));
+                    out.push(Seg::hidden(be, e));
+                }
+                _ => out.push(Seg::plain(s, e, &raw_of(v.range()), RunStyle::MonoMuted)),
+            }
+        }
+        Object::InlineBabelCall(v) => {
+            let name = v.part_content_range(InlineBabelCallPart::Name).map(sz);
+            let args = v.part_range(InlineBabelCallPart::Arguments).map(sz);
+            match (name, args) {
+                (Some((ns, ne)), Some((as_, ae))) if !reveal_el => {
+                    let name_text = doc.source()[ns..ne].to_string();
+                    out.push(Seg::hidden(s, ns));
+                    out.push(chip_seg(ns, ne, &name_text, RunStyle::MetaChip));
+                    if as_ > ne {
+                        out.push(Seg::hidden(ne, as_));
+                    }
+                    out.push(Seg::plain(as_, ae, &doc.source()[as_..ae], RunStyle::Code));
+                    out.push(Seg::hidden(ae, e));
+                }
+                _ => out.push(Seg::plain(s, e, &raw_of(v.range()), RunStyle::MonoMuted)),
+            }
+        }
+        Object::ExportSnippet(v) => {
+            let backend = v.part_content_range(ExportSnippetPart::Backend).map(sz);
+            let value = v.part_content_range(ExportSnippetPart::Value).map(sz);
+            match (backend, value) {
+                (Some((bs, be)), Some((vs, ve))) if !reveal_el => {
+                    let backend_text = doc.source()[bs..be].to_string();
+                    out.push(Seg::hidden(s, bs));
+                    out.push(chip_seg(
+                        bs,
+                        be,
+                        &format!("@@{backend_text}"),
+                        RunStyle::MetaChip,
+                    ));
+                    if ve > vs {
+                        out.push(Seg::plain(
+                            vs,
+                            ve,
+                            &doc.source()[vs..ve],
+                            RunStyle::MonoMuted,
+                        ));
+                    }
+                    out.push(Seg::hidden(ve, e));
+                }
+                _ => out.push(Seg::plain(s, e, &raw_of(v.range()), RunStyle::MonoMuted)),
+            }
+        }
+        Object::LatexFragment(_) => {
+            out.push(Seg::plain(s, e, &raw_of(obj.range()), RunStyle::Muted));
+        }
+        Object::LineBreak(_) => {
+            // Range includes the trailing newline; clip to the line.
+            // Live mode only draws the muted marker — a real forced
+            // break is export semantics (roadmap).
+            let ce = e.min(line_end);
+            if ce > s {
+                out.push(Seg::plain(s, ce, &doc.source()[s..ce], RunStyle::Faint));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn script_segs(
+    doc: &Document,
+    s: usize,
+    e: usize,
+    body_range: Option<orgcst::TextRange>,
+    superscript: bool,
+    reveal_el: bool,
+    base: RunStyle,
+    out: &mut Vec<Seg>,
+) {
+    let Some(body_r) = body_range else {
+        out.push(Seg::plain(
+            s,
+            e,
+            doc.slice(orgcst::TextRange::new((s as u32).into(), (e as u32).into())),
+            base,
+        ));
+        return;
+    };
+    let (bs, be) = sz(body_r);
+    if reveal_el {
+        out.push(Seg::plain(s, e, &doc.source()[s..e], base));
+        return;
+    }
+    out.push(Seg::hidden(s, bs));
+    let body_text = expand_entities_in_text(&doc.source()[bs..be], doc);
+    let display = map_script_text(&body_text, superscript).unwrap_or(body_text);
+    out.push(Seg::plain(bs, be, &display, base));
+    if be < e {
+        out.push(Seg::hidden(be, e));
+    }
+}
+
 fn object_segs_in(
     store: &DecoStore,
     doc: &Document,
@@ -817,8 +2035,8 @@ fn object_segs_in(
     range_end: usize,
     reveal: RevealCtx,
     _inner_text: &str,
-    line_start: usize,
-    _base_style: RunStyle,
+    _line_start: usize,
+    base_style: RunStyle,
     today: Date,
 ) -> Vec<Seg> {
     let mut out = Vec::new();
@@ -827,86 +2045,146 @@ fn object_segs_in(
         if s < range_start || e > range_end {
             continue;
         }
-        let reveal_el = reveal.on_element(s, e);
-        match obj {
-            Object::Markup(m) => {
-                let raw = doc.slice(m.range());
-                let marker = m.kind().marker();
-                let dlen = raw.chars().take_while(|c| *c == marker).count();
-                let style = match m.kind() {
-                    MarkupKind::Bold => RunStyle::Bold,
-                    MarkupKind::Italic => RunStyle::Italic,
-                    MarkupKind::Underline => RunStyle::Underline,
-                    MarkupKind::StrikeThrough => RunStyle::Strike,
-                    MarkupKind::Code | MarkupKind::Verbatim => RunStyle::Code,
-                };
-                if dlen == 0 || dlen * 2 >= raw.len() {
-                    // No content between delimiters (e.g. typing "***"
-                    // bold opener): show the raw text as-is.
-                    out.push(Seg::plain(s, e, raw, style));
-                } else {
-                    if reveal_el {
-                        out.push(Seg::plain(s, s + dlen, &raw[..dlen], RunStyle::Faint));
-                    } else {
-                        out.push(Seg::hidden(s, s + dlen));
-                    }
-                    out.push(Seg::plain(
-                        s + dlen,
-                        e - dlen,
-                        &raw[dlen..raw.len() - dlen],
-                        style,
-                    ));
-                    if reveal_el {
-                        out.push(Seg::plain(
-                            e - dlen,
-                            e,
-                            &raw[raw.len() - dlen..],
-                            RunStyle::Faint,
-                        ));
-                    } else {
-                        out.push(Seg::hidden(e - dlen, e));
-                    }
-                }
-            }
-            Object::Link(link) => {
-                let (ls2, le2) = (s, e);
-                if reveal_el {
-                    out.push(Seg::plain(
-                        ls2,
-                        le2,
-                        doc.slice(link.range()),
-                        RunStyle::LinkPathRaw,
-                    ));
-                } else if let Some(desc) = link.description() {
-                    let (ds, de) = sz(desc.range());
-                    out.push(Seg::hidden(ls2, ds));
-                    out.push(Seg::plain(
-                        ds,
-                        de,
-                        doc.slice(desc.range()),
-                        RunStyle::LinkText,
-                    ));
-                    out.push(Seg::hidden(de, le2));
-                } else {
-                    out.push(Seg::plain(
-                        ls2,
-                        le2,
-                        doc.slice(link.range()),
-                        RunStyle::LinkText,
-                    ));
-                }
-                let _ = line_start;
-            }
-            Object::Timestamp(ts) => {
-                if reveal_el {
-                    out.push(Seg::plain(
+        out.extend(one_object_segs(
+            store,
+            doc,
+            obj,
+            reveal.on_element(s, e),
+            base_style,
+            today,
+            range_end,
+        ));
+    }
+    out
+}
+
+/// `#+BEGIN_SRC python :var a=0` header line: marker muted, the
+/// language token as a keyword, switches/params monospace muted —
+/// all at the shared meta size (13.5), same as keyword lines.
+fn header_line_segs(ls: usize, le: usize, text: &str) -> Vec<Seg> {
+    let first_end = text
+        .find(|c: char| c == ' ' || c == '\t')
+        .unwrap_or(text.len());
+    let mut segs = vec![Seg::plain(
+        ls,
+        ls + first_end,
+        &text[..first_end],
+        RunStyle::SrcHeader,
+    )];
+    let mut i = first_end;
+    while i < text.len() && (text.as_bytes()[i] == b' ' || text.as_bytes()[i] == b'\t') {
+        i += 1;
+    }
+    if i >= text.len() {
+        return segs;
+    }
+    let tok_end = text[i..]
+        .find(|c: char| c == ' ' || c == '\t' || c == '[' || c == '(')
+        .map(|p| i + p)
+        .unwrap_or(text.len());
+    segs.push(Seg::plain(
+        ls + first_end,
+        ls + tok_end,
+        &text[first_end..tok_end],
+        RunStyle::MonoKeyword,
+    ));
+    if tok_end < text.len() {
+        segs.push(Seg::plain(
+            ls + tok_end,
+            le,
+            &text[tok_end..],
+            RunStyle::MetaMono,
+        ));
+    }
+    segs
+}
+
+/// `#+KEY: value` line: key muted, value monospace muted. A
+/// `#+RESULTS:` line gets a chip for the keyword itself.
+fn keyword_segs(store: &DecoStore, doc: &Document, ls: usize, le: usize) -> Vec<Seg> {
+    let text = &doc.source()[ls..le];
+    let Some(ci) = text.find(':') else {
+        return vec![Seg::plain(ls, le, text, RunStyle::Muted)];
+    };
+    let is_results = store
+        .keyword_by_line
+        .get(&ls)
+        .is_some_and(|k| k.key_eq("results"));
+    if is_results {
+        let mut segs = vec![chip_seg(ls, ls + ci, "RESULTS", RunStyle::MetaChip)];
+        if ls + ci < le {
+            segs.push(Seg::plain(ls + ci, le, &text[ci..], RunStyle::MetaMono));
+        }
+        return segs;
+    }
+    let mut segs = vec![Seg::plain(
+        ls,
+        ls + ci + 1,
+        &text[..ci + 1],
+        RunStyle::Muted,
+    )];
+    if ci + 1 < text.len() {
+        segs.push(Seg::plain(
+            ls + ci + 1,
+            le,
+            &text[ci + 1..],
+            RunStyle::MetaMono,
+        ));
+    }
+    segs
+}
+
+/// `#+call:name(args)` element line: callee name as a chip, rest meta.
+/// Visual only — babel execution is a non-goal in v1.
+fn babel_call_segs(store: &DecoStore, doc: &Document, ls: usize, le: usize) -> Vec<Seg> {
+    let text = &doc.source()[ls..le];
+    let Some(bc) = store.babel_by_line.get(&ls) else {
+        return vec![Seg::plain(ls, le, text, RunStyle::Muted)];
+    };
+    let Some(nr) = bc.part_content_range(orgcst::BabelCallPart::Name).map(sz) else {
+        return vec![Seg::plain(ls, le, text, RunStyle::Muted)];
+    };
+    let (ns, ne) = nr;
+    let mut segs = Vec::new();
+    if ns > ls {
+        segs.push(Seg::plain(ls, ns, &doc.source()[ls..ns], RunStyle::Muted));
+    }
+    segs.push(chip_seg(ns, ne, &doc.source()[ns..ne], RunStyle::MetaChip));
+    if ne < le {
+        segs.push(Seg::plain(
+            ne,
+            le,
+            &doc.source()[ne..le],
+            RunStyle::MetaMono,
+        ));
+    }
+    segs
+}
+
+/// Special segments for the clocks on one line: humanized timestamp
+/// chip + duration chip. ("CLOCK:" itself stays plain base text.)
+fn clock_specials(
+    store: &DecoStore,
+    doc: &Document,
+    ls: usize,
+    le: usize,
+    reveal: RevealCtx,
+    today: Date,
+) -> Vec<Seg> {
+    let mut specials = Vec::new();
+    for clock in store.clocks_within(ls, le) {
+        if let Some(ts) = clock.timestamp() {
+            let (s, e) = sz(ts.range());
+            if s >= ls && e <= le {
+                if reveal.on_element(s, e) {
+                    specials.push(Seg::plain(
                         s,
                         e,
                         doc.slice(ts.range()),
                         RunStyle::TimestampChip,
                     ));
-                } else if let Some(data) = TimestampData::from_org(ts) {
-                    out.push(Seg {
+                } else if let Some(data) = TimestampData::from_org(&ts) {
+                    specials.push(Seg {
                         src_start: s,
                         src_end: e,
                         display: format!(" {} ", humanize_timestamp(&data, today)),
@@ -915,22 +2193,136 @@ fn object_segs_in(
                     });
                 }
             }
-            Object::StatisticsCookie(_) => {
-                out.push(Seg {
-                    src_start: s,
-                    src_end: e,
-                    display: doc.slice(obj.range()).to_string(),
-                    style: RunStyle::CookieChip,
-                    widget: None,
-                });
+        }
+        if let Some(dr) = clock.part_range(ClockPart::Duration) {
+            let (s, e) = sz(dr);
+            if s >= ls && e <= le {
+                if reveal.on_element(s, e) {
+                    specials.push(Seg::plain(s, e, &doc.source()[s..e], RunStyle::MetaChip));
+                } else {
+                    specials.push(chip_seg(
+                        s,
+                        e,
+                        doc.source()[s..e].trim(),
+                        RunStyle::MetaChip,
+                    ));
+                }
             }
-            _ => {}
         }
     }
-    out
+    specials
 }
 
-fn body_segs(store: &DecoStore, doc: &Document, ls: usize, le: usize, reveal: RevealCtx, today: Date) -> Vec<Seg> {
+fn greater_segs(
+    store: &DecoStore,
+    doc: &Document,
+    ls: usize,
+    le: usize,
+    reveal: RevealCtx,
+    today: Date,
+    gl: &GreaterLine,
+) -> Vec<Seg> {
+    let text = &doc.source()[ls..le];
+    match gl.role {
+        GreaterRole::Begin => {
+            if reveal.all {
+                vec![Seg::plain(ls, le, text, RunStyle::Faint)]
+            } else {
+                vec![chip_seg(ls, le, &gl.label, gl.chip)]
+            }
+        }
+        GreaterRole::End => {
+            let show_raw = reveal.all || reveal.on_element(ls, le);
+            vec![Seg::plain(
+                ls,
+                le,
+                if show_raw { text } else { "" },
+                RunStyle::Faint,
+            )]
+        }
+        GreaterRole::Body => {
+            let base = if gl.label == "Verse" {
+                RunStyle::Muted
+            } else {
+                RunStyle::Body
+            };
+            body_segs_with_base(store, doc, ls, le, reveal, today, base)
+        }
+    }
+}
+
+fn footnote_def_segs(
+    store: &DecoStore,
+    doc: &Document,
+    ls: usize,
+    le: usize,
+    reveal: RevealCtx,
+    today: Date,
+    def_start: usize,
+) -> Vec<Seg> {
+    if ls != def_start {
+        return body_segs(store, doc, ls, le, reveal, today);
+    }
+    let text = &doc.source()[ls..le];
+    let Some(close) = text.find(']') else {
+        return body_segs(store, doc, ls, le, reveal, today);
+    };
+    let Some(label) = text.strip_prefix("[fn:").map(|t| &t[..close - 4]) else {
+        return body_segs(store, doc, ls, le, reveal, today);
+    };
+    let label_end = ls + close + 1;
+    let target = store.footnote_first_ref.get(label).copied();
+    let (display, style) = if reveal.on_element(ls, label_end) {
+        (text[..close + 1].to_string(), RunStyle::Body)
+    } else if let Some(mapped) = map_script_text(label, true) {
+        (mapped, RunStyle::Body)
+    } else {
+        (format!(" {label} "), RunStyle::MetaChip)
+    };
+    let mut specials = vec![Seg {
+        src_start: ls,
+        src_end: label_end,
+        display,
+        style,
+        widget: target.map(|t| WidgetKind::FootnoteJump { target: t }),
+    }];
+    for obj in store.objects_within(ls, le) {
+        let (s, e) = sz(obj.range());
+        if s >= label_end && e <= le {
+            specials.extend(one_object_segs(
+                store,
+                doc,
+                obj,
+                reveal.on_element(s, e),
+                RunStyle::Body,
+                today,
+                le,
+            ));
+        }
+    }
+    merge_line(ls, le, &mut specials, RunStyle::Body, text)
+}
+
+fn body_segs(
+    store: &DecoStore,
+    doc: &Document,
+    ls: usize,
+    le: usize,
+    reveal: RevealCtx,
+    today: Date,
+) -> Vec<Seg> {
+    body_segs_with_base(store, doc, ls, le, reveal, today, RunStyle::Body)
+}
+
+fn body_segs_with_base(
+    store: &DecoStore,
+    doc: &Document,
+    ls: usize,
+    le: usize,
+    reveal: RevealCtx,
+    today: Date,
+    base: RunStyle,
+) -> Vec<Seg> {
     let text = &doc.source()[ls..le];
     let mut specials: Vec<Seg> = Vec::new();
     // Checkbox of a list item starting on this line.
@@ -957,106 +2349,99 @@ fn body_segs(store: &DecoStore, doc: &Document, ls: usize, le: usize, reveal: Re
     // Objects within the line (timestamps use the real `today` here).
     for obj in store.objects_within(ls, le) {
         let (s, e) = sz(obj.range());
-        if s < ls || e > le {
+        if s < ls {
             continue;
         }
-        let reveal_el = reveal.on_element(s, e);
-        match obj {
-            Object::Markup(m) => {
-                let raw = doc.slice(m.range());
-                let marker = m.kind().marker();
-                let dlen = raw.chars().take_while(|c| *c == marker).count();
-                let style = match m.kind() {
-                    MarkupKind::Bold => RunStyle::Bold,
-                    MarkupKind::Italic => RunStyle::Italic,
-                    MarkupKind::Underline => RunStyle::Underline,
-                    MarkupKind::StrikeThrough => RunStyle::Strike,
-                    MarkupKind::Code | MarkupKind::Verbatim => RunStyle::Code,
+        // LineBreak ranges include the newline and run past `le`;
+        // the helper clips them to the line.
+        if e > le && !matches!(obj, Object::LineBreak(_)) {
+            continue;
+        }
+        specials.extend(one_object_segs(
+            store,
+            doc,
+            obj,
+            reveal.on_element(s, e.min(le)),
+            base,
+            today,
+            le,
+        ));
+    }
+    // Radio-link occurrences: prose matching a <<<target>>> definition
+    // (not a tree node; the query in orgcst finds them). Muted text —
+    // visual only in v1, no follow action.
+    for &(os, oe) in &store.radio_occs {
+        if os >= ls && oe <= le {
+            specials.push(Seg::plain(os, oe, &doc.source()[os..oe], RunStyle::Muted));
+        }
+    }
+    // List item extras starting on this line.
+    if let Some(item) = store.item_by_line.get(&ls) {
+        let (is, _ie) = sz(item.range());
+        if let Some(label) = store.ordered_labels.get(&is) {
+            let range = item
+                .part_range(ItemPart::Counter)
+                .or_else(|| item.part_range(ItemPart::Bullet));
+            if let Some(r) = range {
+                let (cs, ce) = sz(r);
+                let display = if reveal.on_element(cs, ce) {
+                    doc.source()[cs..ce].to_string()
+                } else {
+                    format!(" {label} ")
                 };
-                if dlen == 0 || dlen * 2 >= raw.len() {
-                    specials.push(Seg::plain(s, e, raw, style));
-                } else {
-                    if reveal_el {
-                        specials.push(Seg::plain(s, s + dlen, &raw[..dlen], RunStyle::Faint));
-                    } else {
-                        specials.push(Seg::hidden(s, s + dlen));
-                    }
-                    specials.push(Seg::plain(
-                        s + dlen,
-                        e - dlen,
-                        &raw[dlen..raw.len() - dlen],
-                        style,
-                    ));
-                    if reveal_el {
-                        specials.push(Seg::plain(
-                            e - dlen,
-                            e,
-                            &raw[raw.len() - dlen..],
-                            RunStyle::Faint,
-                        ));
-                    } else {
-                        specials.push(Seg::hidden(e - dlen, e));
-                    }
-                }
-            }
-            Object::Link(link) => {
-                if reveal_el {
-                    specials.push(Seg::plain(
-                        s,
-                        e,
-                        doc.slice(link.range()),
-                        RunStyle::LinkPathRaw,
-                    ));
-                } else if let Some(desc) = link.description() {
-                    let (ds, de) = sz(desc.range());
-                    specials.push(Seg::hidden(s, ds));
-                    specials.push(Seg::plain(
-                        ds,
-                        de,
-                        doc.slice(desc.range()),
-                        RunStyle::LinkText,
-                    ));
-                    specials.push(Seg::hidden(de, e));
-                } else {
-                    specials.push(Seg::plain(
-                        s,
-                        e,
-                        doc.slice(link.range()),
-                        RunStyle::LinkText,
-                    ));
-                }
-            }
-            Object::Timestamp(ts) => {
-                if reveal_el {
-                    specials.push(Seg::plain(
-                        s,
-                        e,
-                        doc.slice(ts.range()),
-                        RunStyle::TimestampChip,
-                    ));
-                } else if let Some(data) = TimestampData::from_org(ts) {
-                    specials.push(Seg {
-                        src_start: s,
-                        src_end: e,
-                        display: format!(" {} ", humanize_timestamp(&data, today)),
-                        style: RunStyle::TimestampChip,
-                        widget: None,
-                    });
-                }
-            }
-            Object::StatisticsCookie(_) => {
                 specials.push(Seg {
-                    src_start: s,
-                    src_end: e,
-                    display: doc.slice(obj.range()).to_string(),
-                    style: RunStyle::CookieChip,
+                    src_start: cs,
+                    src_end: ce,
+                    display,
+                    style: RunStyle::MetaChip,
                     widget: None,
                 });
             }
-            _ => {}
+        }
+        if let Some(tag) = item.tag() {
+            let (ts, te) = sz(tag.range());
+            if te <= le {
+                if let Some(ci) = doc.source()[te..le].find("::") {
+                    let suf_end = te + ci + 2;
+                    // Bold the term's plain gaps; markup pieces inside
+                    // the term keep their own styles.
+                    let mut covered: Vec<(usize, usize)> = specials
+                        .iter()
+                        .map(|sg| (sg.src_start, sg.src_end))
+                        .filter(|&(a, b)| b > ts && a < te)
+                        .collect();
+                    covered.sort();
+                    let mut cur = ts;
+                    for (a, b) in covered {
+                        let a = a.max(ts);
+                        if a > cur {
+                            specials.push(Seg::plain(
+                                cur,
+                                a,
+                                &doc.source()[cur..a],
+                                RunStyle::Bold,
+                            ));
+                        }
+                        cur = cur.max(b.min(te));
+                    }
+                    if cur < te {
+                        specials.push(Seg::plain(cur, te, &doc.source()[cur..te], RunStyle::Bold));
+                    }
+                    if reveal.on_element(ts, suf_end) {
+                        specials.push(Seg::plain(
+                            te,
+                            suf_end,
+                            &doc.source()[te..suf_end],
+                            RunStyle::Faint,
+                        ));
+                    } else {
+                        specials.push(Seg::hidden(te, suf_end));
+                    }
+                }
+            }
         }
     }
-    merge_line(ls, le, &mut specials, RunStyle::Body, text)
+    merge_line(ls, le, &mut specials, base, text)
 }
 
 const SRC_KEYWORDS: &[&str] = &[
@@ -1076,6 +2461,13 @@ fn drawer_body_segs(
     reveal: RevealCtx,
     today: Date,
 ) -> Vec<Seg> {
+    // CLOCK lines: their timestamps are excluded from doc.objects(),
+    // so without this they render as plain muted drawer text.
+    if !store.clocks_within(ls, le).is_empty() {
+        let text = &doc.source()[ls..le];
+        let mut sp = clock_specials(store, doc, ls, le, reveal, today);
+        return merge_line(ls, le, &mut sp, RunStyle::MonoMuted, text);
+    }
     let mut segs = Vec::new();
     let mut cur = ls;
     for ts in store.timestamps_within(ls, le) {
@@ -1084,10 +2476,20 @@ fn drawer_body_segs(
             continue;
         }
         if s > cur {
-            segs.push(Seg::plain(cur, s, &doc.source()[cur..s], RunStyle::MonoMuted));
+            segs.push(Seg::plain(
+                cur,
+                s,
+                &doc.source()[cur..s],
+                RunStyle::MonoMuted,
+            ));
         }
         if reveal.on_element(s, e) {
-            segs.push(Seg::plain(s, e, doc.slice(ts.range()), RunStyle::TimestampChip));
+            segs.push(Seg::plain(
+                s,
+                e,
+                doc.slice(ts.range()),
+                RunStyle::TimestampChip,
+            ));
         } else if let Some(data) = TimestampData::from_org(&ts) {
             segs.push(Seg {
                 src_start: s,
@@ -1102,10 +2504,20 @@ fn drawer_body_segs(
         cur = e;
     }
     if cur < le {
-        segs.push(Seg::plain(cur, le, &doc.source()[cur..le], RunStyle::MonoMuted));
+        segs.push(Seg::plain(
+            cur,
+            le,
+            &doc.source()[cur..le],
+            RunStyle::MonoMuted,
+        ));
     }
     if segs.is_empty() {
-        segs.push(Seg::plain(ls, le, &doc.source()[ls..le], RunStyle::MonoMuted));
+        segs.push(Seg::plain(
+            ls,
+            le,
+            &doc.source()[ls..le],
+            RunStyle::MonoMuted,
+        ));
     }
     segs
 }
@@ -1240,7 +2652,8 @@ mod tests {
     fn tblfm_line_is_classified_for_recalc_button() {
         let cfg = CoreConfig::default();
         let today = Date::new(2026, 12, 15).unwrap();
-        let src = "| Item | Total |\n|---+---|\n| a | |\n#+TBLFM: $2=$1*2\n#+TITLE: not a formula\n";
+        let src =
+            "| Item | Total |\n|---+---|\n| a | |\n#+TBLFM: $2=$1*2\n#+TITLE: not a formula\n";
         let doc = orgcst::parse_with(src, &cfg.parse_config());
         let (dec, store) = build_with_doc(&doc, 0, (0, 0), today, false);
         let line_start = src.find("#+TBLFM:").unwrap();
@@ -1256,7 +2669,11 @@ mod tests {
         assert_eq!(line.block, BlockClass::Keyword);
         let disp: String = line.segs.iter().map(|s| s.display.as_str()).collect();
         assert_eq!(disp, "#+TBLFM: $2=$1*2");
-        assert!(line.segs.iter().all(|s| s.widget.is_none()), "{:?}", line.segs);
+        assert!(
+            line.segs.iter().all(|s| s.widget.is_none()),
+            "{:?}",
+            line.segs
+        );
         // A keyword that is not a table formula is not mapped.
         let title_start = src.find("#+TITLE:").unwrap();
         assert_eq!(store.tblfm_table_start(title_start), None);
@@ -1330,6 +2747,274 @@ mod tests {
                 .any(|s| s.style == RunStyle::TagChip && s.display == ":work:"),
             "{:?}",
             h.segs
+        );
+    }
+
+    fn disp_of(line: &LineDeco) -> String {
+        line.segs.iter().map(|s| s.display.as_str()).collect()
+    }
+
+    #[test]
+    fn entity_script_footnote_display_and_jump_widgets() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "a \\alpha and x_{2} y^2 note[fn:1] end\n\n[fn:1] def text\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        let disp = disp_of(&dec.lines[0]);
+        assert!(disp.contains('α'), "{disp}");
+        assert!(disp.contains("x₂"), "{disp}");
+        assert!(disp.contains("y²"), "{disp}");
+        assert!(disp.contains("note¹"), "{disp}");
+        assert!(!disp.contains("\\alpha"), "{disp}");
+        assert!(!disp.contains("[fn:"), "{disp}");
+        let def_start = src.find("[fn:1] def").unwrap();
+        let ref_start = src.find("[fn:1] end").unwrap();
+        assert!(
+            dec.lines[0]
+                .segs
+                .iter()
+                .any(|s| s.widget == Some(WidgetKind::FootnoteJump { target: def_start })),
+            "{:?}",
+            dec.lines[0].segs
+        );
+        let deff = &dec.lines[2];
+        assert_eq!(deff.block, BlockClass::FootnoteDef { def_start });
+        assert!(disp_of(deff).starts_with('¹'), "{}", disp_of(deff));
+        assert!(
+            deff.segs
+                .iter()
+                .any(|s| s.widget == Some(WidgetKind::FootnoteJump { target: ref_start })),
+            "{:?}",
+            deff.segs
+        );
+        // Back on the entity: raw source revealed.
+        let at = src.find("alpha").unwrap() + 1;
+        let (dec, _) = build(src, &cfg, at, (at, at), today, false);
+        assert!(
+            disp_of(&dec.lines[0]).contains("\\alpha"),
+            "{}",
+            disp_of(&dec.lines[0])
+        );
+    }
+
+    #[test]
+    fn line_break_marker_is_muted_not_a_real_break() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "first line\\\\\nsecond\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        assert!(
+            dec.lines[0]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::Faint && s.display == "\\\\"),
+            "{:?}",
+            dec.lines[0].segs
+        );
+    }
+
+    #[test]
+    fn macro_chip_plus_expansion_and_results_argument() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "#+MACRO: greet(name) Hello $1\nSay {{{greet(world)}}} now and {{{results(=30=)}}} end\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        let line = &dec.lines[1];
+        let disp = disp_of(line);
+        assert!(disp.contains("Hello world"), "{disp}");
+        assert!(
+            line.segs
+                .iter()
+                .any(|s| s.style == RunStyle::MetaChip && s.display == " {{{greet}}} "),
+            "{:?}",
+            line.segs
+        );
+        assert!(
+            line.segs
+                .iter()
+                .any(|s| s.style == RunStyle::Code && s.display == "30"),
+            "{:?}",
+            line.segs
+        );
+    }
+
+    #[test]
+    fn inline_src_and_babel_chips() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "Use src_rust{println!(\"hi\")} to print and call_add(1, 2) here\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        let line = &dec.lines[0];
+        let disp = disp_of(line);
+        assert!(!disp.contains("src_rust{"), "{disp}");
+        assert!(!disp.contains("call_add"), "{disp}");
+        assert!(
+            line.segs
+                .iter()
+                .any(|s| s.style == RunStyle::MetaChip && s.display == " rust "),
+            "{:?}",
+            line.segs
+        );
+        assert!(disp.contains("println!"), "{disp}");
+        assert!(
+            line.segs
+                .iter()
+                .any(|s| s.style == RunStyle::MetaChip && s.display == " add "),
+            "{:?}",
+            line.segs
+        );
+        assert!(
+            line.segs
+                .iter()
+                .any(|s| s.style == RunStyle::Code && s.display == "(1, 2)"),
+            "{:?}",
+            line.segs
+        );
+    }
+
+    #[test]
+    fn greater_comment_fixed_and_clock_blocks() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 18).unwrap();
+        let src = "#+begin_note\nThis is *note*.\n#+end_note\n\n#+begin_comment\nhidden\n#+end_comment\n\n# a comment\n\n: fixed line\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        assert_eq!(dec.lines[0].block, BlockClass::GreaterBlock { start: 0 });
+        assert!(
+            dec.lines[0]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::NoteChip && s.display == " Note "),
+            "{:?}",
+            dec.lines[0].segs
+        );
+        assert!(disp_of(&dec.lines[1]).contains("note"));
+        assert_eq!(disp_of(&dec.lines[2]), "");
+        assert_eq!(dec.lines[4].block, BlockClass::CommentBlock);
+        assert_eq!(dec.lines[5].block, BlockClass::CommentBlock);
+        assert!(
+            dec.lines[5]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::MonoMuted && s.display == "hidden")
+        );
+        assert_eq!(dec.lines[8].block, BlockClass::CommentLine);
+        assert!(
+            dec.lines[8]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::Muted && s.display == "# a comment")
+        );
+        assert_eq!(dec.lines[10].block, BlockClass::FixedWidth);
+        assert!(
+            dec.lines[10]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::MonoMuted && s.display == ": fixed line")
+        );
+    }
+
+    #[test]
+    fn clock_in_logbook_gets_range_and_duration_chips() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 18).unwrap();
+        let src = "* T\n:LOGBOOK:\nCLOCK: [2026-12-18 Fri 10:00]--[2026-12-18 Fri 11:30] =>  1:30\n:END:\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        let line = &dec.lines[2];
+        assert_eq!(line.block, BlockClass::DrawerBody);
+        assert!(
+            line.segs
+                .iter()
+                .any(|s| s.style == RunStyle::TimestampChip && s.display.contains("11:30")),
+            "{:?}",
+            line.segs
+        );
+        assert!(
+            line.segs
+                .iter()
+                .any(|s| s.style == RunStyle::MetaChip && s.display.contains("1:30")),
+            "{:?}",
+            line.segs
+        );
+    }
+
+    #[test]
+    fn results_keyword_chip_over_fixed_width_output() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "#+RESULTS: calculate-sum\n: 0\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        assert_eq!(dec.lines[0].block, BlockClass::Keyword);
+        assert!(
+            dec.lines[0]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::MetaChip && s.display == " RESULTS "),
+            "{:?}",
+            dec.lines[0].segs
+        );
+        assert_eq!(dec.lines[1].block, BlockClass::FixedWidth);
+    }
+
+    #[test]
+    fn ordered_and_descriptive_list_display() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "1. first item\n2. second\n\n- term :: definition here\n";
+        let (dec, _) = build(src, &cfg, src.len(), (src.len(), src.len()), today, false);
+        assert!(
+            dec.lines[0]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::MetaChip && s.display == " 1. "),
+            "{:?}",
+            dec.lines[0].segs
+        );
+        assert!(
+            dec.lines[1]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::MetaChip && s.display == " 2. "),
+            "{:?}",
+            dec.lines[1].segs
+        );
+        let term_line = &dec.lines[3];
+        assert!(
+            term_line
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::Bold && s.display == "term"),
+            "{:?}",
+            term_line.segs
+        );
+        let disp = disp_of(term_line);
+        assert!(disp.contains("definition here"), "{disp}");
+        assert!(!disp.contains("::"), "{disp}");
+        assert_eq!(term_line.hang_src, Some(src.find("definition").unwrap()));
+    }
+
+    #[test]
+    fn citation_target_and_export_snippet_chips() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "See [cite:@smith2020] and <<anchor>> plus @@html:<b>x</b>@@ end\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        let line = &dec.lines[0];
+        let disp = disp_of(line);
+        assert!(!disp.contains("[cite:"), "{disp}");
+        assert!(!disp.contains("@@html:"), "{disp}");
+        for want in [" @smith2020 ", " anchor ", " @@html "] {
+            assert!(
+                line.segs
+                    .iter()
+                    .any(|s| s.style == RunStyle::MetaChip && s.display == want),
+                "missing chip {want:?} in {:?}",
+                line.segs
+            );
+        }
+        assert!(
+            line.segs.iter().any(|s| s.display == "<b>x</b>"),
+            "{:?}",
+            line.segs
         );
     }
 }
