@@ -7065,6 +7065,7 @@ impl WorkspaceView {
                         .text_size(px(13.0))
                         .cursor_pointer()
                         .group(group.clone())
+                        .id(format!("pinned-open-{pi}"))
                         .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
                         .on_mouse_down(
                             MouseButton::Left,
@@ -7082,6 +7083,9 @@ impl WorkspaceView {
                                 .flex()
                                 .items_center()
                                 .px(px(space(1.0)))
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .hover(|s| s.bg(t.selection))
                                 .invisible()
                                 .group_hover(group, |s| s.visible())
                                 .cursor_pointer()
@@ -7234,6 +7238,8 @@ impl WorkspaceView {
                                         .items_center()
                                         .px(px(space(1.0)))
                                         .py(px(2.0))
+                                        .rounded_sm()
+                                        .hover(|s| s.bg(t.selection))
                                         .cursor_pointer()
                                         .id(format!("buffer-save-{i}"))
                                         .tooltip(tip("Save buffer", t))
@@ -7261,6 +7267,10 @@ impl WorkspaceView {
                                     let close_btn = div()
                                         .text_size(px(13.0))
                                         .text_color(t.muted)
+                                        .px(px(4.0))
+                                        .py(px(2.0))
+                                        .rounded_sm()
+                                        .hover(|s| s.bg(t.selection))
                                         .cursor_pointer()
                                         .id(format!("buffer-close-{i}"))
                                         .tooltip(tip("Close buffer", t))
@@ -7877,7 +7887,11 @@ impl WorkspaceView {
                                             },
                                             t,
                                         ))
-                                        .hover(|s| s.bg(t.chip_bg))
+                                        // Nested in a row whose own hover
+                                        // is chip_bg: `selection`
+                                        // (#e3d3ae in Paper) stays visible
+                                        // on top of it (chip_bg would not).
+                                        .hover(|s| s.bg(t.selection))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             move |_ev: &MouseDownEvent,
@@ -7926,6 +7940,9 @@ impl WorkspaceView {
                                         .text_size(px(14.0))
                                         .text_color(t.accent)
                                         .px(px(space(1.0)))
+                                        .py(px(2.0))
+                                        .rounded_sm()
+                                        .hover(|s| s.bg(t.selection))
                                         .invisible()
                                         .group_hover(group, |s| s.visible())
                                         .cursor_pointer()
@@ -8126,6 +8143,9 @@ impl WorkspaceView {
                                                 .flex()
                                                 .items_center()
                                                 .px(px(space(1.0)))
+                                                .py(px(2.0))
+                                                .rounded_sm()
+                                                .hover(|s| s.bg(t.selection))
                                                 .cursor_pointer()
                                                 .id(format!("file-pin-{}", path.display()))
                                                 .tooltip(tip(
@@ -8219,6 +8239,7 @@ impl WorkspaceView {
                         .rounded_sm()
                         .text_size(px(13.0))
                         .cursor_pointer()
+                        .id(format!("tag-row-{tag}"))
                         .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
                         .on_mouse_down(
                             MouseButton::Left,
@@ -9378,12 +9399,17 @@ impl WorkspaceView {
                     .py(px(2.0))
                     .rounded_sm()
                     .cursor_pointer()
-                    .hover(|s| s.bg(t.selection))
+                    // The id is load-bearing: without it GPUI never
+                    // notifies on hover transitions, so the hover
+                    // style only shows up at the next unrelated
+                    // repaint (looks like there is no hover at all).
+                    .id("agenda-btn")
                     .bg(if self.agenda_open {
                         t.selection
                     } else {
                         t.chip_bg
                     })
+                    .hover(|s| s.bg(t.selection))
                     .on_mouse_down(
                         MouseButton::Left,
                         move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
@@ -9467,6 +9493,11 @@ impl WorkspaceView {
                             .flex_row()
                             .items_center()
                             .rounded_sm()
+                            // Id so hover transitions notify (and
+                            // repaint) immediately; without it the
+                            // hover lagged until the next repaint,
+                            // e.g. the tooltip timer.
+                            .id("org-mode-pill")
                             .bg(if self.source_mode {
                                 t.selection
                             } else {
@@ -10404,7 +10435,7 @@ fn find_search_match_exact(
 
 type Slot<T> = orgcst::SlotPatch<T>;
 
-fn sidebar_button<F>(label: &str, t: Theme, on_click: F) -> gpui::Div
+fn sidebar_button<F>(label: &str, t: Theme, on_click: F) -> gpui::Stateful<gpui::Div>
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
@@ -10419,6 +10450,7 @@ where
         // Long names shrink with an ellipsis instead of overflowing.
         .truncate()
         .cursor_pointer()
+        .id(format!("sidebar-btn-{label}"))
         .hover(|s| s.bg(t.chip_bg))
         .on_mouse_down(MouseButton::Left, on_click)
         .child(label.to_string())
@@ -11075,11 +11107,11 @@ fn section_header<F>(
     label: &str,
     expanded: bool,
     t: Theme,
-    _id: &str,
+    id: &str,
     icon: gpui::Div,
     menu_open: bool,
     on_click: F,
-) -> gpui::Div
+) -> gpui::Stateful<gpui::Div>
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
@@ -11092,6 +11124,8 @@ where
         .py(px(space(1.5)))
         .rounded_sm()
         .cursor_pointer()
+        // Stateful id: hover transitions notify + repaint at once.
+        .id(id.to_string())
         .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
         .on_mouse_down(MouseButton::Left, on_click)
         .child(div().flex_none().flex().items_center().child(icon))
