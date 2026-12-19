@@ -31,7 +31,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::buffer::{Buffer, Group, next_grapheme_boundary, prev_grapheme_boundary};
 use crate::decorations::{
-    BlockClass, Decorations, LineDeco, RunStyle, Seg, WidgetKind, build as build_decorations,
+    BlockClass, DecoStore, Decorations, LineDeco, RunStyle, Seg, WidgetKind, affected_line_indices,
+    build_with_doc, rebuild_affected,
 };
 use crate::theme::{Theme, font, mono_font};
 
@@ -207,6 +208,83 @@ impl TextVisual {
         let local = row.line.closest_index_for_x(px(x.max(0.0)));
         row.disp_start + local.min(row.disp_end - row.disp_start)
     }
+}
+
+/// A shaped line template plus its last instantiation at concrete
+/// absolute offsets. The cache key is offset-relative (see
+/// `shape_key`), so an edit above a line shifts its offsets without
+/// invalidating the shaped glyphs: the template is re-pinned to the
+/// new offsets by `adjust_visual` instead of reshaping.
+struct ShapeEntry {
+    template: Rc<TextVisual>,
+    pinned: Rc<TextVisual>,
+}
+
+/// Block class with absolute offsets made line-relative, for
+/// offset-independent shape-cache keys.
+fn block_rel_key(block: BlockClass, line_start: usize) -> (u8, u8, i64) {
+    match block {
+        BlockClass::Heading { level, .. } => (0, level, 0),
+        BlockClass::Planning { entry_start } => {
+            (1, 0, entry_start as i64 - line_start as i64)
+        }
+        BlockClass::Table { table_start } => {
+            (2, 0, table_start as i64 - line_start as i64)
+        }
+        BlockClass::Keyword => (3, 0, 0),
+        BlockClass::SrcHeader => (4, 0, 0),
+        BlockClass::SrcBody => (5, 0, 0),
+        BlockClass::DrawerHeader => (6, 0, 0),
+        BlockClass::DrawerBody => (7, 0, 0),
+        BlockClass::HorizontalRule => (8, 0, 0),
+        BlockClass::Body => (9, 0, 0),
+    }
+}
+
+/// Re-pin a shaped template to a line at (possibly) shifted absolute
+/// offsets: glyph rows are display-relative and shared; only the
+/// source mapping tables and the caret style are rebased.
+fn adjust_visual(
+    template: &TextVisual,
+    line_idx: usize,
+    line: &LineDeco,
+    caret_style: Option<RunStyle>,
+) -> Rc<TextVisual> {
+    let delta = line.src_start as i64 - template.src_start as i64;
+    let disp_to_src = if delta == 0 {
+        template.disp_to_src.clone()
+    } else {
+        Rc::new(
+            template
+                .disp_to_src
+                .iter()
+                .map(|v| (*v as i64 + delta) as usize)
+                .collect(),
+        )
+    };
+    let breakpoints = if delta == 0 {
+        template.breakpoints.clone()
+    } else {
+        Rc::new(
+            template
+                .breakpoints
+                .iter()
+                .map(|(s, d)| ((*s as i64 + delta) as usize, *d))
+                .collect(),
+        )
+    };
+    Rc::new(TextVisual {
+        line_idx,
+        rows: template.rows.clone(),
+        line_height: template.line_height,
+        disp_to_src,
+        breakpoints,
+        src_start: line.src_start,
+        src_end: line.src_end,
+        height: template.height,
+        block: line.block,
+        caret_style,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1046,7 +1124,28 @@ pub struct EditorView {
     last_text: String,
     decorations: Option<Rc<Decorations>>,
     document: Option<Rc<Document>>,
+    /// Per-line builder context from the last full decorations
+    /// build; kept so caret/selection moves can recompute only the
+    /// reveal-affected lines (`rebuild_affected`).
+    deco_store: Option<Rc<DecoStore>>,
+    /// Standalone image-link lines (line start -> path) for the
+    /// current text, recomputed on text change.
+    image_lines: HashMap<usize, PathBuf>,
+    /// Loaded image display sizes by path (full-document layout
+    /// heights without re-reading headers every frame).
+    image_size_cache: HashMap<PathBuf, (f32, f32)>,
+    /// Computed table visuals keyed by (table start, hash of the
+    /// table's source slice, content width bits).
+    table_visual_cache: HashMap<(usize, u64, u32), Rc<TableVisual>>,
     spell: Vec<Misspelling>,
+    /// Raw spellcheck result for `last_text`: recomputed only when
+    /// the buffer text changes, never on caret/selection moves
+    /// (those only re-filter it into `spell` via `spell_visible`).
+    spell_raw: Vec<Misspelling>,
+    /// `spell_raw` is stale for the current text. Recomputed over
+    /// the whole document once the typing quiet period expires
+    /// (see `ensure_decorations`), not synchronously per keystroke.
+    spell_stale: bool,
     /// The misspelling under the caret stays hidden until this
     /// deadline (typing quiet period after the last edit), so the
     /// word being typed is not underlined mid-input.
@@ -1055,7 +1154,7 @@ pub struct EditorView {
     /// ranges even if text/caret/selection are unchanged (set by
     /// the quiet-period timer when it expires).
     spell_force: bool,
-    shape_cache: HashMap<(usize, u64, u64, u32), Rc<TextVisual>>,
+    shape_cache: HashMap<(u64, u64, u32), ShapeEntry>,
     last_caret: usize,
     last_sel: (usize, usize),
     last_click: Option<(Instant, usize, u8)>,
@@ -1113,7 +1212,13 @@ impl EditorView {
             last_text: String::new(),
             decorations: None,
             document: None,
+            deco_store: None,
+            image_lines: HashMap::new(),
+            image_size_cache: HashMap::new(),
+            table_visual_cache: HashMap::new(),
             spell: Vec::new(),
+            spell_raw: Vec::new(),
+            spell_stale: true,
             // Already expired at birth: a freshly opened buffer
             // flags its misspellings immediately.
             spell_quiet_until: Instant::now() - SPELL_QUIET,
@@ -1212,41 +1317,95 @@ impl EditorView {
         {
             return;
         }
+        let old_caret = self.last_caret;
+        let old_sel = self.last_sel;
+        let text_changed = self.last_text != self.buffer.text;
+        let source_changed = self.last_deco_source != Some(self.source_mode);
         self.last_caret = self.buffer.cursor();
         self.last_sel = (sel_now_start, sel_now_end);
         self.last_deco_source = Some(self.source_mode);
         // Fold keys are byte offsets: remap them through the edit
         // since the last render, or every edit above a fold would
         // silently drop it (retain() below compares against the new
-        // offsets).
-        if !self.last_text.starts_with('\u{0}') && self.last_text != self.buffer.text {
-            if let Some((s, oe, ne)) = changed_range(&self.last_text, &self.buffer.text) {
-                let delta = ne as i64 - oe as i64;
-                self.folds = self
-                    .folds
-                    .iter()
-                    .map(|&k| {
-                        if k < s {
-                            k
-                        } else if k >= oe {
-                            (k as i64 + delta).max(0) as usize
-                        } else {
-                            s
-                        }
-                    })
-                    .collect();
+        // offsets). The same changed range drives the incremental
+        // reparse in `incremental_document`.
+        let edit_range = if text_changed && !self.last_text.starts_with('\u{0}') {
+            changed_range(&self.last_text, &self.buffer.text)
+        } else {
+            None
+        };
+        if let Some((s, oe, ne)) = edit_range {
+            let delta = ne as i64 - oe as i64;
+            self.folds = self
+                .folds
+                .iter()
+                .map(|&k| {
+                    if k < s {
+                        k
+                    } else if k >= oe {
+                        (k as i64 + delta).max(0) as usize
+                    } else {
+                        s
+                    }
+                })
+                .collect();
+        }
+        if text_changed {
+            self.last_text = self.buffer.text.clone();
+            self.spell_stale = true;
+        }
+        let caret = self.buffer.cursor();
+        let sel = self.buffer.selection_range();
+        let today = self.today();
+
+        // Fast path: text and source mode unchanged. The document
+        // and fold ranges are unchanged too; only the per-element
+        // reveal state can differ, and only on lines the old or new
+        // caret/selection touches. Recompute just those lines'
+        // segments against the stored `DecoStore` — no reparse, no
+        // full rebuild.
+        let mut built: Option<(Decorations, Rc<Document>, Rc<crate::decorations::DecoStore>)> =
+            None;
+        if !text_changed && !source_changed {
+            if let (Some(doc_rc), Some(dec_prev), Some(store_rc)) = (
+                self.document.clone(),
+                self.decorations.clone(),
+                self.deco_store.clone(),
+            ) {
+                if doc_rc.source() == self.buffer.text.as_str() {
+                    let affected = affected_line_indices(
+                        &dec_prev.lines, old_caret, old_sel, caret, sel,
+                    );
+                    let mut lines = dec_prev.lines.clone();
+                    rebuild_affected(
+                        &store_rc,
+                        &doc_rc,
+                        &mut lines,
+                        &affected,
+                        caret,
+                        sel,
+                        today,
+                        self.source_mode,
+                    );
+                    built = Some((
+                        Decorations {
+                            lines,
+                            folds: dec_prev.folds.clone(),
+                        },
+                        doc_rc,
+                        store_rc,
+                    ));
+                }
             }
         }
-        self.last_text = self.buffer.text.clone();
-        let (start, end) = self.buffer.selection_range();
-        let (dec, doc) = build_decorations(
-            &self.buffer.text,
-            &self.core_cfg,
-            self.buffer.cursor(),
-            (start, end),
-            self.today(),
-            self.source_mode,
-        );
+        let (dec, doc_rc, store_rc) = match built {
+            Some(b) => b,
+            None => {
+                let doc_rc = self.incremental_document(edit_range);
+                let (dec, store) = build_with_doc(&doc_rc, caret, sel, today, self.source_mode);
+                (dec, doc_rc, Rc::new(store))
+            }
+        };
         if !self.folds_seeded {
             // Drawers start folded (PROPERTIES included) unless the
             // fold_drawers setting is off.
@@ -1259,7 +1418,7 @@ impl EditorView {
             }
             // `:VISIBILITY: folded/children` on an entry folds it (or
             // its children) initially; headings otherwise start open.
-            for task in doc.tasks() {
+            for task in doc_rc.tasks() {
                 let Some(outline) = task.as_outline() else {
                     continue;
                 };
@@ -1289,17 +1448,91 @@ impl EditorView {
         // Drop fold keys that no longer exist.
         let known: HashSet<usize> = dec.folds.iter().map(|f| f.key).collect();
         self.folds.retain(|k| known.contains(k));
-        self.spell = spell_visible(
-            self.service.spellcheck_text(&self.buffer.text),
-            self.buffer.cursor(),
-            Instant::now() < self.spell_quiet_until,
-        );
+        let quiet = Instant::now() < self.spell_quiet_until;
+        if self.spell_stale && !quiet {
+            // Whole-document check over the just-parsed document:
+            // coverage is always the full text. This only defers the
+            // re-run until typing pauses (the SPELL_QUIET timer sets
+            // spell_force, which lands here with the quiet period
+            // expired) instead of rechecking every keystroke.
+            self.spell_raw = self.service.spellcheck_document(&self.buffer.text, &doc_rc);
+            self.spell_stale = false;
+        }
+        self.spell = spell_visible(self.spell_raw.clone(), caret, quiet);
         self.spell_force = false;
+        if text_changed {
+            self.image_lines = self.compute_image_lines(&doc_rc, &dec);
+        }
         self.decorations = Some(Rc::new(dec));
-        self.document = Some(Rc::new(doc));
+        self.document = Some(doc_rc);
+        self.deco_store = Some(store_rc);
         self.clear_stale_table_nav();
         // shape_cache entries are keyed by line/segment hash and width,
         // so unchanged lines keep hitting after a rebuild.
+    }
+
+    /// Document for the current text: reuse the previous one when the
+    /// text is unchanged, apply the single changed range to it (orgcst
+    /// reuses the untouched green tree) when it changed by one edit,
+    /// and cold-parse otherwise (first build, config invalidation
+    /// sentinel, or any mismatch — the applied source must equal the
+    /// buffer text exactly or the result is discarded).
+    fn incremental_document(&self, edit_range: Option<(usize, usize, usize)>) -> Rc<Document> {
+        let text = self.buffer.text.as_str();
+        if let Some(prev) = &self.document {
+            if prev.source() == text {
+                return prev.clone();
+            }
+            if let Some((s, oe, ne)) = edit_range {
+                if let (Ok(s32), Ok(oe32)) = (
+                    orgcst::TextSize::try_from(s),
+                    orgcst::TextSize::try_from(oe),
+                ) {
+                    let range = orgcst::TextRange::new(s32, oe32);
+                    if let Ok(edits) =
+                        orgcst::EditSet::single(prev.source(), range, text[s..ne].to_string())
+                    {
+                        let applied = prev.apply(&edits);
+                        if applied.source() == text {
+                            return Rc::new(applied);
+                        }
+                    }
+                }
+            }
+        }
+        Rc::new(orgcst::parse_with(text, &self.core_cfg.parse_config()))
+    }
+
+    /// Standalone image-link lines for the current document: line
+    /// start -> preview path, computed once per text change instead
+    /// of walking every link for every line on every frame.
+    fn compute_image_lines(&self, doc: &Document, dec: &Decorations) -> HashMap<usize, PathBuf> {
+        let mut out = HashMap::new();
+        let source = self
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("scratch.org"));
+        for link in doc.links() {
+            let r = link.range();
+            let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
+            // The line containing the link start (lines are sorted).
+            let li = dec.lines.partition_point(|l| l.src_start <= s);
+            if li == 0 {
+                continue;
+            }
+            let line = &dec.lines[li - 1];
+            if s < line.src_start || e > line.src_end {
+                continue;
+            }
+            let line_text = &self.buffer.text[line.src_start..line.src_end];
+            if line_text.trim() == &self.buffer.text[s..e] {
+                if let Some(path) = orgpaper_core::link::image_preview_path(&source, &link) {
+                    out.insert(line.src_start, path);
+                }
+            }
+        }
+        out
     }
 
     /// The table widget highlight follows `table_nav`, so a nav record
@@ -1344,18 +1577,6 @@ impl EditorView {
         if !inside {
             self.table_nav = None;
         }
-    }
-
-    fn is_line_hidden(&self, dec: &Decorations, line: &LineDeco) -> bool {
-        for f in &dec.folds {
-            if !self.folds.contains(&f.key) {
-                continue;
-            }
-            if line.src_start >= f.start && line.src_start < f.end {
-                return true;
-            }
-        }
-        false
     }
 
     /// Show a message in the workspace echo area (deferred: we may
@@ -4844,6 +5065,62 @@ impl EditorView {
         (f, color, bg, underline, strike)
     }
 
+    /// Style of the segment holding the caret, when the caret is on
+    /// this line (drives the caret color baked into the visual).
+    fn caret_style_for(&self, line: &LineDeco) -> Option<RunStyle> {
+        let caret = self.buffer.cursor();
+        if caret >= line.src_start && caret <= line.src_end {
+            line.segs
+                .iter()
+                .find(|seg| caret >= seg.src_start && caret <= seg.src_end)
+                .map(|seg| seg.style)
+        } else {
+            None
+        }
+    }
+
+    /// Offset-relative cache key for a line's shaped visual: content
+    /// hash plus a hash of segment displays/styles/widgets at
+    /// line-relative ranges, block class (offsets relative), source
+    /// mode and line-relative spell ranges. Absolute offsets, line
+    /// index and caret position are deliberately excluded — see
+    /// `ShapeEntry` (an edit above a line must not invalidate its
+    /// shaped glyphs, only re-pin them to the shifted offsets).
+    fn shape_key(&self, line: &LineDeco, content_w: f32) -> (u64, u64, u32) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.buffer.text[line.src_start..line.src_end].hash(&mut h);
+        let text_hash = h.finish();
+        // The segment hash must capture the *per-element* reveal
+        // state, not just "caret somewhere on this line": moving
+        // the caret from the title onto the TODO keyword (or a tag)
+        // changes the segment display strings, so stale chip
+        // visuals are not reused.
+        let mut sh = std::collections::hash_map::DefaultHasher::new();
+        block_rel_key(line.block, line.src_start).hash(&mut sh);
+        for seg in &line.segs {
+            (seg.src_start - line.src_start).hash(&mut sh);
+            (seg.src_end - line.src_start).hash(&mut sh);
+            seg.display.hash(&mut sh);
+            seg.style.hash(&mut sh);
+            seg.widget.hash(&mut sh);
+        }
+        self.source_mode.hash(&mut sh);
+        for m in &self.spell {
+            if m.start >= line.src_start && m.end <= line.src_end {
+                (m.start - line.src_start).hash(&mut sh);
+                (m.end - line.src_start).hash(&mut sh);
+            }
+        }
+        (text_hash, sh.finish(), content_w.to_bits())
+    }
+
+    /// Height of a previously shaped line with this key, if any —
+    /// lets viewport layout size off-screen lines without shaping.
+    fn shaped_height(&self, key: &(u64, u64, u32)) -> Option<f32> {
+        self.shape_cache.get(key).map(|e| e.template.height)
+    }
+
     fn build_text_visual(
         &mut self,
         line_idx: usize,
@@ -4851,42 +5128,40 @@ impl EditorView {
         window: &mut Window,
         content_w: f32,
     ) -> Rc<TextVisual> {
-        let cache_key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.buffer.text[line.src_start..line.src_end].hash(&mut h);
-            let text_hash = h.finish();
-            // The cache key must capture the *per-element* reveal state,
-            // not just "caret somewhere on this line": moving the caret
-            // from the title onto the TODO keyword (or a tag) changes the
-            // segment display strings while the old bool stayed `true`,
-            // so stale chip visuals were reused indefinitely.
-            let mut sh = std::collections::hash_map::DefaultHasher::new();
-            line.src_start.hash(&mut sh);
-            line.src_end.hash(&mut sh);
-            line.block.hash(&mut sh);
-            for seg in &line.segs {
-                seg.src_start.hash(&mut sh);
-                seg.src_end.hash(&mut sh);
-                seg.display.hash(&mut sh);
-                seg.style.hash(&mut sh);
-                seg.widget.hash(&mut sh);
+        let cache_key = self.shape_key(line, content_w);
+        self.build_text_visual_key(line_idx, line, window, content_w, cache_key)
+    }
+
+    fn build_text_visual_key(
+        &mut self,
+        line_idx: usize,
+        line: &LineDeco,
+        window: &mut Window,
+        content_w: f32,
+        cache_key: (u64, u64, u32),
+    ) -> Rc<TextVisual> {
+        // Cache hit: reuse the pinned instantiation when offsets,
+        // index, block and caret style all match; otherwise re-pin
+        // the template to this line's offsets (cheap: shared glyph
+        // rows, rebased source tables) instead of reshaping. This
+        // is what keeps typing from reshaping every line below the
+        // edit, whose absolute offsets all shift by the edit delta.
+        let caret_style_cur = self.caret_style_for(line);
+        if let Some(entry) = self.shape_cache.get(&cache_key) {
+            let template = entry.template.clone();
+            let pinned = entry.pinned.clone();
+            if pinned.src_start == line.src_start
+                && pinned.line_idx == line_idx
+                && pinned.caret_style == caret_style_cur
+                && pinned.block == line.block
+            {
+                return pinned;
             }
-            self.buffer.cursor().hash(&mut sh);
-            let (sel_a, sel_b) = self.buffer.selection_range();
-            sel_a.hash(&mut sh);
-            sel_b.hash(&mut sh);
-            self.source_mode.hash(&mut sh);
-            for m in &self.spell {
-                if m.start >= line.src_start && m.end <= line.src_end {
-                    m.start.hash(&mut sh);
-                    m.end.hash(&mut sh);
-                }
+            let adjusted = adjust_visual(&template, line_idx, line, caret_style_cur);
+            if let Some(entry) = self.shape_cache.get_mut(&cache_key) {
+                entry.pinned = adjusted.clone();
             }
-            (line_idx, text_hash, sh.finish(), content_w.to_bits())
-        };
-        if let Some(v) = self.shape_cache.get(&cache_key) {
-            return v.clone();
+            return adjusted;
         }
         let (font_size, line_height) = self.font_size_for(line);
         // Build display text + runs + mapping from segments.
@@ -5116,34 +5391,114 @@ impl EditorView {
             block: line.block,
             caret_style,
         });
-        self.shape_cache.insert(cache_key, visual.clone());
+        self.shape_cache.insert(
+            cache_key,
+            ShapeEntry {
+                template: visual.clone(),
+                pinned: visual.clone(),
+            },
+        );
         visual
     }
 
     fn image_line_path(&self, line: &LineDeco) -> Option<PathBuf> {
-        let doc = self.document.as_ref()?;
-        let source = self
-            .buffer
-            .path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("scratch.org"));
-        for link in doc.links() {
-            let (s, e) = {
-                let r = link.range();
-                (u32::from(r.start()) as usize, u32::from(r.end()) as usize)
-            };
-            if s >= line.src_start && e <= line.src_end {
-                // Standalone: link covers the whole trimmed line.
-                let line_text = &self.buffer.text[line.src_start..line.src_end];
-                if line_text.trim() == &self.buffer.text[s..e] {
-                    return orgpaper_core::link::image_preview_path(&source, &link);
-                }
-            }
-        }
-        None
+        // Precomputed per text change in `compute_image_lines`
+        // (was: walk every link for every line on every frame).
+        self.image_lines.get(&line.src_start).cloned()
     }
 
-    fn table_visual(&self, table_start: usize, content_w: f32) -> Option<Rc<TableVisual>> {
+    fn table_cache_key(
+        &self,
+        table_start: usize,
+        table_end: usize,
+        content_w: f32,
+    ) -> (usize, u64, u32) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.buffer.text[table_start..table_end].hash(&mut h);
+        (table_start, h.finish(), content_w.to_bits())
+    }
+
+    fn cached_table_height(
+        &self,
+        table_start: usize,
+        table_end: usize,
+        content_w: f32,
+    ) -> Option<f32> {
+        let key = self.table_cache_key(table_start, table_end, content_w);
+        self.table_visual_cache
+            .get(&key)
+            .map(|tv| tv.row_heights.iter().sum::<f32>() + 8.0)
+    }
+
+    /// Table visual with caching: recomputed only when the table's
+    /// own source slice or the column width changes (was: full
+    /// doc-objects walks per table on every frame).
+    fn table_visual(
+        &mut self,
+        table_start: usize,
+        table_end: usize,
+        content_w: f32,
+    ) -> Option<Rc<TableVisual>> {
+        let key = self.table_cache_key(table_start, table_end, content_w);
+        if let Some(tv) = self.table_visual_cache.get(&key) {
+            return Some(tv.clone());
+        }
+        let tv = self.compute_table_visual(table_start, content_w)?;
+        if self.table_visual_cache.len() > 32 {
+            self.table_visual_cache.clear();
+        }
+        self.table_visual_cache.insert(key, tv.clone());
+        Some(tv)
+    }
+
+    /// Estimated height for a never-shaped line: wrapped-row count
+    /// from visible display length at the line's font size. Only
+    /// used for off-screen lines; replaced by the real height once
+    /// the line is scrolled into the shaped range.
+    fn estimate_text_height(&self, line: &LineDeco, content_w: f32) -> f32 {
+        let (font_size, line_height) = self.font_size_for(line);
+        let chars: usize = line
+            .segs
+            .iter()
+            .map(|s| {
+                s.display
+                    .chars()
+                    .map(|c| if c == '\t' { 4 } else { 1 })
+                    .sum::<usize>()
+            })
+            .sum();
+        if chars == 0 {
+            return line_height;
+        }
+        let cpl = (content_w / (font_size * 0.52)).max(1.0);
+        line_height * ((chars as f32 / cpl).ceil().max(1.0))
+    }
+
+    /// Display size for an image path, from cached intrinsic
+    /// dimensions (the header is read once, not per frame).
+    fn image_disp_size(
+        &mut self,
+        path: &std::path::Path,
+        content_w: f32,
+    ) -> Option<(f32, f32)> {
+        if let Some(&(iw, ih)) = self.image_size_cache.get(path) {
+            return Some(image_disp(iw, ih, content_w));
+        }
+        let (iw, ih) = image_dimensions(path)?;
+        if iw == 0 || ih == 0 {
+            return None;
+        }
+        let (iw, ih) = (iw as f32, ih as f32);
+        self.image_size_cache.insert(path.to_path_buf(), (iw, ih));
+        Some(image_disp(iw, ih, content_w))
+    }
+
+    fn compute_table_visual(
+        &self,
+        table_start: usize,
+        content_w: f32,
+    ) -> Option<Rc<TableVisual>> {
         let grid = self.table_grid(table_start)?;
         let cols = grid.cols.max(1);
         // Per all-rows-index raw content ranges per cell (None for
@@ -5995,7 +6350,7 @@ fn build_layout(
     view: &mut EditorView,
     bounds: Bounds<Pixels>,
     window: &mut Window,
-    cx: &mut App,
+    _cx: &mut App,
 ) -> Rc<LayoutCache> {
     let dec = view.decorations.clone().expect("decorations ensured");
     let bw = f32::from(bounds.right() - bounds.left());
@@ -6031,139 +6386,357 @@ fn build_layout(
         .min(PAGE_MAX_WIDTH)
         .max(120.0);
     let content_x = (bw - content_w - gutter_w) / 2.0 + gutter_w;
-    let caret_in_table = view.table_nav.is_some();
+    // ---- Phase A: enumerate visible entries and their heights,
+    // shaping nothing. Heights come from the shape/table caches when
+    // available, else from cheap estimates (wrapped-row counts from
+    // display lengths, table rows at a nominal height). Folded lines
+    // are skipped via merged fold intervals (binary search) instead
+    // of the old per-line scan over every fold.
+    let mut fold_intervals: Vec<(usize, usize)> = dec
+        .folds
+        .iter()
+        .filter(|f| view.folds.contains(&f.key))
+        .map(|f| (f.start, f.end))
+        .collect();
+    fold_intervals.sort_unstable();
+    let mut merged_folds: Vec<(usize, usize)> = Vec::with_capacity(fold_intervals.len());
+    for (s, e) in fold_intervals {
+        if let Some(last) = merged_folds.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged_folds.push((s, e));
+    }
+    let is_hidden = |src_start: usize| -> bool {
+        let i = merged_folds.partition_point(|&(s, _)| s <= src_start);
+        i > 0 && src_start < merged_folds[i - 1].1
+    };
+    let fold_keys: HashSet<usize> = dec.folds.iter().map(|f| f.key).collect();
 
-    let mut entries: Vec<LayoutEntry> = Vec::new();
-    let mut y_tops: Vec<f32> = Vec::new();
-    let mut widgets: Vec<HitWidget> = Vec::new();
-    let mut cells: Vec<CellHit> = Vec::new();
-    let mut fold_hits: Vec<FoldHit> = Vec::new();
-    let mut y = PAGE_PAD_TOP;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PhaseKind {
+        Text,
+        Table,
+        Image,
+    }
+    struct PhaseEntry {
+        kind: PhaseKind,
+        line_idx: usize,
+        line_end: usize,
+        table_start: usize,
+        src_start: usize,
+        src_end: usize,
+        height: f32,
+        shape_key: Option<(u64, u64, u32)>,
+        image_path: Option<PathBuf>,
+    }
 
+    let caret = view.buffer.cursor();
+    let (sel_a, sel_b) = view.buffer.selection_range();
+    let mut phases: Vec<PhaseEntry> = Vec::new();
     let mut idx = 0usize;
     while idx < dec.lines.len() {
         let line = &dec.lines[idx];
-        if view.is_line_hidden(&dec, line) {
+        if is_hidden(line.src_start) {
             idx += 1;
             continue;
         }
-        // Table widget: consume the whole table at once when not editing it.
-        if let BlockClass::Table { table_start } = line.block {
-            if view.source_mode {
-                // Source mode: raw table lines as text (below).
-            } else {
-                // Tables are always rendered as the widget (Word-like);
-                // the active cell shows its raw text with the caret inside.
-                {
-                    #[allow(unreachable_code)]
-                    let _ = caret_in_table;
-                    if let Some(tv) = view.table_visual(table_start, content_w) {
-                        let table_height: f32 = tv.row_heights.iter().sum::<f32>() + 8.0;
-                        y_tops.push(y);
-                        // Cell hit rects.
-                        let mut cy = y;
-                        for (ri, row) in tv.grid.rows.iter().enumerate() {
-                            let rh = tv.row_heights.get(ri).copied().unwrap_or(30.0);
-                            if row.rule {
-                                cy += rh;
-                                continue;
-                            }
-                            for (ci, _cell) in row.cells.iter().enumerate() {
-                                let (crs, cre) = tv
-                                    .cell_ranges
-                                    .get(row.addr_row)
-                                    .and_then(|v| v.as_ref())
-                                    .and_then(|ranges| ranges.get(ci))
-                                    .copied()
-                                    .unwrap_or((row.range.0, row.range.0));
-                                cells.push(CellHit {
-                                    table_start,
-                                    addr_row: row.addr_row,
-                                    col: ci,
-                                    x: tv.col_x.get(ci).copied().unwrap_or(0.0),
-                                    y: cy,
-                                    w: tv.col_widths.get(ci).copied().unwrap_or(48.0),
-                                    h: rh,
-                                    cell_src_start: crs,
-                                    cell_src_end: cre,
-                                });
-                            }
-                            cy += rh;
+        // Table widget: the whole table is one entry. Group the
+        // consecutive dec lines belonging to it.
+        if !view.source_mode {
+            if let BlockClass::Table { table_start } = line.block {
+                let mut end_idx = idx + 1;
+                while end_idx < dec.lines.len() {
+                    match dec.lines[end_idx].block {
+                        BlockClass::Table { table_start: ts } if ts == table_start => {
+                            end_idx += 1;
                         }
-                        entries.push(LayoutEntry::Table((*tv).clone()));
-                        y += table_height;
-                        // Skip all remaining lines of this table.
-                        let table_end = tv
-                            .grid
-                            .rows
-                            .last()
-                            .map(|r| r.range.1)
-                            .unwrap_or(line.src_end);
-                        idx += 1;
-                        while idx < dec.lines.len()
-                            && (dec.lines[idx].src_start < table_end
-                                || matches!(
-                                    dec.lines[idx].block,
-                                    BlockClass::Table { table_start: ts } if ts == table_start
-                                ))
-                        {
-                            idx += 1;
-                        }
-                        continue;
+                        _ => break,
                     }
                 }
+                let table_end = dec.lines[end_idx - 1].src_end;
+                let height = view
+                    .cached_table_height(table_start, table_end, content_w)
+                    .unwrap_or_else(|| (end_idx - idx) as f32 * 28.0 + 8.0);
+                phases.push(PhaseEntry {
+                    kind: PhaseKind::Table,
+                    line_idx: idx,
+                    line_end: end_idx,
+                    table_start,
+                    src_start: line.src_start,
+                    src_end: table_end,
+                    height,
+                    shape_key: None,
+                    image_path: None,
+                });
+                idx = end_idx;
+                continue;
             }
         }
-
         // Standalone image line. When the caret/selection touches
         // the line, fall through to the raw text line so the Org
         // link stays editable (13.3). Unloadable images likewise
         // render as the plain link text — no grey placeholder (13.2).
         if matches!(line.block, BlockClass::Body) && !view.source_mode {
-            let caret = view.buffer.cursor();
-            let (sel_a, sel_b) = view.buffer.selection_range();
             let touched = (caret >= line.src_start && caret <= line.src_end)
                 || (sel_b > line.src_start && sel_a < line.src_end);
             if !touched {
                 if let Some(path) = view.image_line_path(line) {
-                    if let Some((disp_w, disp_h)) = load_image_size(window, &path, content_w, cx) {
-                        y_tops.push(y);
+                    let height = view
+                        .image_disp_size(&path, content_w)
+                        .map(|(_, h)| h + 12.0)
+                        .unwrap_or(260.0);
+                    phases.push(PhaseEntry {
+                        kind: PhaseKind::Image,
+                        line_idx: idx,
+                        line_end: idx + 1,
+                        table_start: 0,
+                        src_start: line.src_start,
+                        src_end: line.src_end,
+                        height,
+                        shape_key: None,
+                        image_path: Some(path),
+                    });
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+        let key = view.shape_key(line, content_w);
+        let height = view
+            .shaped_height(&key)
+            .unwrap_or_else(|| view.estimate_text_height(line, content_w));
+        phases.push(PhaseEntry {
+            kind: PhaseKind::Text,
+            line_idx: idx,
+            line_end: idx + 1,
+            table_start: 0,
+            src_start: line.src_start,
+            src_end: line.src_end,
+            height,
+            shape_key: Some(key),
+            image_path: None,
+        });
+        idx += 1;
+    }
+
+    // ---- Phase B: shape only entries in or near the viewport. ----
+    // The shaped range is the viewport plus one screen of margin on
+    // each side (absorbs height-estimate error so lines that become
+    // visible are always real), expanded contiguously to the caret
+    // entry when the caret jumped outside it (search, page moves):
+    // those lines' heights become exact before the caret-visibility
+    // adjustment below reads them. Everything else stays a
+    // placeholder carrying its estimated height — paint culls
+    // off-screen entries, and hit-testing only ever sees visible
+    // ones, which are shaped by construction.
+    let view_top = view.scroll_y;
+    let view_bot = view.scroll_y + bh;
+    let margin_top = view_top - bh;
+    let margin_bot = view_bot + bh;
+    let mut y_ests: Vec<f32> = Vec::with_capacity(phases.len());
+    {
+        let mut y_est = PAGE_PAD_TOP;
+        for ph in &phases {
+            y_ests.push(y_est);
+            y_est += ph.height;
+        }
+    }
+    let mut shaped: Vec<bool> = vec![false; phases.len()];
+    for (i, ph) in phases.iter().enumerate() {
+        shaped[i] = y_ests[i] + ph.height > margin_top && y_ests[i] < margin_bot;
+    }
+    if let Some(ci) = phases
+        .iter()
+        .position(|ph| caret >= ph.src_start && caret <= ph.src_end)
+    {
+        let in_margin = y_ests[ci] + phases[ci].height > margin_top && y_ests[ci] < margin_bot;
+        if !in_margin {
+            // First phase intersecting the actual viewport (by estimate).
+            let mut anchor = ci;
+            for (i, ph) in phases.iter().enumerate() {
+                if y_ests[i] + ph.height > view_top && y_ests[i] < view_bot {
+                    anchor = i;
+                    break;
+                }
+            }
+            let (lo, hi) = if ci < anchor { (ci, anchor) } else { (anchor, ci) };
+            for s in shaped.iter_mut().take(hi + 1).skip(lo) {
+                *s = true;
+            }
+        }
+        shaped[ci] = true;
+    }
+
+    enum HitSource {
+        Text { line_idx: usize },
+        Table { tv: Rc<TableVisual>, table_start: usize },
+    }
+    let mut entries: Vec<LayoutEntry> = Vec::new();
+    let mut heights: Vec<f32> = Vec::new();
+    let mut hit_sources: Vec<Option<HitSource>> = Vec::new();
+    let mut widgets: Vec<HitWidget> = Vec::new();
+    let mut cells: Vec<CellHit> = Vec::new();
+    let mut fold_hits: Vec<FoldHit> = Vec::new();
+
+    for (pi, ph) in phases.iter().enumerate() {
+        if !shaped[pi] {
+            match ph.kind {
+                PhaseKind::Table => {
+                    entries.push(LayoutEntry::Table(placeholder_table_visual(
+                        ph.table_start,
+                        &dec.lines[ph.line_idx..ph.line_end],
+                    )));
+                }
+                _ => {
+                    let line = &dec.lines[ph.line_idx];
+                    let (_, line_height) = view.font_size_for(line);
+                    entries.push(LayoutEntry::Text(placeholder_text_visual(
+                        ph.line_idx,
+                        line,
+                        ph.height,
+                        line_height,
+                    )));
+                }
+            }
+            heights.push(ph.height);
+            hit_sources.push(None);
+            continue;
+        }
+        match ph.kind {
+            PhaseKind::Text => {
+                let line = &dec.lines[ph.line_idx];
+                let visual = view.build_text_visual_key(
+                    ph.line_idx,
+                    line,
+                    window,
+                    content_w,
+                    ph.shape_key.unwrap(),
+                );
+                heights.push(visual.height);
+                entries.push(LayoutEntry::Text((*visual).clone()));
+                hit_sources.push(Some(HitSource::Text {
+                    line_idx: ph.line_idx,
+                }));
+            }
+            PhaseKind::Image => {
+                let path = ph.image_path.clone().unwrap();
+                match view.image_disp_size(&path, content_w) {
+                    Some((disp_w, disp_h)) => {
+                        heights.push(disp_h + 12.0);
                         entries.push(LayoutEntry::Image {
-                            src_line_start: line.src_start,
-                            src_line_end: line.src_end,
+                            src_line_start: ph.src_start,
+                            src_line_end: ph.src_end,
                             bounds_h: disp_h,
                             disp_w,
                             disp_h,
                             path,
                         });
-                        y += disp_h + 12.0;
-                        idx += 1;
-                        continue;
+                        hit_sources.push(None);
+                    }
+                    None => {
+                        // Unloadable: raw link text line (13.2).
+                        let line = &dec.lines[ph.line_idx];
+                        let visual = view.build_text_visual(ph.line_idx, line, window, content_w);
+                        heights.push(visual.height);
+                        entries.push(LayoutEntry::Text((*visual).clone()));
+                        hit_sources.push(Some(HitSource::Text {
+                            line_idx: ph.line_idx,
+                        }));
+                    }
+                }
+            }
+            PhaseKind::Table => {
+                match view.table_visual(ph.table_start, ph.src_end, content_w) {
+                    Some(tv) => {
+                        heights.push(tv.row_heights.iter().sum::<f32>() + 8.0);
+                        entries.push(LayoutEntry::Table((*tv).clone()));
+                        hit_sources.push(Some(HitSource::Table {
+                            tv: tv.clone(),
+                            table_start: ph.table_start,
+                        }));
+                    }
+                    None => {
+                        // Doc/table mismatch: fall back to raw text
+                        // lines for the group (previous behavior).
+                        for li in ph.line_idx..ph.line_end {
+                            let line = &dec.lines[li];
+                            let visual =
+                                view.build_text_visual(li, line, window, content_w);
+                            heights.push(visual.height);
+                            entries.push(LayoutEntry::Text((*visual).clone()));
+                            hit_sources.push(Some(HitSource::Text { line_idx: li }));
+                        }
                     }
                 }
             }
         }
+    }
 
-        // Normal text line (shaped only when near the viewport would be
-        // ideal; v1 shapes all and relies on the text-system cache).
-        let visual = view.build_text_visual(idx, line, window, content_w);
+    // Final y positions from shaped/estimated heights.
+    let mut y_tops: Vec<f32> = Vec::with_capacity(entries.len());
+    let mut y = PAGE_PAD_TOP;
+    for h in &heights {
         y_tops.push(y);
-        // Fold indicator hitbox for foldable header lines: the
-        // chevron glyph plus the gap toward the numbers/text column.
-        if dec.folds.iter().any(|f| f.key == line.src_start) {
-            fold_hits.push(FoldHit {
-                x: -gutter_w,
-                y,
-                w: CHEVRON_W + GUTTER_GAP,
-                h: visual.line_height,
-                key: line.src_start,
-            });
+        y += *h;
+    }
+
+    // Hit rects for shaped entries only — they are the visible ones.
+    for (ei, hit) in hit_sources.iter().enumerate() {
+        match hit {
+            Some(HitSource::Text { line_idx }) => {
+                let line = &dec.lines[*line_idx];
+                if let LayoutEntry::Text(visual) = &entries[ei] {
+                    // Fold indicator hitbox for foldable header lines.
+                    if fold_keys.contains(&line.src_start) {
+                        fold_hits.push(FoldHit {
+                            x: -gutter_w,
+                            y: y_tops[ei],
+                            w: CHEVRON_W + GUTTER_GAP,
+                            h: visual.line_height,
+                            key: line.src_start,
+                        });
+                    }
+                    collect_widgets(view, line, visual, y_tops[ei], content_w, &mut widgets);
+                }
+            }
+            Some(HitSource::Table { tv, table_start }) => {
+                let mut cy = y_tops[ei];
+                for (ri, row) in tv.grid.rows.iter().enumerate() {
+                    let rh = tv.row_heights.get(ri).copied().unwrap_or(30.0);
+                    if row.rule {
+                        cy += rh;
+                        continue;
+                    }
+                    for (ci, _cell) in row.cells.iter().enumerate() {
+                        let (crs, cre) = tv
+                            .cell_ranges
+                            .get(row.addr_row)
+                            .and_then(|v| v.as_ref())
+                            .and_then(|ranges| ranges.get(ci))
+                            .copied()
+                            .unwrap_or((row.range.0, row.range.0));
+                        cells.push(CellHit {
+                            table_start: *table_start,
+                            addr_row: row.addr_row,
+                            col: ci,
+                            x: tv.col_x.get(ci).copied().unwrap_or(0.0),
+                            y: cy,
+                            w: tv.col_widths.get(ci).copied().unwrap_or(48.0),
+                            h: rh,
+                            cell_src_start: crs,
+                            cell_src_end: cre,
+                        });
+                    }
+                    cy += rh;
+                }
+            }
+            None => {}
         }
-        // Widget hit rects for this line.
-        collect_widgets(view, line, &visual, y, content_w, &mut widgets);
-        entries.push(LayoutEntry::Text((*visual).clone()));
-        y += visual.height;
-        idx += 1;
     }
 
     // Keep the caret visible when it moved (typing/arrows), without
@@ -6232,6 +6805,59 @@ fn build_layout(
     })
 }
 
+/// Off-screen text line placeholder for viewport layout: carries
+/// the estimated height and source range but no shaped rows.
+/// Paint culls it before use; hit-testing only sees shaped lines.
+fn placeholder_text_visual(
+    line_idx: usize,
+    line: &LineDeco,
+    height: f32,
+    line_height: f32,
+) -> TextVisual {
+    TextVisual {
+        line_idx,
+        rows: Vec::new(),
+        line_height,
+        disp_to_src: Rc::new(vec![line.src_start]),
+        breakpoints: Rc::new(vec![(line.src_start, 0), (line.src_end, 0)]),
+        src_start: line.src_start,
+        src_end: line.src_end,
+        height,
+        block: line.block,
+        caret_style: None,
+    }
+}
+
+/// Off-screen table placeholder: real row ranges (for source-range
+/// queries) with nominal row heights matching the layout estimate,
+/// no cells/markup. Replaced by the computed visual when the table
+/// enters the shaped range.
+fn placeholder_table_visual(table_start: usize, lines: &[LineDeco]) -> TableVisual {
+    let rows: Vec<orgpaper_core::table::GridRow> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| orgpaper_core::table::GridRow {
+            addr_row: i,
+            rule: false,
+            cells: Vec::new(),
+            range: (l.src_start, l.src_end),
+        })
+        .collect();
+    let n = rows.len();
+    TableVisual {
+        table_start,
+        grid: Rc::new(orgpaper_core::table::TableGrid { rows, cols: 1 }),
+        cell_ranges: Vec::new(),
+        col_widths: vec![120.0],
+        col_x: vec![0.0],
+        aligns: vec![ColAlign::Left],
+        row_heights: vec![28.0; n],
+        markups: Vec::new(),
+        links: Vec::new(),
+        header_addr: None,
+    }
+}
+
 fn collect_widgets(
     _view: &EditorView,
     line: &LineDeco,
@@ -6272,26 +6898,13 @@ fn collect_widgets(
     }
 }
 
-/// Aspect-preserving display size for an image file, from its
-/// header dimensions (PNG/JPEG/GIF/WebP/BMP/ICO/SVG). Returns None
-/// when the content is not a recognized image (checked by magic
-/// bytes) — callers then render the plain Org link text.
-fn load_image_size(
-    _window: &mut Window,
-    path: &std::path::Path,
-    content_w: f32,
-    _cx: &mut App,
-) -> Option<(f32, f32)> {
-    let (iw, ih) = image_dimensions(path)?;
-    if iw == 0 || ih == 0 {
-        return None;
-    }
-    let iw = iw as f32;
-    let ih = ih as f32;
+/// Aspect-preserving display size from intrinsic dimensions,
+/// capped like `load_image_size` was.
+fn image_disp(iw: f32, ih: f32, content_w: f32) -> (f32, f32) {
     let max_w = content_w.min(720.0).max(1.0);
     let max_h = 520.0f32;
     let scale = (max_w / iw).min(max_h / ih).min(2.0);
-    Some((iw * scale, ih * scale))
+    (iw * scale, ih * scale)
 }
 
 /// Decode (width, height) from an image file header.
@@ -6438,10 +7051,15 @@ fn paint_layout(
         .decorations
         .as_ref()
         .map(|dec| {
+            // Lines are sorted by src_start: binary-search each fold
+            // key instead of a linear position() scan per fold.
             dec.folds
                 .iter()
                 .filter(|f| view.folds.contains(&f.key))
-                .filter_map(|f| dec.lines.iter().position(|l| l.src_start == f.key))
+                .filter_map(|f| {
+                    let i = dec.lines.partition_point(|l| l.src_start <= f.key);
+                    (i > 0 && dec.lines[i - 1].src_start == f.key).then_some(i - 1)
+                })
                 .collect()
         })
         .unwrap_or_default();

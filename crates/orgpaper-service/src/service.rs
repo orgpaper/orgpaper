@@ -1018,6 +1018,22 @@ impl OrgService {
         }
     }
 
+    /// Like [`Self::spellcheck_text`] but over an already-parsed
+    /// document, so callers that just parsed `text` (decorations)
+    /// do not pay for a second full parse.
+    pub fn spellcheck_document(
+        &self,
+        text: &str,
+        doc: &orgcst::Document,
+    ) -> Vec<orgpaper_core::spell::Misspelling> {
+        match self.spell.lock() {
+            Ok(guard) => {
+                orgpaper_core::spell::spellcheck_document(text, doc, &Default::default(), &*guard)
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
     pub fn spell_suggest(&self, word: &str, lang: &str) -> Vec<String> {
         match self.spell.lock() {
             Ok(c) => c.suggest(word, lang),
