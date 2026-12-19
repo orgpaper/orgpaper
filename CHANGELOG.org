@@ -11,6 +11,43 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+** [0.2.1] -- 2026-12-19
+
+*** Added
+
+- Linux titlebar follows desktop-environment conventions (detected
+  from =XDG_CURRENT_DESKTOP= and friends in orgpaper-platform):
+  GNOME shows the close button only, KDE and other environments
+  keep minimize/maximize/close. Window corners are rounded per DE
+  (15px on GNOME, 5px on KDE, square elsewhere) and always square
+  when maximized or fullscreen.
+- The Nix flake builds its own checkout, with orgpaper-core and
+  orgcst as unpinned inputs (latest commits as locked in
+  =flake.lock=; refresh with =nix flake update=). =package.nix=
+  defaults are the pinned v0.2.0 releases with real hashes.
+
+*** Changed
+
+- Context menus: Cut/Copy/Paste are three separate rows (editor
+  and Files, popup window and in-window fallback alike), and
+  submenus drill in on click with a back header instead of
+  expanding on hover.
+- Minibuffer: the position counter now precedes the prompt and the
+  input follows it immediately (was a 2:1 column split that pushed
+  the typed path across the window).
+- Fold chevrons keep one equal 8px gap to line numbers or text
+  whether line numbers are on or off; sidebar row heights are
+  unified, tag/section rows gained hover, and the Files nav
+  buttons (.. / = / jump-to-root) are full-size boxes.
+- A dirty buffer's dot now occupies the close slot and swaps to ×
+  on hover; × itself shows on hover only.
+
+*** Fixed
+
+- Wayland context popups grab input, so they dismiss on outside
+  click/Esc like a system menu, and their height is exact — the
+  last item is no longer cut off above an empty band.
+
 ** [0.2.0] -- 2026-12-18
 
 *** Added
