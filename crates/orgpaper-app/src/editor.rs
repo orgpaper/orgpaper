@@ -21,7 +21,7 @@ use gpui::{
     Point, Render, ScrollDelta, ScrollEvent, SharedString, Style, Styled, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, div, fill, point, px, size,
 };
-use orgcst::{AstNode as OrgAstNode, Document};
+use orgcst::{AstNode as OrgAstNode, Document, MarkupKind, Object};
 use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::Date;
 use orgpaper_core::model::Priority;
@@ -225,13 +225,29 @@ struct TableVisual {
     cell_ranges: Vec<Option<Vec<(usize, usize)>>>,
     col_widths: Vec<f32>,
     col_x: Vec<f32>, // relative to content x
-    /// Per-column cookies parsed from the first separator row.
-    cookies: Vec<ColCookie>,
     /// Effective alignment per column (cookie or numeric auto).
     aligns: Vec<ColAlign>,
     /// Row heights in grid-row order (rules 12, data >= 30, taller
-    /// when a cookie-capped cell wraps).
+    /// when a cell wraps to its column cap).
     row_heights: Vec<f32>,
+}
+
+/// Approx px per display char at the table font size; used for
+/// desired widths and for deriving per-column wrap caps from the
+/// allocated widths.
+const TABLE_CHAR_W: f32 = 8.2;
+
+impl TableVisual {
+    /// Wrap cap in display chars for column `ci`, from its
+    /// allocated width (16px = cell padding on both sides).
+    /// Columns without a width cookie wrap here too when the
+    /// table overflows the available width and they were scaled
+    /// down; a cookie column's cap is its cookie width unless
+    /// scaling shrank it further.
+    fn col_cap_chars(&self, ci: usize) -> usize {
+        let cw = self.col_widths.get(ci).copied().unwrap_or(48.0);
+        (((cw - 16.0) / TABLE_CHAR_W) + 0.01).floor().max(1.0) as usize
+    }
 }
 
 /// Parse one separator segment into a cookie (`<l>`, `<15>`, `<c10>`…).
@@ -273,19 +289,34 @@ fn wrap_cell_text(text: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 || UnicodeWidthStr::width(text) <= max_chars {
         return vec![text.to_string()];
     }
+    // Merge standalone punctuation tokens into the previous word:
+    // a wrapped line must not start with a punctuation mark.
+    let mut units: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        if is_punct_token(word) {
+            if let Some(prev) = units.last_mut() {
+                prev.push(' ');
+                prev.push_str(word);
+                continue;
+            }
+        }
+        units.push(word.to_string());
+    }
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
-    for word in text.split_whitespace() {
-        if UnicodeWidthStr::width(word) > max_chars {
+    for word in &units {
+        if UnicodeWidthStr::width(word.as_str()) > max_chars {
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
             }
-            // Hard-break an overlong word by display columns.
+            // Hard-break an overlong word by display columns, but
+            // never break right before a punctuation mark (it
+            // rides along on the current chunk instead).
             let mut chunk = String::new();
             let mut w = 0usize;
             for ch in word.chars() {
                 let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w + cw > max_chars && !chunk.is_empty() {
+                if w + cw > max_chars && !chunk.is_empty() && !is_punct_char(ch) {
                     lines.push(std::mem::take(&mut chunk));
                     w = 0;
                 }
@@ -297,7 +328,7 @@ fn wrap_cell_text(text: &str, max_chars: usize) -> Vec<String> {
         }
         if cur.is_empty() {
             cur = word.to_string();
-        } else if UnicodeWidthStr::width(cur.as_str()) + 1 + UnicodeWidthStr::width(word)
+        } else if UnicodeWidthStr::width(cur.as_str()) + 1 + UnicodeWidthStr::width(word.as_str())
             <= max_chars
         {
             cur.push(' ');
@@ -330,40 +361,6 @@ fn find_cookie_token(text: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Remove cookie tokens from displayed cell text (source untouched).
-fn strip_cookie_tokens(text: &str) -> String {
-    if !text.contains('<') {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut rest = text;
-    let mut stripped = false;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        let after = &rest[lt..];
-        match after.find('>') {
-            Some(gt) => {
-                let tok = &after[..=gt];
-                let c = parse_cookie_segment(tok);
-                if c.align.is_some() || c.width.is_some() {
-                    stripped = true;
-                    rest = &after[gt + 1..];
-                    continue;
-                }
-                out.push('<');
-                rest = &after[1..];
-            }
-            None => break,
-        }
-    }
-    out.push_str(rest);
-    if stripped {
-        out.split_whitespace().collect::<Vec<_>>().join(" ")
-    } else {
-        out
-    }
 }
 
 /// Split cell text into plain and cookie-token segments (tokens
@@ -403,6 +400,290 @@ fn cookie_segments(text: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// Punctuation that should not start a wrapped line: a token made
+/// only of these (an em dash, a comma, ...) stays attached to the
+/// previous word instead of being carried to the next line.
+fn is_punct_char(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '—' | '–' | '«' | '»' | '“' | '”' | '‘' | '’' | '„' | '‹' | '›' | '…' | '•' | '·'
+        )
+}
+
+fn is_punct_token(word: &str) -> bool {
+    !word.is_empty() && word.chars().all(is_punct_char)
+}
+
+/// One markup object in the document: full range (markers
+/// included) and inner range, as absolute source offsets.
+#[derive(Clone, Copy, Debug)]
+struct MarkupSpan {
+    full_start: usize,
+    inner_start: usize,
+    inner_end: usize,
+    full_end: usize,
+    style: RunStyle,
+}
+
+/// Markup objects in the document. Used to render emphasis inside
+/// table cells (tables are not segmented by decorations).
+fn table_markup_spans(doc: &Document, full_text: &str) -> Vec<MarkupSpan> {
+    let mut out = Vec::new();
+    for obj in doc.objects() {
+        let Object::Markup(m) = obj else { continue };
+        let r = m.range();
+        let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
+        let Some(raw) = full_text.get(s..e) else {
+            continue;
+        };
+        let marker = m.kind().marker();
+        let dlen = raw.chars().take_while(|c| *c == marker).count();
+        if dlen == 0 || dlen * 2 >= raw.len() {
+            continue;
+        }
+        let style = match m.kind() {
+            MarkupKind::Bold => RunStyle::Bold,
+            MarkupKind::Italic => RunStyle::Italic,
+            MarkupKind::Underline => RunStyle::Underline,
+            MarkupKind::StrikeThrough => RunStyle::Strike,
+            MarkupKind::Code | MarkupKind::Verbatim => RunStyle::Code,
+        };
+        out.push(MarkupSpan {
+            full_start: s,
+            inner_start: s + dlen,
+            inner_end: e - dlen,
+            full_end: e,
+            style,
+        });
+    }
+    out.sort_by_key(|m| m.full_start);
+    out
+}
+
+/// One styled piece of a table cell's visible text (markup markers
+/// and cookie tokens already removed), with its source range for
+/// click/caret mapping.
+#[derive(Clone, Debug)]
+struct CellSeg {
+    text: String,
+    style: RunStyle,
+    src_start: usize,
+}
+
+/// Visible styled segments of one cell plus its cookie tokens
+/// (painted faint separately, as before). Falls back to a single
+/// plain segment when the grid text cannot be mapped back to the
+/// source range (e.g. `\vert{}` unescaping changed the bytes).
+fn cell_styled_segments(
+    full_text: &str,
+    range: Option<(usize, usize)>,
+    cell_text: &str,
+    markups: &[MarkupSpan],
+) -> (Vec<CellSeg>, Vec<String>) {
+    let plain = |src_start: usize| {
+        (
+            vec![CellSeg {
+                text: cell_text.to_string(),
+                style: RunStyle::Body,
+                src_start,
+            }],
+            Vec::new(),
+        )
+    };
+    let Some((rs, re)) = range.filter(|&(rs, re)| {
+        rs <= re
+            && re <= full_text.len()
+            && full_text.is_char_boundary(rs)
+            && full_text.is_char_boundary(re)
+    }) else {
+        return plain(0);
+    };
+    let slice = &full_text[rs..re];
+    let base = rs + (slice.len() - slice.trim_start().len());
+    if slice.contains("\\vert{}") || slice.trim() != cell_text {
+        return plain(base);
+    }
+    let base_end = base + cell_text.len();
+    let mut raw_segs: Vec<CellSeg> = Vec::new();
+    let mut cursor = 0usize;
+    for span in markups {
+        let (s, is_, ie, e) = (
+            span.full_start,
+            span.inner_start,
+            span.inner_end,
+            span.full_end,
+        );
+        if s < base || e > base_end {
+            continue;
+        }
+        let (ds, de) = (is_ - base, ie - base);
+        if ds < cursor || de <= ds {
+            continue;
+        }
+        if s - base > cursor {
+            raw_segs.push(CellSeg {
+                text: cell_text[cursor..s - base].to_string(),
+                style: RunStyle::Body,
+                src_start: base + cursor,
+            });
+        }
+        raw_segs.push(CellSeg {
+            text: cell_text[ds..de].to_string(),
+            style: span.style,
+            src_start: is_,
+        });
+        cursor = e - base;
+    }
+    if cursor < cell_text.len() {
+        raw_segs.push(CellSeg {
+            text: cell_text[cursor..].to_string(),
+            style: RunStyle::Body,
+            src_start: base + cursor,
+        });
+    }
+    if raw_segs.is_empty() {
+        return plain(base);
+    }
+    // Strip cookie tokens out of the segments (collected apart).
+    let mut segs = Vec::new();
+    let mut tokens = Vec::new();
+    for seg in raw_segs {
+        let mut off = 0usize;
+        for (part, tok) in cookie_segments(&seg.text) {
+            let plen = part.len();
+            if tok {
+                tokens.push(part);
+            } else if plen > 0 {
+                segs.push(CellSeg {
+                    text: part,
+                    style: seg.style,
+                    src_start: seg.src_start + off,
+                });
+            }
+            off += plen;
+        }
+    }
+    (segs, tokens)
+}
+
+/// TextRun for one styled piece of a table cell (same looks as
+/// the corresponding body markup styles).
+fn cell_run(text: &str, style: RunStyle, theme: &Theme, source_mode: bool) -> TextRun {
+    // Source mode renders everything monospace (like body text):
+    // bold weight drops out, italic slant stays.
+    if source_mode {
+        let mut f = mono_font(FontWeight::NORMAL);
+        if matches!(style, RunStyle::Italic) {
+            f.style = gpui::FontStyle::Italic;
+        }
+        let (bg, underline, strike) = match style {
+            RunStyle::Underline => (
+                None,
+                Some(UnderlineStyle {
+                    color: None,
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                false,
+            ),
+            RunStyle::Strike => (None, None, true),
+            RunStyle::Code => (Some(theme.code_bg), None, false),
+            _ => (None, None, false),
+        };
+        return TextRun {
+            len: text.len(),
+            font: f,
+            color: theme.ink,
+            background_color: bg,
+            underline,
+            strikethrough: if strike {
+                Some(gpui::StrikethroughStyle {
+                    color: None,
+                    thickness: px(1.0),
+                })
+            } else {
+                None
+            },
+        };
+    }
+    let (font, color, bg, underline, strike) = match style {
+        RunStyle::Bold => (
+            font(crate::theme::DOC_FONT, FontWeight::BOLD),
+            theme.ink,
+            None,
+            None,
+            false,
+        ),
+        RunStyle::Italic => {
+            let mut f = font(crate::theme::DOC_FONT, FontWeight::NORMAL);
+            f.style = gpui::FontStyle::Italic;
+            (f, theme.ink, None, None, false)
+        }
+        RunStyle::Underline => (
+            font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+            theme.ink,
+            None,
+            Some(UnderlineStyle {
+                color: None,
+                thickness: px(1.0),
+                wavy: false,
+            }),
+            false,
+        ),
+        RunStyle::Strike => (
+            font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+            theme.ink,
+            None,
+            None,
+            true,
+        ),
+        RunStyle::Code => (
+            mono_font(FontWeight::NORMAL),
+            theme.ink,
+            Some(theme.code_bg),
+            None,
+            false,
+        ),
+        _ => (
+            font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+            theme.ink,
+            None,
+            None,
+            false,
+        ),
+    };
+    TextRun {
+        len: text.len(),
+        font,
+        color,
+        background_color: bg,
+        underline,
+        strikethrough: if strike {
+            Some(gpui::StrikethroughStyle {
+                color: None,
+                thickness: px(1.0),
+            })
+        } else {
+            None
+        },
+    }
+}
+
+/// Map a byte offset in a cell's concatenated visible text back to
+/// a source offset.
+fn cell_visible_to_src(segs: &[CellSeg], off: usize) -> usize {
+    let mut acc = 0usize;
+    for (i, seg) in segs.iter().enumerate() {
+        let end = acc + seg.text.len();
+        if off < end || i + 1 == segs.len() {
+            return seg.src_start + off.saturating_sub(acc).min(seg.text.len());
+        }
+        acc = end;
+    }
+    0
+}
+
 /// Like `wrap_cell_text` but keeps byte ranges of each visual line
 /// (for caret/selection mapping in the active cell).
 fn wrap_cell_ranges(text: &str, max_chars: usize) -> Vec<(usize, usize)> {
@@ -426,21 +707,34 @@ fn wrap_cell_ranges(text: &str, max_chars: usize) -> Vec<(usize, usize)> {
     if words.is_empty() {
         return vec![(0, text.len())];
     }
+    // Merge standalone punctuation tokens into the previous word
+    // (see wrap_cell_text): a line must not start with punctuation.
+    let mut units: Vec<(usize, usize)> = Vec::new();
+    for &(ws, we) in &words {
+        if is_punct_token(&text[ws..we]) {
+            if let Some(prev) = units.last_mut() {
+                prev.1 = we;
+                continue;
+            }
+        }
+        units.push((ws, we));
+    }
     let mut lines: Vec<(usize, usize)> = Vec::new();
     let mut cur: Option<(usize, usize, usize)> = None; // start, end, width
-    for (ws, we) in words {
+    for (ws, we) in units {
         let word = &text[ws..we];
         let ww = UnicodeWidthStr::width(word);
         if ww > max_chars {
             if let Some((cs, ce, _)) = cur.take() {
                 lines.push((cs, ce));
             }
-            // Hard-break by display columns.
+            // Hard-break by display columns, but never right
+            // before a punctuation mark (it rides along).
             let mut chunk_start = ws;
             let mut w = 0usize;
             for (off, ch) in word.char_indices() {
                 let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w + cw > max_chars && off > 0 {
+                if w + cw > max_chars && off > 0 && !is_punct_char(ch) {
                     lines.push((chunk_start, ws + off));
                     chunk_start = ws + off;
                     w = 0;
@@ -3071,9 +3365,23 @@ impl EditorView {
                             .unwrap_or(0)
                             .min(tv.col_widths.len().saturating_sub(1));
                         let grid_row_y = cy - top;
+                        // Header row (first data row when a rule
+                        // follows) paints left-aligned regardless of
+                        // the column alignment.
+                        let header_addr = tv
+                            .grid
+                            .rows
+                            .iter()
+                            .position(|r| !r.rule)
+                            .filter(|&i| tv.grid.rows.get(i + 1).map(|r| r.rule).unwrap_or(false))
+                            .map(|i| tv.grid.rows[i].addr_row);
                         let mut acc = 0.0f32;
                         for (ri, row) in tv.grid.rows.iter().enumerate() {
-                            let rh = if row.rule { 12.0 } else { 30.0 };
+                            let rh = tv
+                                .row_heights
+                                .get(ri)
+                                .copied()
+                                .unwrap_or(if row.rule { 12.0 } else { 30.0 });
                             if grid_row_y >= acc && grid_row_y < acc + rh {
                                 if row.rule {
                                     // Click on a rule row: land in the
@@ -3109,26 +3417,96 @@ impl EditorView {
                                     })
                                     .copied();
                                 if let Some((rs, re)) = raw_range {
-                                    let raw = &self.buffer.text[rs..re];
-                                    let run = TextRun {
-                                        len: raw.len(),
-                                        font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
-                                        color: self.theme.ink,
-                                        background_color: None,
-                                        underline: None,
-                                        strikethrough: None,
+                                    // Map through the visible text
+                                    // (markup markers hidden, as
+                                    // painted) and the visual line
+                                    // under the click.
+                                    let cell_text = row
+                                        .cells
+                                        .get(col)
+                                        .cloned()
+                                        .unwrap_or_else(|| {
+                                            self.buffer.text[rs..re].to_string()
+                                        });
+                                    let markups = match self.document.as_deref() {
+                                        Some(doc) => {
+                                            table_markup_spans(doc, &self.buffer.text)
+                                        }
+                                        None => Vec::new(),
                                     };
+                                    let (segs, _) = cell_styled_segments(
+                                        &self.buffer.text,
+                                        Some((rs, re)),
+                                        &cell_text,
+                                        &markups,
+                                    );
+                                    let visible: String =
+                                        segs.iter().map(|s| s.text.as_str()).collect();
+                                    let cap = tv.col_cap_chars(col);
+                                    let ranges = wrap_cell_ranges(&visible, cap);
+                                    let li = if UnicodeWidthStr::width(visible.as_str()) > cap {
+                                        let y_in_row = grid_row_y - acc;
+                                        (((y_in_row - 7.0) / 19.0).floor() as i64)
+                                            .clamp(0, ranges.len().saturating_sub(1) as i64)
+                                            as usize
+                                    } else {
+                                        0
+                                    };
+                                    let (ls, le) = ranges[li];
+                                    let mut runs: Vec<TextRun> = Vec::new();
+                                    let mut acc0 = 0usize;
+                                    for seg in &segs {
+                                        let seg_end = acc0 + seg.text.len();
+                                        let cs = acc0.max(ls);
+                                        let ce = seg_end.min(le);
+                                        if ce > cs {
+                                            runs.push(cell_run(
+                                                &visible[cs..ce],
+                                                seg.style,
+                                                &self.theme,
+                                                self.source_mode,
+                                            ));
+                                        }
+                                        acc0 = seg_end;
+                                    }
                                     let shaped = window.text_system().shape_line(
-                                        SharedString::from(raw.to_string()),
+                                        SharedString::from(visible[ls..le].to_string()),
                                         px(14.5),
-                                        &[run],
+                                        &runs,
                                         None,
                                     );
-                                    let local_x = (cx_rel - tv.col_x[col] - 8.0).max(0.0);
+                                    let tw = f32::from(shaped.width());
+                                    let cw = tv.col_widths.get(col).copied().unwrap_or(48.0);
+                                    let align = if Some(row.addr_row) == header_addr {
+                                        ColAlign::Left
+                                    } else {
+                                        tv.aligns
+                                            .get(col)
+                                            .copied()
+                                            .unwrap_or(ColAlign::Left)
+                                    };
+                                    // The active cell paints raw text
+                                    // from the left padding; inactive
+                                    // cells follow column alignment.
+                                    let caret = self.buffer.cursor();
+                                    let tx_rel = if caret >= rs && caret <= re {
+                                        8.0
+                                    } else {
+                                        match align {
+                                            ColAlign::Right => cw - 8.0 - tw,
+                                            ColAlign::Center => ((cw - tw) / 2.0).max(8.0),
+                                            ColAlign::Left => 8.0,
+                                        }
+                                    };
+                                    let local_x =
+                                        (cx_rel - tv.col_x[col] - tx_rel).max(0.0);
                                     let local = shaped.closest_index_for_x(px(local_x));
+                                    let src = cell_visible_to_src(&segs, ls + local)
+                                        .min(re)
+                                        .max(rs);
                                     return Some(crate::buffer::clamp_boundary(
                                         &self.buffer.text,
-                                        rs + local.min(re - rs),
+                                        src,
                                     ));
                                 }
                                 return Some(row.range.0);
@@ -3626,17 +4004,20 @@ impl EditorView {
                 return false;
             }
             if forward {
+                // Already inside a cell: let the normal handler run.
+                // (This must come before the searches below: in the
+                // last cell there is no cell starting at/after the
+                // caret, and that must not read as "past the cell".)
+                if cells
+                    .iter()
+                    .any(|(_, _, (rs, re))| caret >= *rs && caret <= *re)
+                {
+                    return false;
+                }
                 // First cell boundary at or after the caret.
                 if let Some((row, col, (rs, _))) =
                     cells.iter().find(|(_, _, (rs, _))| *rs >= caret).copied()
                 {
-                    // Already inside a cell: let the normal handler run.
-                    if cells
-                        .iter()
-                        .any(|(_, _, (rs, re))| caret >= *rs && caret <= *re)
-                    {
-                        return false;
-                    }
                     self.set_table_edit_caret(tstart, row, col, rs, cx);
                     return true;
                 }
@@ -3653,18 +4034,21 @@ impl EditorView {
                 }
                 return false;
             } else {
+                // Already inside a cell: let the normal handler run
+                // (mirror of the forward case: in the first cell
+                // there is no cell ending at/before the caret).
+                if cells
+                    .iter()
+                    .any(|(_, _, (rs, re))| caret >= *rs && caret <= *re)
+                {
+                    return false;
+                }
                 if let Some((row, col, (_, re))) = cells
                     .iter()
                     .rev()
                     .find(|(_, _, (_, re))| *re <= caret)
                     .copied()
                 {
-                    if cells
-                        .iter()
-                        .any(|(_, _, (rs, re))| caret >= *rs && caret <= *re)
-                    {
-                        return false;
-                    }
                     self.set_table_edit_caret(tstart, row, col, re, cx);
                     return true;
                 }
@@ -4212,6 +4596,39 @@ impl EditorView {
     fn table_visual(&self, table_start: usize, content_w: f32) -> Option<Rc<TableVisual>> {
         let grid = self.table_grid(table_start)?;
         let cols = grid.cols.max(1);
+        // Per all-rows-index raw content ranges per cell (None for
+        // rules) + markup spans, for styled cell rendering and for
+        // measuring visible (marker-free) cell widths below.
+        let cell_ranges: Vec<Option<Vec<(usize, usize)>>> = {
+            let doc = self.document.as_ref()?;
+            let table = doc.tables().find(|t| {
+                t.rows()
+                    .next()
+                    .map(|r| u32::from(orgcst::AstNode::range(&r).start()) as usize == table_start)
+                    .unwrap_or(false)
+            })?;
+            table
+                .rows()
+                .map(|row| {
+                    if row.is_rule() {
+                        None
+                    } else {
+                        Some(
+                            row.cells()
+                                .map(|c| {
+                                    let r = c.content_range();
+                                    (u32::from(r.start()) as usize, u32::from(r.end()) as usize)
+                                })
+                                .collect(),
+                        )
+                    }
+                })
+                .collect()
+        };
+        let markups: Vec<MarkupSpan> = match self.document.as_ref() {
+            Some(doc) => table_markup_spans(doc, &self.buffer.text),
+            None => Vec::new(),
+        };
         // Column cookies from the first separator (rule) row.
         let mut cookies = vec![ColCookie::default(); cols];
         if let Some(rule) = grid.rows.iter().find(|r| r.rule) {
@@ -4278,61 +4695,63 @@ impl EditorView {
         // Desired widths in px: a width cookie fixes its column at
         // N chars (the vertical line lands there); other columns
         // wish for their widest cell and share the leftover space.
-        const CHAR_W: f32 = 8.2;
         let mut desired = vec![48.0f32; cols];
         for c in 0..cols {
             if let Some(n) = cookies[c].width {
-                desired[c] = (n as f32) * CHAR_W + 16.0;
+                desired[c] = (n as f32) * TABLE_CHAR_W + 16.0;
                 continue;
             }
             let mut w = 8.0f32;
             for row in &grid.rows {
                 if let Some(cell) = row.cells.get(c) {
-                    w = w.max(UnicodeWidthStr::width(strip_cookie_tokens(cell).as_str()) as f32);
+                    let range = cell_ranges
+                        .get(row.addr_row)
+                        .and_then(|v| v.as_ref())
+                        .and_then(|r| r.get(c))
+                        .copied();
+                    let (segs, _) =
+                        cell_styled_segments(&self.buffer.text, range, cell, &markups);
+                    let vw: usize = segs
+                        .iter()
+                        .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+                        .sum();
+                    w = w.max(vw as f32);
                 }
             }
-            desired[c] = (w * CHAR_W + 16.0).max(48.0);
+            desired[c] = (w * TABLE_CHAR_W + 16.0).max(48.0);
         }
-        // Row heights: wrapped cookie-capped cells grow the row.
-        let row_heights: Vec<f32> = grid
-            .rows
-            .iter()
-            .map(|row| {
-                if row.rule {
-                    12.0
-                } else {
-                    let mut lines = 1usize;
-                    for (ci, cell) in row.cells.iter().enumerate() {
-                        if let Some(n) = cookies.get(ci).and_then(|k| k.width) {
-                            lines = lines.max(wrap_cell_text(&strip_cookie_tokens(cell), n).len());
-                        }
-                    }
-                    (lines as f32 * 19.0 + 11.0).max(30.0)
-                }
-            })
-            .collect();
         let available = content_w.max(cols as f32 * 48.0);
         let total_desired: f32 = desired.iter().sum();
         let cookie_sum: f32 = (0..cols)
             .filter(|&c| cookies[c].width.is_some())
             .map(|c| desired[c])
             .sum();
-        let flex_sum: f32 = (0..cols)
-            .filter(|&c| cookies[c].width.is_none())
-            .map(|c| desired[c])
-            .sum();
+        // Columns without a width cookie try to be equal: each
+        // gets the same share of what the cookie columns leave
+        // (scaled proportionally in the overflow case, where the
+        // cookie columns themselves shrink).
+        let overflow = total_desired > available;
+        let flex_count = (0..cols).filter(|&c| cookies[c].width.is_none()).count();
+        let cookie_taken = if overflow && total_desired > 0.0 {
+            cookie_sum * available / total_desired
+        } else {
+            cookie_sum
+        };
+        let flex_share = if flex_count > 0 {
+            ((available - cookie_taken) / flex_count as f32).max(48.0)
+        } else {
+            0.0
+        };
         let mut col_widths = Vec::with_capacity(cols);
         for c in 0..cols {
-            let cw = if total_desired <= available {
-                if cookies[c].width.is_some() {
-                    desired[c]
-                } else if flex_sum > 0.0 {
-                    (available - cookie_sum) * desired[c] / flex_sum
+            let cw = if cookies[c].width.is_some() {
+                if overflow {
+                    desired[c] * available / total_desired
                 } else {
                     desired[c]
                 }
             } else {
-                desired[c] * available / total_desired
+                flex_share
             };
             col_widths.push(cw.max(48.0));
         }
@@ -4342,39 +4761,49 @@ impl EditorView {
             col_x.push(acc);
             acc += cw;
         }
-        let cell_ranges: Vec<Option<Vec<(usize, usize)>>> = {
-            let doc = self.document.as_ref()?;
-            let table = doc.tables().find(|t| {
-                t.rows()
-                    .next()
-                    .map(|r| u32::from(orgcst::AstNode::range(&r).start()) as usize == table_start)
-                    .unwrap_or(false)
-            })?;
-            table
-                .rows()
-                .map(|row| {
-                    if row.is_rule() {
-                        None
-                    } else {
-                        Some(
-                            row.cells()
-                                .map(|c| {
-                                    let r = c.content_range();
-                                    (u32::from(r.start()) as usize, u32::from(r.end()) as usize)
-                                })
-                                .collect(),
-                        )
+        // Row heights: cells whose text exceeds their column's
+        // wrap cap (cookie width, or the scaled-down allocated
+        // width when the table overflows) wrap and grow the row.
+        let caps: Vec<usize> = col_widths
+            .iter()
+            .map(|cw| (((*cw - 16.0) / TABLE_CHAR_W) + 0.01).floor().max(1.0) as usize)
+            .collect();
+        let row_heights: Vec<f32> = grid
+            .rows
+            .iter()
+            .map(|row| {
+                if row.rule {
+                    12.0
+                } else {
+                    let mut lines = 1usize;
+                    for (ci, cell) in row.cells.iter().enumerate() {
+                        if let Some(&cap) = caps.get(ci) {
+                            let range = cell_ranges
+                                .get(row.addr_row)
+                                .and_then(|v| v.as_ref())
+                                .and_then(|r| r.get(ci))
+                                .copied();
+                            let (segs, _) = cell_styled_segments(
+                                &self.buffer.text,
+                                range,
+                                cell,
+                                &markups,
+                            );
+                            let visible: String =
+                                segs.iter().map(|s| s.text.as_str()).collect();
+                            lines = lines.max(wrap_cell_text(&visible, cap).len());
+                        }
                     }
-                })
-                .collect()
-        };
+                    (lines as f32 * 19.0 + 11.0).max(30.0)
+                }
+            })
+            .collect();
         Some(Rc::new(TableVisual {
             table_start,
             grid,
             cell_ranges,
             col_widths,
             col_x,
-            cookies,
             aligns,
             row_heights,
         }))
@@ -5907,6 +6336,12 @@ fn paint_table(
     cx: &mut App,
 ) -> Option<(Bounds<Pixels>, Hsla)> {
     let theme = &view.theme;
+    // Markup spans for styled inactive cells (computed once per
+    // table paint, not per cell).
+    let markups: Vec<MarkupSpan> = match view.document.as_deref() {
+        Some(doc) => table_markup_spans(doc, &view.buffer.text),
+        None => Vec::new(),
+    };
     // One highlight source: `table_nav` when present, otherwise the
     // cell holding the text caret. (Previously both painted, so Tab
     // lit the old caret cell *and* the new nav cell.)
@@ -6118,10 +6553,16 @@ fn paint_table(
                 &runs,
                 None,
             );
-            // Active cell with a width cookie: wrap the raw text the
-            // same way (caret/selection mapped through line ranges).
+            // Active cell wider than its column cap (cookie width,
+            // or the scaled-down allocated width): wrap the raw
+            // text the same way (caret/selection mapped through
+            // line ranges).
             if is_active {
-                if let Some(nw) = tv.cookies.get(ci).and_then(|k| k.width) {
+                let nw = tv.col_cap_chars(ci);
+                let wraps = raw_range.is_some_and(|(rs, re)| {
+                    UnicodeWidthStr::width(&view.buffer.text[rs..re]) > nw
+                });
+                if wraps {
                     if let Some((rs, re)) = raw_range {
                         caret_in_any_cell = true;
                         let raw = &view.buffer.text[rs..re];
@@ -6236,13 +6677,55 @@ fn paint_table(
                 if let Some((rs, re)) = raw_range {
                     let boundary = if caret < rs { rs } else { re };
                     let dist = caret.abs_diff(boundary);
-                    let bx = if boundary == rs {
-                        cx0 + 8.0
+                    // Wrapped cell: the end boundary sits at the end
+                    // of the last visual line, not past the cell.
+                    let (bx, by) = if boundary == rs {
+                        (cx0 + 8.0, 7.0)
                     } else {
-                        cx0 + 8.0 + f32::from(line.width())
+                        let cap = tv.col_cap_chars(ci);
+                        let (segs, _) = cell_styled_segments(
+                            &view.buffer.text,
+                            raw_range,
+                            &display_text,
+                            &markups,
+                        );
+                        let visible: String =
+                            segs.iter().map(|s| s.text.as_str()).collect();
+                        if UnicodeWidthStr::width(visible.as_str()) > cap {
+                            let wrapped = wrap_cell_text(&visible, cap);
+                            let last = wrapped.last().cloned().unwrap_or_default();
+                            let lrun = TextRun {
+                                len: last.len(),
+                                font: fnt.clone(),
+                                color: theme.ink,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let last_line = window.text_system().shape_line(
+                                SharedString::from(last),
+                                px(14.5),
+                                &[lrun],
+                                None,
+                            );
+                            let tw = f32::from(last_line.width());
+                            let align = if is_header {
+                                ColAlign::Left
+                            } else {
+                                tv.aligns.get(ci).copied().unwrap_or(ColAlign::Left)
+                            };
+                            let tx = match align {
+                                ColAlign::Right => cx0 + cw - 8.0 - tw,
+                                ColAlign::Center => cx0 + ((cw - tw) / 2.0).max(8.0),
+                                ColAlign::Left => cx0 + 8.0,
+                            };
+                            (tx + tw, 7.0 + (wrapped.len().saturating_sub(1)) as f32 * 19.0)
+                        } else {
+                            (cx0 + 8.0 + f32::from(line.width()), 7.0)
+                        }
                     };
                     let rect = Bounds::new(
-                        point(origin.x + px(bx), y + px(7.0)),
+                        point(origin.x + px(bx), y + px(by)),
                         size(px(2.0), px(16.0)),
                     );
                     if fallback.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
@@ -6252,8 +6735,8 @@ fn paint_table(
             }
             // Text placement: the active cell shows raw text flowing
             // from the left padding (caret math depends on it);
-            // inactive cells follow column alignment and wrap when a
-            // width cookie caps the column.
+            // inactive cells follow column alignment and wrap when
+            // the visible text exceeds the column's wrap cap.
             // Header cells stay left-aligned (like org-table-align);
             // the numeric auto rule applies to data cells.
             let align = if is_header {
@@ -6268,10 +6751,9 @@ fn paint_table(
                     ColAlign::Left => cx0 + 8.0,
                 }
             };
-            let cookie_w = tv.cookies.get(ci).and_then(|k| k.width);
-            if is_active || cookie_w.is_none() {
-                let tw = f32::from(line.width());
-                let tx = if is_active { cx0 + 8.0 } else { align_x(tw) };
+            let cap = tv.col_cap_chars(ci);
+            if is_active {
+                let tx = cx0 + 8.0;
                 let _ = line.paint(
                     point(origin.x + px(tx), y + px(7.0)),
                     px(16.0),
@@ -6281,25 +6763,41 @@ fn paint_table(
                     cx,
                 );
             } else {
-                // Wrap the visible text; cookie tokens ride faintly
-                // after the last wrapped line.
-                let visible = strip_cookie_tokens(&display_text);
-                let wrapped = wrap_cell_text(&visible, cookie_w.unwrap());
+                // Inactive: styled segments (markup markers hidden,
+                // emphasis styled like in body text), wrapped to
+                // the column cap; cookie tokens ride faintly after
+                // the last line.
+                let (segs, tokens) = cell_styled_segments(
+                    &view.buffer.text,
+                    raw_range,
+                    &display_text,
+                    &markups,
+                );
+                let visible: String = segs.iter().map(|s| s.text.as_str()).collect();
+                let ranges = wrap_cell_ranges(&visible, cap);
                 let mut last_end_x = cx0 + 8.0;
-                let nlines = wrapped.len();
-                for (li, wl) in wrapped.iter().enumerate() {
-                    let lrun = TextRun {
-                        len: wl.len(),
-                        font: fnt.clone(),
-                        color: theme.ink,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
+                let nlines = ranges.len();
+                for (li, &(ls, le)) in ranges.iter().enumerate() {
+                    let mut runs: Vec<TextRun> = Vec::new();
+                    let mut acc = 0usize;
+                    for seg in &segs {
+                        let seg_end = acc + seg.text.len();
+                        let cs = acc.max(ls);
+                        let ce = seg_end.min(le);
+                        if ce > cs {
+                            runs.push(cell_run(
+                                &visible[cs..ce],
+                                seg.style,
+                                theme,
+                                view.source_mode,
+                            ));
+                        }
+                        acc = seg_end;
+                    }
                     let wl_line = window.text_system().shape_line(
-                        SharedString::from(wl.clone()),
+                        SharedString::from(visible[ls..le].to_string()),
                         px(14.5),
-                        &[lrun],
+                        &runs,
                         None,
                     );
                     let tw = f32::from(wl_line.width());
@@ -6321,12 +6819,9 @@ fn paint_table(
                 let last_y = y + px(7.0 + (nlines.saturating_sub(1)) as f32 * 19.0);
                 let mut token_lines: Vec<(gpui::ShapedLine, f32)> = Vec::new();
                 let mut token_total = 0.0f32;
-                for (seg, tok) in cookie_segments(&display_text) {
-                    if !tok {
-                        continue;
-                    }
+                for tok_text in &tokens {
                     let trun = TextRun {
-                        len: seg.len(),
+                        len: tok_text.len(),
                         font: fnt.clone(),
                         color: theme.faint,
                         background_color: None,
@@ -6334,7 +6829,7 @@ fn paint_table(
                         strikethrough: None,
                     };
                     let tline = window.text_system().shape_line(
-                        SharedString::from(seg),
+                        SharedString::from(tok_text.clone()),
                         px(14.5),
                         &[trun],
                         None,
@@ -6975,5 +7470,55 @@ mod tests {
         let (at4, ins4) = heading_insert_after_subtree(t4, &cfg, 2);
         assert_eq!(&t4[at4..], "* A\n");
         assert_eq!(ins4, "* \n");
+    }
+
+    #[test]
+    fn wrap_keeps_punctuation_with_previous_word() {
+        // A standalone punctuation token stays with the previous
+        // word instead of starting the next visual line.
+        let lines = wrap_cell_text("alpha beta — gamma delta", 12);
+        assert_eq!(lines, vec!["alpha beta —", "gamma delta"]);
+        let text = "alpha beta — gamma delta";
+        for (s, e) in wrap_cell_ranges(text, 12) {
+            let seg = &text[s..e];
+            assert!(
+                !seg.starts_with(|c: char| is_punct_char(c)),
+                "line starts with punctuation: {seg:?}"
+            );
+        }
+        // Hard-break: punctuation rides along on the current chunk
+        // instead of starting the next one.
+        let lines = wrap_cell_text("abcdefghij, rest", 10);
+        assert_eq!(lines[0], "abcdefghij,");
+        assert!(lines.iter().all(|l| !l.starts_with(',')));
+    }
+
+    #[test]
+    fn cell_segments_strip_markup_markers() {
+        let cfg = CoreConfig::default();
+        let src = "| *bold* and /it/ <50> |\n|---+---|\n| a | b |\n";
+        let doc = orgcst::parse_with(src, &cfg.parse_config());
+        let markups = table_markup_spans(&doc, src);
+        let cell = "*bold* and /it/ <50>";
+        let rs = src.find(cell).unwrap();
+        let (segs, tokens) =
+            cell_styled_segments(src, Some((rs, rs + cell.len())), cell, &markups);
+        let visible: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(visible, "bold and it ", "markups={markups:?} segs={segs:?}");
+        assert!(
+            segs.iter()
+                .any(|s| s.style == RunStyle::Bold && s.text == "bold"),
+            "{segs:?}"
+        );
+        assert!(
+            segs.iter()
+                .any(|s| s.style == RunStyle::Italic && s.text == "it"),
+            "{segs:?}"
+        );
+        assert_eq!(tokens, vec!["<50>".to_string()]);
+        // Visible offsets map back to source (inside the markers).
+        assert_eq!(cell_visible_to_src(&segs, 0), rs + 1);
+        let it_src = src.find("/it/").unwrap() + 1;
+        assert_eq!(cell_visible_to_src(&segs, 9), it_src);
     }
 }

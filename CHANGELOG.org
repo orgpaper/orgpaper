@@ -19,6 +19,24 @@ This changelog is written in Org syntax, like the rest of the project's document
   item one level up, into the parent of the displayed root (move,
   or copy with the copy modifier), highlighted like a directory
   row. It is hidden at the filesystem root, which has no parent.
+- Tables: columns without a width cookie now share the available
+  width equally (cookie columns keep their width, scaled only when
+  the table overflows), wrapped lines never start with a
+  punctuation mark, and Org emphasis inside cells (=*bold*=,
+  =/italic/=, =_underline_=, =+strike+=, =~/=code=~/=verbatim=) now
+  renders styled with the markers hidden, like in body text.
+
+*** Fixed
+
+- Tables: cell text that overflows its column (no width cookie, the
+  table scaled down to fit the window) now wraps at the column's
+  allocated width and grows the row, instead of painting over the
+  neighbouring cells and past the table's right edge. Clicks in
+  wrapped cells map through the visual line under the cursor.
+- Tables: Right inside the last cell (and Left inside the first)
+  no longer jumps out of the table from mid-cell: the edge-exit in
+  `enter_table_step` mistook "no next cell" for "past the cell";
+  being inside a cell now defers to the normal arrow movement.
 
 ** [0.2.2] -- 2026-12-19
 
