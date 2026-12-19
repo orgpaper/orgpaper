@@ -10,7 +10,7 @@ file is the index. Status snapshot: 2026-12-19.
 
 Status words: *Missing* = planned work, *Partial* = works with
 documented deviations, *Non-goal (v1)* = deliberate refusal or scope
-limit, *Orphaned* = implemented in core, unreachable in UI.
+limit.
 
 Topic docs: core repo =docs/{agenda,table,capture,link,semantics}.org=;
 this repo =docs/{editor,agenda,roadmap}.org=. (DEFERRED.org remains
@@ -32,16 +32,16 @@ the short list; these files carry the detail + examples.)
 
 | Area                                                                                                                    | Status                             | Where detailed                                    |
 | ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------- |
-| Agenda: Upcoming/Anytime/Someday/Logbook                                                                                | Orphaned                           | docs/agenda.org (core)                            |
+| Agenda: Upcoming/Anytime/Someday/Logbook views                                                                            | Missing (removed from core; no UI) | docs/agenda.org (core)                            |
 | Agenda: custom commands, search views, clockreport, habits, effort, timeline, diary                                     | Missing / Non-goal                 | docs/agenda.org (core)                            |
 | Agenda dedup                                                                                                            | Partial (default on, deviation)    | docs/agenda.org (core)                            |
 | Tables: Elisp/Calc formulas, Calc function lib                                                                          | Non-goal (refused)                 | docs/table.org (core)                             |
 | Tables: remote/named-table formulas, ;%.2f flags, auto-recalc                                                           | Missing                            | docs/table.org (core)                             |
 | Tables: recalc UI entry point                                                                                           | Partial (button/menu/keys/M-x/which-key with executed-command names; in-table C-c C-c, C-u forms, cell-only not implemented) | docs/table.org (core) |
 | Capture: %[file]                                                                                                        | Missing, feasible                  | docs/capture.org (core)                           |
-| Capture: %:keyword                                                                                                      | Missing, needs annotation contexts | docs/capture.org (core)                           |
+| Capture: %:keyword                                                                                                      | Missing (no annotation contexts)   | docs/capture.org (core)                           |
 | Capture: %(sexp), %^C/%^L, %\N                                                                                          | Non-goal / Missing                 | docs/capture.org (core)                           |
-| Capture: %a/%c/%x/%k from GUI                                                                                           | Partial (always empty today)       | docs/capture.org (core)                           |
+| Capture: %a/%c/%x/%k contexts                                                                                           | Missing (removed from core expander; no context sources) | docs/capture.org (core)        |
 | Links: CUSTOM_ID, standalone coderef, ::/regexp/ true regex, #+LINK: expansion, fuzzy across files, mouse click-to-open | Missing                            | docs/link.org (core)                              |
 | Links: elisp:/shell: execution                                                                                          | Non-goal (refused)                 | docs/link.org (core)                              |
 | Diary timestamps                                                                                                        | Missing (dropped in model)         | docs/semantics.org (core)                         |

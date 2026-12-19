@@ -398,7 +398,7 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
          * Agenda\n\
          org-agenda-files: only these files are searched by the agenda\n\
          (relative to org_dir unless absolute). agenda_key is the key\n\
-         sequence that opens the agenda panel (Emacs: \"C-c a\").\n\
+         sequence that toggles the agenda panel (Emacs: \"C-c a\").\n\
          \n\
          #+begin_src toml\n\
          agenda_files = {agenda_files_toml}\n\

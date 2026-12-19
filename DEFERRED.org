@@ -27,6 +27,7 @@ The following keywords are already supported:
 ** Agenda
 
 - Clock report grid -- hourly bars with a current-time marker, similar to =org-agenda-clockreport=. The existing day and week views work without it.
+- Upcoming/Anytime/Someday/Logbook agenda views are not implemented (removed from the core query enum; no UI ever wired them). The panel is the fixed Week/All tabs plus the modeline Today counts.
 - Timestamp events with time ranges -- start and end times are taken from the first matching occurrence. Multi-day events are not yet displayed with day markers such as =Day 1/7=.
 - Repeater counts (=Sched. Nx:=) are not displayed yet. Repeated timestamps currently use the regular =Sched.:= / =Scheduled:= labels.
 
@@ -37,6 +38,7 @@ The following template escapes are not supported:
 - =%(sexp)= -- requires Elisp evaluation.
 - =%[file]= -- inserts the contents of an external file.
 - =%:keyword= -- inserts values from context-dependent properties.
+- =%a %A %l %L %c %x %k %K= -- annotation/link/clock/kill-ring/clipboard contexts: there is no context source in the core or the GUI, so these escapes error instead of expanding to the (always empty) values they used to produce.
 
 Elisp evaluation is intentionally not supported.
 

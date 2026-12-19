@@ -3217,13 +3217,8 @@ impl WorkspaceView {
         CaptureCtx {
             now: Some(self.service.now_datetime()),
             initial: ed.read(cx).buffer.text[a..b].to_string(),
-            annotation: String::new(),
-            link: None,
             file: ed.read(cx).buffer.path.clone(),
             user: std::env::var("USER").unwrap_or_default(),
-            clocked_title: None,
-            kill_ring_head: None,
-            clipboard: None,
             prompt_answers: Default::default(),
         }
     }

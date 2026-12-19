@@ -68,6 +68,16 @@ This changelog is written in Org syntax, like the rest of the project's document
   applies that line). Use the modeline Capture button or =M-x
   org-capture=; the picker itself shows no =C-c= key hints
   anymore either.
+- Core agenda: the =Upcoming=/=Anytime=/=Someday=/=Logbook= views
+  are removed (along with the =Closed= kind and the =someday_tag=
+  config) — no UI ever wired them; =Today= (modeline), =Week=
+  and =All= (panel) are the whole view set. =C-c a= toggles the
+  panel (open and close), as before.
+- Core capture: the =%a %A %l %L %c %x %k %K= escapes are removed
+  (they now error like the other missing escapes) and
+  =CaptureCtx= loses its always-empty annotation/link/clock/
+  kill-ring/clipboard fields — no such contexts exist in the
+  core or the GUI.
 
 *** Fixed
 
