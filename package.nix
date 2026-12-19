@@ -25,8 +25,10 @@
   orgpaperSrc ? fetchFromGitHub {
     owner = "orgpaper";
     repo = "orgpaper";
-    rev = "v0.2.0";
-    hash = "sha256-Nc7MMb4jixH04qDKgj3AJGyxT2VWzfPF6cMEGc5Tbdg=";
+    rev = "v0.2.1";
+    # TODO: fill in the real hash after tagging v0.2.1 (the tagged
+    # tree contains this file, so the hash cannot match itself).
+    hash = lib.fakeHash;
   },
 
   # The workspace depends on the sibling repositories through path
@@ -55,7 +57,7 @@ in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "orgpaper";
   # Keep in sync with the crate versions in Cargo.toml / the release tag.
-  version = "0.2.0";
+  version = "0.2.1";
 
   src = orgpaperSrc;
 
