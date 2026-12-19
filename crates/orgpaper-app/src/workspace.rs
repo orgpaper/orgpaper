@@ -9017,12 +9017,13 @@ impl WorkspaceView {
                         .text_color(t.muted)
                         .child("Priority"),
                 );
-            for (label, val) in [
-                ("A", Some(Priority::Letter('A'))),
-                ("B", Some(Priority::Letter('B'))),
-                ("C", Some(Priority::Letter('C'))),
-                ("—", None),
-            ] {
+            // Document-aware range (`#+PRIORITIES:`), else A..C.
+            let (values, _default) =
+                orgpaper_core::ops::priority_range_values(&text, &self.service.core_config());
+            let mut options: Vec<(String, Option<Priority>)> =
+                values.iter().map(|v| (v.label(), Some(*v))).collect();
+            options.push(("—".to_string(), None));
+            for (label, val) in options {
                 let active = entry.priority == val;
                 let this3 = this2.clone();
                 row = row.child(

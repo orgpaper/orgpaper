@@ -22,7 +22,6 @@ use gpui::{
     UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, div, fill, point, px, size,
 };
 use orgcst::{AstNode as OrgAstNode, Document, HasParts as _, MarkupKind, Object};
-use orgpaper_core::model::Priority;
 use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::Date;
 use orgpaper_core::spell::Misspelling;
@@ -2036,8 +2035,8 @@ impl EditorView {
         }
     }
 
-    /// Shift+Up/Down on a heading: cycle priority A->B->C->none->A
-    /// (down = next, up = previous).
+    /// Shift+Up/Down on a heading: cycle priority through the
+    /// document's `#+PRIORITIES:` range (down = next, up = previous).
     pub fn cycle_priority(&mut self, down: bool, cx: &mut Context<Self>) {
         let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
             return;
@@ -2047,24 +2046,13 @@ impl EditorView {
             .path
             .clone()
             .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
-        let entries = orgpaper_core::model::parse_entries(&self.buffer.text, &path, &self.core_cfg);
-        let cur = entries
-            .iter()
-            .find(|e| e.start == start)
-            .and_then(|e| e.priority);
-        let order: [Option<Priority>; 4] = [
-            Some(Priority::Letter('A')),
-            Some(Priority::Letter('B')),
-            Some(Priority::Letter('C')),
-            None,
-        ];
-        let idx = order.iter().position(|p| *p == cur).unwrap_or(3);
-        let next = if down {
-            order[(idx + 1) % order.len()]
-        } else {
-            order[(idx + order.len() - 1) % order.len()]
-        };
-        match orgpaper_core::ops::set_priority(&self.buffer.text, &self.core_cfg, start, next) {
+        match orgpaper_core::ops::cycle_priority(
+            &self.buffer.text,
+            &path,
+            &self.core_cfg,
+            start,
+            down,
+        ) {
             Ok(e) => self.apply_edited(e, cx),
             Err(_) => {}
         }
@@ -2140,21 +2128,12 @@ impl EditorView {
                     orgpaper_core::ops::cycle_todo(text, &path, cfg, *entry_start, now).ok()
                 }
                 WidgetKind::Priority { entry_start } => {
-                    // A -> B -> C -> none
-                    let entries = orgpaper_core::model::parse_entries(text, &path, cfg);
-                    let cur = entries
-                        .iter()
-                        .find(|e| e.start == *entry_start)
-                        .and_then(|e| e.priority);
-                    let next = match cur {
-                        Some(Priority::Letter('A')) => Some(Priority::Letter('B')),
-                        Some(Priority::Letter('B')) => Some(Priority::Letter('C')),
-                        _ => None,
-                    };
-                    orgpaper_core::ops::set_priority(text, cfg, *entry_start, next).ok()
+                    // Same document-aware cycle as Shift+Up/Down,
+                    // forward direction (wraps none -> highest).
+                    orgpaper_core::ops::cycle_priority(text, &path, cfg, *entry_start, true).ok()
                 }
                 // Handled above, before this closure is built.
-                WidgetKind::TableRecalc { .. } => None,
+                WidgetKind::TableRecalc { .. } | WidgetKind::FootnoteJump { .. } => None,
             }
         };
         if let Some(e) = run(&self.buffer.text.clone(), &self.core_cfg) {

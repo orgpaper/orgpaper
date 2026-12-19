@@ -719,6 +719,17 @@ impl OrgService {
         })
     }
 
+    pub fn op_cycle_priority(
+        &self,
+        path: &Path,
+        start: usize,
+        down: bool,
+    ) -> Result<Edited, String> {
+        self.perform(path, |text| {
+            orgpaper_core::ops::cycle_priority(text, path, &self.config().core, start, down)
+        })
+    }
+
     pub fn op_set_priority(
         &self,
         path: &Path,
