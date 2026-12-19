@@ -704,6 +704,10 @@ enum DragTarget {
 enum FilesRowKind {
     Dir(PathBuf),
     File(PathBuf),
+    /// Synthetic ".." row, painted only while a Files drag (internal
+    /// or external) hovers the sidebar: dropping here lands in the
+    /// parent of the displayed root.
+    Parent(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1025,6 +1029,10 @@ pub struct WorkspaceView {
     click_guard_buffer: Option<(usize, Instant)>,
     drag_target: Option<DragTarget>,
     drag_source: Option<DragSource>,
+    /// A Files drag (internal payload or external paths) is hovering
+    /// the sidebar: paint the synthetic ".." parent row at the top
+    /// of the list. Not set for Buffers drags.
+    files_drag_active: bool,
     hover_scroll_task: Option<gpui::Task<()>>,
     hover_scroll_dir: i32,
     hover_expand_task: Option<gpui::Task<()>>,
@@ -1230,6 +1238,7 @@ impl WorkspaceView {
             click_guard_buffer: None,
             drag_target: None,
             drag_source: None,
+            files_drag_active: false,
             hover_scroll_task: None,
             hover_scroll_dir: 0,
             hover_expand_task: None,
@@ -4617,7 +4626,9 @@ impl WorkspaceView {
         let had = self.drag_target.take().is_some()
             | self.drag_source.take().is_some()
             | self.hover_scroll_task.take().is_some()
-            | self.hover_expand_task.take().is_some();
+            | self.hover_expand_task.take().is_some()
+            | self.files_drag_active;
+        self.files_drag_active = false;
         self.hover_scroll_dir = 0;
         if had {
             cx.notify();
@@ -4696,6 +4707,11 @@ impl WorkspaceView {
     /// Expand a collapsed folder hovered for 500ms during a drag
     /// (Zed hover_expand_task pattern).
     fn kick_hover_expand(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        // The synthetic ".." parent row is outside the displayed
+        // tree: hovering it never expands anything.
+        if self.files_root().parent() == Some(dir.as_path()) {
+            return;
+        }
         if self.expanded_dirs.contains(&dir) || self.hover_expand_task.is_some() {
             return;
         }
@@ -4721,7 +4737,8 @@ impl WorkspaceView {
 
     /// Central Files drag-target computation from painted row
     /// bounds (mirrors the Buffers approach): dir row -> itself,
-    /// file row -> parent folder, header/gap zones -> root.
+    /// ".." row -> parent of the displayed root, file row -> parent
+    /// folder, header/gap zones -> root.
     fn files_target_at(&self, pos: Point<Pixels>) -> Option<DragTarget> {
         let rows = self.files_row_bounds.borrow();
         if rows.is_empty() || self.files_visual_rows.is_empty() {
@@ -4730,7 +4747,7 @@ impl WorkspaceView {
         let root = self.files_root();
         let kind_target = |kind: &FilesRowKind| -> DragTarget {
             match kind {
-                FilesRowKind::Dir(d) => DragTarget::EntryDir(d.clone()),
+                FilesRowKind::Dir(d) | FilesRowKind::Parent(d) => DragTarget::EntryDir(d.clone()),
                 FilesRowKind::File(f) => {
                     let parent = f
                         .parent()
@@ -6880,6 +6897,7 @@ impl WorkspaceView {
                             ws.clear_drag_state(cx);
                             return;
                         }
+                        ws.files_drag_active = true;
                         ws.kick_hover_scroll(pos, bounds, cx);
                         let target = ws.files_target_at(pos);
                         let target_dir = match &target {
@@ -6908,11 +6926,14 @@ impl WorkspaceView {
                     let pos = ev.event.position;
                     let bounds = ev.bounds;
                     let src = ev.drag(cx).0.clone();
+                    let copy_mod = is_copy_modifier(&ev.event.modifiers);
                     this_dm.update(cx, |ws, cx| {
                         if !bounds.contains(&pos) {
                             ws.clear_drag_state(cx);
                             return;
                         }
+                        ws.files_drag_active = true;
+                        ws.hover_copy = copy_mod;
                         ws.kick_hover_scroll(pos, bounds, cx);
                         ws.drag_source = Some(DragSource::Files(src.clone()));
                         ws.click_guard_file = Some((
@@ -7433,8 +7454,9 @@ impl WorkspaceView {
             // Shortened current-root path + navigation buttons. The
             // shortening budget follows the live sidebar width and
             // always reserves room for the three nav buttons, which
-            // are full hover-sized boxes (the `..` one doubles as
-            // the future drag-onto-parent target, see TODO.org).
+            // are full hover-sized boxes. (Drag-and-drop one level
+            // up uses the synthetic ".." row at the top of the list
+            // instead of this button.)
             let root = self.files_root();
             let home = dirs_home();
             let full_display = crate::nav::display_home_path(&root, &home);
@@ -7582,6 +7604,109 @@ impl WorkspaceView {
         let mut files_rows_col = div().flex().flex_col().gap(px(space(1.0)));
         let mut files_visual: Vec<FilesRowKind> = Vec::new();
         {
+            // Synthetic ".." row: painted only while a Files drag
+            // (internal or external) hovers the sidebar, as the
+            // first row and with a folder icon like other directory
+            // rows. Dropping here throws the item one level up,
+            // into the parent of the displayed root (hidden at the
+            // filesystem root, which has no parent).
+            if self.files_drag_active {
+                if let Some(parent) = self.files_root().parent().map(|p| p.to_path_buf()) {
+                    files_visual.push(FilesRowKind::Parent(parent.clone()));
+                    let is_drop_target =
+                        matches!(&self.drag_target, Some(DragTarget::EntryDir(p)) if p == &parent);
+                    let this_parent_ext = this.clone();
+                    let parent_ext = parent.clone();
+                    let this_parent_int = this.clone();
+                    let parent_int = parent.clone();
+                    files_rows_col = files_rows_col.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .pl(px(space(2.0)))
+                            .pr(px(space(2.0)))
+                            .py(px(3.0))
+                            .rounded_sm()
+                            .text_size(px(13.0))
+                            .cursor_pointer()
+                            .relative()
+                            .border_1()
+                            .border_color(if is_drop_target {
+                                t.accent
+                            } else {
+                                gpui::Hsla::transparent_black()
+                            })
+                            .bg(if is_drop_target {
+                                t.selection
+                            } else {
+                                t.sidebar_bg
+                            })
+                            .id("files-parent-row")
+                            .on_click(
+                                move |_ev: &gpui::ClickEvent, _w: &mut Window, cx: &mut App| {
+                                    // Only a drop target: never
+                                    // navigate on the synthetic
+                                    // click that follows a drag.
+                                    cx.stop_propagation();
+                                },
+                            )
+                            .on_drop::<ExternalPaths>({
+                                let this_d = this_parent_ext.clone();
+                                move |paths: &ExternalPaths, window: &mut Window, cx: &mut App| {
+                                    let copy = is_copy_modifier(&window.modifiers());
+                                    let list: Vec<PathBuf> = paths.paths().to_vec();
+                                    this_d.update(cx, |ws, cx| {
+                                        ws.handle_external_files_drop(&list, &parent_ext, copy, cx)
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .on_drop::<FileDragPayload>({
+                                let this_d = this_parent_int.clone();
+                                move |payload: &FileDragPayload,
+                                      window: &mut Window,
+                                      cx: &mut App| {
+                                    let copy = is_copy_modifier(&window.modifiers());
+                                    let src = payload.0.clone();
+                                    this_d.update(cx, |ws, cx| {
+                                        ws.handle_internal_files_drop(&src, &parent_int, copy, cx)
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child(div().w(px(3.0)).h(px(14.0)).rounded_full().flex_none().bg(
+                                if is_drop_target {
+                                    t.accent
+                                } else {
+                                    gpui::Hsla::transparent_black()
+                                },
+                            ))
+                            // Same width as the directory triangle
+                            // button, so the folder icon shares the
+                            // column with the rows below.
+                            .child(div().w(px(16.0)).flex_none())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .pr(px(space(1.0)))
+                                    .child(folder_icon(t)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_color(t.muted)
+                                    .child(".."),
+                            ),
+                    );
+                }
+            }
             for row in self.sidebar_rows.clone() {
                 match row {
                     SidebarRow::Dir(dir, depth) => {

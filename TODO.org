@@ -8,7 +8,3 @@ Still to prescribe separately:
 - Tiling window managers (=Sway=, =Hyprland=, =i3=, …): a tiled window should have no titlebar at all — no app-drawn headerbar, no drag area, no window buttons, square corners, and the freed space goes to the content. Needs tiling detection (session/WM environment or window state) and a titlebar-less layout mode.
 
 * Sidebar
-
-** Files
-
-- Dragging a file onto the =..= button in the Files path row should throw it one level up (into the parent folder) instead of navigating: highlight the button as a drop target while dragging over it (move, or copy with the copy modifier), like a directory row. The button is already a full hover-sized box (28×24) ready for this.
