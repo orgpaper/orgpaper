@@ -11,6 +11,15 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+** [0.2.2] -- 2026-12-19
+
+*** Fixed
+
+- Checkbox clicks toggle the clicked item: with orgpaper-core
+  0.2.1, a toggle at an item's start offset no longer hits a
+  shorter previous sibling ending at the same offset (clicking
+  the middle [X] unchecked the first item).
+
 ** [0.2.1] -- 2026-12-19
 
 *** Added
