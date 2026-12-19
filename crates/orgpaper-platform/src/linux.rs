@@ -45,6 +45,10 @@ impl Platform for LinuxPlatform {
         "linux"
     }
 
+    fn local_utc_offset_seconds(&self, unix_secs: i64) -> i32 {
+        crate::local_utc_offset_at(unix_secs)
+    }
+
     fn scroll_wheel_sign(&self) -> f32 {
         // GPUI Linux forwards wl_pointer/X11 axis values whose sign
         // is opposite to GPUI macOS for the same wheel rotation;

@@ -53,9 +53,29 @@ impl NativeMenuEntry {
     }
 }
 
+/// Local UTC offset (seconds east of UTC) at a unix moment, via the
+/// OS timezone database (DST included). Unix only; callers on other
+/// platforms get 0 from the trait default.
+#[cfg(unix)]
+pub(crate) fn local_utc_offset_at(unix_secs: i64) -> i32 {
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let t = unix_secs as libc::time_t;
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            0
+        } else {
+            tm.tm_gmtoff as i32
+        }
+    }
+}
+
 pub trait Platform: Send + Sync {
     /// Short OS name for diagnostics (`darwin`, `linux`, `other`).
     fn name(&self) -> &'static str;
+    /// Local UTC offset in seconds at the given unix moment.
+    fn local_utc_offset_seconds(&self, _unix_secs: i64) -> i32 {
+        0
+    }
     /// Open a path or URL with the default application.
     fn open_external(&self, target: &Path) -> Result<(), String>;
     /// Open a URL string (http:, mailto:, …) via the OS handler.

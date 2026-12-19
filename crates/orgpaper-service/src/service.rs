@@ -79,15 +79,20 @@ pub fn canon_path(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// Current UTC moment as core `Now` (the app may substitute local time
-/// when it has a timezone source; UTC keeps the service deterministic).
-pub fn now_utc() -> Now {
-    let secs = SystemTime::now()
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86400);
-    let secs_of_day = secs.rem_euclid(86400);
+        .unwrap_or(0)
+}
+
+/// Wall-clock `Now` for a unix moment shifted by `offset_secs` east
+/// of UTC. Pure (the offset comes from the platform's timezone
+/// database), so timezone behavior is unit-testable without the OS.
+pub fn now_at(secs: i64, offset_secs: i32) -> Now {
+    let local = secs + offset_secs as i64;
+    let days = local.div_euclid(86400);
+    let secs_of_day = local.rem_euclid(86400);
     Now {
         date: Date::from_days(days),
         time: (
@@ -95,6 +100,12 @@ pub fn now_utc() -> Now {
             ((secs_of_day % 3600) / 60) as u8,
         ),
     }
+}
+
+/// Current UTC moment as core `Now` (deterministic uses only; the
+/// service default [`OrgService::now`] is local time, like Emacs).
+pub fn now_utc() -> Now {
+    now_at(unix_now_secs(), 0)
 }
 
 pub struct OrgService {
@@ -807,6 +818,8 @@ impl OrgService {
             Some(_) => file,
             None => file,
         };
+        let mut ctx = ctx;
+        self.preload_capture_files(&tmpl, &mut ctx)?;
         let expanded = expand_capture(&tmpl, &ctx).map_err(|e| e)?;
         let headline = headline.or_else(|| target_headline.map(|s| s.to_string()));
         let target = match &headline {
@@ -855,7 +868,64 @@ impl OrgService {
             .iter()
             .find(|t| t.key == key)
             .ok_or_else(|| format!("no capture template with key {key}"))?;
-        expand_capture(&t.template, ctx).map_err(|e| e.to_string())
+        let mut ctx = ctx.clone();
+        self.preload_capture_files(&t.template, &mut ctx)?;
+        expand_capture(&t.template, &ctx).map_err(|e| e.to_string())
+    }
+
+    /// Preload every `%[file]` the template references into
+    /// `ctx.files` (keyed by the path as written). Relative paths
+    /// resolve against `ctx.base_dir` — the directory of the buffer
+    /// capture was invoked from, set by the app — absolute paths and
+    /// `~/…` always work. Any read failure aborts the whole capture
+    /// (never a silent empty insertion).
+    fn preload_capture_files(&self, template: &str, ctx: &mut CaptureCtx) -> Result<(), String> {
+        let mut i = 0usize;
+        while i < template.len() {
+            if template[i..].starts_with("\\%") {
+                i += 2;
+                continue;
+            }
+            if template[i..].starts_with("%[") {
+                let Some(rel) = template[i + 2..].find(']') else {
+                    return Err("unterminated %[…] in capture template".into());
+                };
+                let path = &template[i + 2..i + 2 + rel];
+                if !ctx.files.contains_key(path) {
+                    let resolved = if let Some(rest) = path.strip_prefix("~/") {
+                        let home = std::env::var_os("HOME")
+                            .filter(|v| !v.is_empty())
+                            .map(PathBuf::from)
+                            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+                            .ok_or_else(|| {
+                                format!("cannot expand ~ in %[{path}]: no home directory")
+                            })?;
+                        home.join(rest)
+                    } else if Path::new(path).is_absolute() {
+                        PathBuf::from(path)
+                    } else {
+                        let base = ctx.base_dir.clone().ok_or_else(|| {
+                            format!(
+                                "relative %[{path}] needs a capture base directory (invoke capture from a file buffer)"
+                            )
+                        })?;
+                        base.join(path)
+                    };
+                    let content = fsio::read_text(&resolved).map_err(|e| {
+                        format!("cannot read %[{path}] ({}): {e}", resolved.display())
+                    })?;
+                    ctx.files.insert(path.to_string(), content);
+                }
+                i += 2 + rel + 1;
+                continue;
+            }
+            i += template[i..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+        }
+        Ok(())
     }
 
     // -- archive / refile -------------------------------------------------------
@@ -1072,8 +1142,11 @@ impl OrgService {
         }
     }
 
+    /// Current local moment (platform timezone offset), matching
+    /// Emacs `decode-time` for capture timestamps and "today".
     pub fn now(&self) -> Now {
-        now_utc()
+        let secs = unix_now_secs();
+        now_at(secs, self.platform.local_utc_offset_seconds(secs))
     }
 
     pub fn today(&self) -> Date {
@@ -1240,6 +1313,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn now_at_applies_offset_across_midnight() {
+        // 2026-01-01T00:30:00Z east a day boundary at +2h, west at -5h.
+        let secs = 1767227400i64; // 2026-01-01 00:30 UTC
+        let east = now_at(secs, 2 * 3600);
+        assert_eq!(east.date.format(), "2026-01-01");
+        assert_eq!(east.time, (2, 30));
+        let west = now_at(secs, -5 * 3600);
+        assert_eq!(west.date.format(), "2025-12-31");
+        assert_eq!(west.time, (19, 30));
+        let utc = now_at(secs, 0);
+        assert_eq!(utc.date.format(), "2026-01-01");
+        assert_eq!(utc.time, (0, 30));
+    }
+
+    #[test]
+    fn capture_file_include_preloads_relative_to_base_dir() {
+        let dir = tempdir("capture-file");
+        std::fs::write(dir.join("frag.org"), "* Fragment %U not rescanned\n").unwrap();
+        let svc = test_service(&dir);
+        let mut ctx = CaptureCtx {
+            now: Some(orgpaper_core::date::DateTime::new(
+                Date::new(2026, 12, 15).unwrap(),
+                Some((10, 30)),
+            )),
+            base_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let (path, _cursor) = svc
+            .capture_add(
+                None,
+                Some("* TODO %[frag.org] done"),
+                Some(&dir.join("inbox.org")),
+                None,
+                ctx.clone(),
+            )
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("* Fragment %U not rescanned"), "{text}");
+        assert!(text.contains("done"), "{text}");
+        // Missing relative file aborts the whole capture.
+        ctx.files.clear();
+        let err = svc
+            .capture_add(
+                None,
+                Some("* TODO %[missing.org]"),
+                Some(&dir.join("inbox.org")),
+                None,
+                ctx,
+            )
+            .unwrap_err();
+        assert!(err.contains("missing.org"), "{err}");
+        // Relative path without any base directory errors clearly.
+        let ctx2 = CaptureCtx::default();
+        let err = svc
+            .capture_add(
+                None,
+                Some("* TODO %[frag.org]"),
+                Some(&dir.join("inbox.org")),
+                None,
+                ctx2,
+            )
+            .unwrap_err();
+        assert!(err.contains("base directory"), "{err}");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use gpui::{
 };
 use orgpaper_core::agenda::AgendaKind;
 use orgpaper_core::agenda::AgendaView;
-use orgpaper_core::capture::CaptureCtx;
+use orgpaper_core::capture::{CaptureCtx, CaptureLink, PromptKind, PromptRequest};
 use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::Date;
 use orgpaper_core::link::SearchOption;
@@ -841,7 +841,7 @@ enum DragKind {
 struct PendingCapture {
     key: String,
     ctx: CaptureCtx,
-    prompts: std::collections::VecDeque<String>,
+    prompts: std::collections::VecDeque<PromptRequest>,
 }
 
 /// Pending y/n confirmation (save-overwrite prompts etc.).
@@ -3225,20 +3225,79 @@ impl WorkspaceView {
     fn capture_ctx(&self, cx: &mut Context<Self>) -> CaptureCtx {
         let ed = self.focused_editor();
         let (a, b) = ed.read(cx).buffer.selection_range();
+        let initial = ed.read(cx).buffer.text[a..b].to_string();
+        let file = ed.read(cx).buffer.path.clone();
+        let base_dir = file
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        // Link-at-point context (the GUI subset of org-store-link).
+        let link = ed.update(cx, |e, _| e.link_context_at_caret()).map(|lc| {
+            let desc = lc.description.clone().unwrap_or_default();
+            let annotation = if desc.is_empty() {
+                format!("[[{}]]", lc.raw_target)
+            } else {
+                format!("[[{}][{}]]", lc.raw_target, desc)
+            };
+            CaptureLink {
+                content: if desc.is_empty() {
+                    lc.raw_target.clone()
+                } else {
+                    desc.clone()
+                },
+                literal: annotation.clone(),
+                annotation,
+                raw_target: lc.raw_target,
+                description: desc,
+            }
+        });
+        let mut link_keywords: HashMap<String, String> = HashMap::new();
+        if let Some(l) = &link {
+            link_keywords.insert("link".into(), l.raw_target.clone());
+            link_keywords.insert("description".into(), l.description.clone());
+            link_keywords.insert("annotation".into(), l.annotation.clone());
+        }
+        // Kill-ring head + system clipboard snapshots, taken once.
+        let kill_ring_head = ed.update(cx, |e, ecx| e.kill_ring_head(ecx));
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        // Property names in this buffer, for `%^{PROP}p` completions.
+        let mut property_completions: Vec<String> = Vec::new();
+        for line in ed.read(cx).buffer.text.lines() {
+            let t = line.trim_start();
+            if let Some(rest) = t.strip_prefix(':') {
+                if let Some(key) = rest.split(':').next() {
+                    let key = key.trim();
+                    if !key.is_empty()
+                        && key
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ')
+                        && !property_completions.iter().any(|k| k == key)
+                    {
+                        property_completions.push(key.to_string());
+                    }
+                }
+            }
+        }
         CaptureCtx {
             now: Some(self.service.now_datetime()),
-            initial: ed.read(cx).buffer.text[a..b].to_string(),
-            file: ed.read(cx).buffer.path.clone(),
+            initial,
+            file,
             user: std::env::var("USER").unwrap_or_default(),
             prompt_answers: Default::default(),
+            files: Default::default(),
+            link,
+            kill_ring_head,
+            clipboard,
+            link_keywords,
+            property_completions,
+            base_dir,
         }
     }
 
-    fn capture_prompt_label(prompt: &str) -> String {
-        if prompt == "Date" {
+    fn capture_prompt_label(prompt: &PromptRequest) -> String {
+        if matches!(prompt.kind, PromptKind::Date { .. }) {
             "Date (YYYY-MM-DD): ".to_string()
         } else {
-            format!("{prompt}: ")
+            format!("{}: ", prompt.label)
         }
     }
 
@@ -4269,9 +4328,15 @@ impl WorkspaceView {
                 return;
             }
             if let Some(mut pc) = self.pending_capture.take() {
-                let prompt = pc.prompts.pop_front().unwrap_or_default();
+                let prompt = pc.prompts.pop_front().unwrap_or(PromptRequest {
+                    key: String::new(),
+                    label: String::new(),
+                    default: String::new(),
+                    completions: Vec::new(),
+                    kind: PromptKind::Text,
+                });
                 let mut answer = input.trim().to_string();
-                if prompt == "Date" && !answer.is_empty() {
+                if matches!(prompt.kind, PromptKind::Date { .. }) && !answer.is_empty() {
                     // %^t answers are dates; expand to an active stamp.
                     match parse_date_input(&answer, self.service.today()) {
                         DateInput::Date(d) => {
@@ -4288,7 +4353,7 @@ impl WorkspaceView {
                     }
                 }
                 if !answer.is_empty() {
-                    pc.ctx.prompt_answers.insert(prompt, answer);
+                    pc.ctx.prompt_answers.insert(prompt.key.clone(), answer);
                 }
                 if let Some(next) = pc.prompts.front().cloned() {
                     self.pending_capture = Some(pc);

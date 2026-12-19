@@ -3649,6 +3649,13 @@ impl EditorView {
         }
     }
 
+    /// Kill-ring head snapshot for capture `%c`/`%^C` defaults
+    /// (syncs an external clipboard first, like `yank`).
+    pub fn kill_ring_head(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        sync_external_clipboard(cx);
+        ring_snapshot().into_iter().next()
+    }
+
     /// C-y: yank the most recent kill-ring entry.
     pub fn yank(&mut self, cx: &mut Context<Self>) {
         sync_external_clipboard(cx);

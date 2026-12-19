@@ -26,6 +26,10 @@ impl Platform for DarwinPlatform {
         "darwin"
     }
 
+    fn local_utc_offset_seconds(&self, unix_secs: i64) -> i32 {
+        crate::local_utc_offset_at(unix_secs)
+    }
+
     fn open_external(&self, target: &Path) -> Result<(), String> {
         run_open(&[&target.display().to_string()])
     }

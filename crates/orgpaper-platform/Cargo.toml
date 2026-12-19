@@ -8,6 +8,9 @@ description = "Platform services for Org Paper (open/reveal/trash, dictionary lo
 
 [dependencies]
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSMenu", "NSMenuItem", "NSEvent", "NSResponder", "NSView"] }
