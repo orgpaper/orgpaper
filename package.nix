@@ -13,42 +13,51 @@
   stdenv,
   vulkan-loader,
   wayland,
+
+  # Sources are overridable: `flake.nix` passes its own checkout (`self`)
+  # and the sibling flake inputs, so `nix build` there always builds the
+  # latest commit it was invoked from (siblings as pinned in
+  # `flake.lock`, refreshed with `nix flake update`). The defaults below
+  # are the pinned tagged releases for standalone/nixpkgs-style use
+  # (`nix-update` bumps rev/hash/version from these).
+  # Named `orgpaperSrc`, not `src`: `callPackage` would otherwise
+  # auto-fill it from the (renamed/throwing) `pkgs.src` attribute.
+  orgpaperSrc ? fetchFromGitHub {
+    owner = "orgpaper";
+    repo = "orgpaper";
+    rev = "v0.2.0";
+    hash = "sha256-Nc7MMb4jixH04qDKgj3AJGyxT2VWzfPF6cMEGc5Tbdg=";
+  },
+
+  # The workspace depends on the sibling repositories through path
+  # dependencies (`../orgpaper-core` and `../orgcst`); they are copied in
+  # next to the unpacked source in `postPatch` below.
+  orgpaperCoreSrc ? fetchFromGitHub {
+    owner = "orgpaper";
+    repo = "orgpaper-core";
+    rev = "v0.2.0";
+    hash = "sha256-RI7pQlmy4SNPZ7u1H15C2W7omjDNSys8wB59hcPg4J0=";
+  },
+
+  # orgcst has no tags; this is its final 0.4.0 release commit on main.
+  orgcstSrc ? fetchFromGitHub {
+    owner = "orgpaper";
+    repo = "orgcst";
+    rev = "1c118e8b4f109a46135cde667ac8ac5533f22ad4";
+    hash = "sha256-wvI7w+MEL0wPChdfzj8BfBICa1TEyOpSjHsGAXsN8Lo=";
+  },
 }:
 
 let
   # Org Paper uses str::trim_prefix and std::mem::DropGuard, stabilized in Rust 1.100.
   inherit (rustPackages_1_100) rustPlatform;
-
-  # The workspace depends on the sibling repositories through path
-  # dependencies (`../orgpaper-core` and `../orgcst`); they are copied in
-  # next to the unpacked source in `postPatch` below.
-  #
-  # TODO: fill in `rev` and `hash` for orgpaper and orgpaper-core once
-  # the repositories are published on GitHub.
-  orgpaperCoreSrc = fetchFromGitHub {
-    owner = "orgpaper";
-    repo = "orgpaper-core";
-    rev = "";
-    hash = lib.fakeHash;
-  };
-
-  orgcstSrc = fetchFromGitHub {
-    owner = "orgpaper";
-    repo = "orgcst";
-    rev = "1c118e8b4f109a46135cde667ac8ac5533f22ad4";
-    hash = "sha256-wvI7w+MEL0wPChdfzj8BfBICa1TEyOpSjHsGAXsN8Lo=";
-  };
 in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "orgpaper";
+  # Keep in sync with the crate versions in Cargo.toml / the release tag.
   version = "0.2.0";
 
-  src = fetchFromGitHub {
-    owner = "orgpaper";
-    repo = "orgpaper";
-    rev = "";
-    hash = lib.fakeHash;
-  };
+  src = orgpaperSrc;
 
   cargoLock.lockFile = ./Cargo.lock;
 

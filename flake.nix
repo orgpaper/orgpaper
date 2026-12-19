@@ -3,10 +3,31 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    # Sibling sources (path dependencies in Cargo.toml). No `ref`/`rev`
+    # pin here: these follow the default branch HEAD of each repository
+    # as recorded in `flake.lock`. Refresh them to the latest commits
+    # with `nix flake update orgpaperCore orgcst`; plain `nix build`
+    # stays reproducible from the lock file. The pinned tagged
+    # releases (v0.2.0) remain the defaults in `package.nix`.
+    orgpaperCore = {
+      url = "github:orgpaper/orgpaper-core";
+      flake = false;
+    };
+    orgcst = {
+      url = "github:orgpaper/orgcst";
+      flake = false;
+    };
   };
 
   outputs =
-    { nixpkgs, ... }:
+    {
+      self,
+      nixpkgs,
+      orgpaperCore,
+      orgcst,
+      ...
+    }:
     let
       forAllSystems = nixpkgs.lib.genAttrs [
         "x86_64-linux"
@@ -38,7 +59,16 @@
             libGL
           ];
 
-          orgpaper = pkgs.callPackage ./package.nix { };
+          # Build this checkout itself (`self`), not a tagged fetch, so a
+          # local build always uses the latest local commit and a remote
+          # `nix build github:orgpaper/orgpaper` uses the fetched HEAD.
+          # Siblings come from the flake inputs above (latest commits as
+          # locked); see `package.nix` for the pinned v0.2.0 defaults.
+          orgpaper = pkgs.callPackage ./package.nix {
+            orgpaperSrc = self;
+            orgpaperCoreSrc = orgpaperCore;
+            orgcstSrc = orgcst;
+          };
         in
         {
           inherit
