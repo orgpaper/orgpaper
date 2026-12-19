@@ -11,6 +11,15 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+*** Added
+
+- Files drag-and-drop: while dragging (internal Files drags and
+  external files alike), a synthetic =..= row with a folder icon
+  appears at the very top of the list. Dropping on it throws the
+  item one level up, into the parent of the displayed root (move,
+  or copy with the copy modifier), highlighted like a directory
+  row. It is hidden at the filesystem root, which has no parent.
+
 ** [0.2.2] -- 2026-12-19
 
 *** Fixed
