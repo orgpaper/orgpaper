@@ -471,12 +471,7 @@ fn wrap_cell_text(text: &str, max_chars: usize) -> Vec<String> {
     }
     wrap_cell_ranges(text, max_chars)
         .iter()
-        .map(|&(s, e)| {
-            text[s..e]
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        .map(|&(s, e)| text[s..e].split_whitespace().collect::<Vec<_>>().join(" "))
         .collect()
 }
 
@@ -543,7 +538,19 @@ fn is_punct_char(c: char) -> bool {
     c.is_ascii_punctuation()
         || matches!(
             c,
-            '—' | '–' | '«' | '»' | '“' | '”' | '‘' | '’' | '„' | '‹' | '›' | '…' | '•' | '·'
+            '—' | '–'
+                | '«'
+                | '»'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '„'
+                | '‹'
+                | '›'
+                | '…'
+                | '•'
+                | '·'
         )
 }
 
@@ -619,10 +626,7 @@ fn table_link_spans(doc: &Document, _full_text: &str) -> Vec<LinkSpan> {
         let r = l.range();
         let desc = l.description().map(|d| {
             let dr = d.range();
-            (
-                u32::from(dr.start()) as usize,
-                u32::from(dr.end()) as usize,
-            )
+            (u32::from(dr.start()) as usize, u32::from(dr.end()) as usize)
         });
         out.push(LinkSpan {
             full_start: u32::from(r.start()) as usize,
@@ -943,10 +947,7 @@ fn src_to_cell_visible(segs: &[CellSeg], src_off: usize) -> usize {
 /// Visual line index containing visible offset `voff` (offsets in
 /// the whitespace gap after a line belong to that line).
 fn visual_line_index(ranges: &[(usize, usize)], voff: usize) -> usize {
-    ranges
-        .iter()
-        .rposition(|(s, _)| voff >= *s)
-        .unwrap_or(0)
+    ranges.iter().rposition(|(s, _)| voff >= *s).unwrap_or(0)
 }
 
 /// Up/Down target visible offset within a (possibly wrapped)
@@ -1004,9 +1005,7 @@ fn toggle_heading_in_line(line: &str, caret_off: usize) -> (String, usize) {
     let stars = line.chars().take_while(|&c| c == '*').count();
     if stars > 0 && line[stars..].starts_with(' ') {
         let rest = line[stars + 1..].to_string();
-        let off = caret_off
-            .saturating_sub(stars + 1)
-            .min(rest.len());
+        let off = caret_off.saturating_sub(stars + 1).min(rest.len());
         (rest, off)
     } else {
         (format!("* {line}"), caret_off + 2)
@@ -1483,9 +1482,8 @@ impl EditorView {
                 self.deco_store.clone(),
             ) {
                 if doc_rc.source() == self.buffer.text.as_str() {
-                    let affected = affected_line_indices(
-                        &dec_prev.lines, old_caret, old_sel, caret, sel,
-                    );
+                    let affected =
+                        affected_line_indices(&dec_prev.lines, old_caret, old_sel, caret, sel);
                     let mut lines = dec_prev.lines.clone();
                     rebuild_affected(
                         &store_rc,
@@ -3180,13 +3178,8 @@ impl EditorView {
             Some(doc) => table_link_spans(doc, &self.buffer.text),
             None => Vec::new(),
         };
-        let (segs, _) = cell_styled_segments(
-            &self.buffer.text,
-            Some(range),
-            &cell_text,
-            &markups,
-            &links,
-        );
+        let (segs, _) =
+            cell_styled_segments(&self.buffer.text, Some(range), &cell_text, &markups, &links);
         let visible: String = segs.iter().map(|s| s.text.as_str()).collect();
         Some((segs, visible))
     }
@@ -3356,11 +3349,7 @@ impl EditorView {
         let li = visual_line_index(&ranges, voff);
         let (ls, le) = ranges[li];
         let target_voff = if home {
-            if voff == ls && li > 0 {
-                0
-            } else {
-                ls
-            }
+            if voff == ls && li > 0 { 0 } else { ls }
         } else if voff == le && li + 1 < ranges.len() {
             visible.len()
         } else {
@@ -4078,13 +4067,7 @@ impl EditorView {
     /// Select a cell's whole content (Tab entry, Word-like) and
     /// start tracking it. Typing/backspace/paste then replace the
     /// selection through the ordinary buffer paths.
-    fn select_cell_content(
-        &mut self,
-        ts: usize,
-        row: usize,
-        col: usize,
-        range: (usize, usize),
-    ) {
+    fn select_cell_content(&mut self, ts: usize, row: usize, col: usize, range: (usize, usize)) {
         self.buffer.anchor = range.0;
         self.buffer.head = range.1;
         self.table_nav = Some(TableNav {
@@ -4334,11 +4317,11 @@ impl EditorView {
                         let header_addr = tv.header_addr;
                         let mut acc = 0.0f32;
                         for (ri, row) in tv.grid.rows.iter().enumerate() {
-                            let rh = tv
-                                .row_heights
-                                .get(ri)
-                                .copied()
-                                .unwrap_or(if row.rule { 12.0 } else { 30.0 });
+                            let rh = tv.row_heights.get(ri).copied().unwrap_or(if row.rule {
+                                12.0
+                            } else {
+                                30.0
+                            });
                             if grid_row_y >= acc && grid_row_y < acc + rh {
                                 if row.rule {
                                     // Click on a rule row: land in the
@@ -4385,10 +4368,7 @@ impl EditorView {
                                     {
                                         let text = &self.buffer.text;
                                         let s0 = text[..rs].rfind('|').map(|i| i + 1).unwrap_or(rs);
-                                        let e0 = text[re..]
-                                            .find('|')
-                                            .map(|i| re + i)
-                                            .unwrap_or(re);
+                                        let e0 = text[re..].find('|').map(|i| re + i).unwrap_or(re);
                                         let caret_now = self.buffer.cursor();
                                         if caret_now >= s0 && caret_now <= e0 {
                                             let mut ds = s0;
@@ -4404,17 +4384,12 @@ impl EditorView {
                                             }
                                             let raw_owned = text[ds..de].to_string();
                                             let cap = tv.col_cap_chars(col);
-                                            let local_x =
-                                                (cx_rel - tv.col_x[col] - 8.0).max(0.0);
+                                            let local_x = (cx_rel - tv.col_x[col] - 8.0).max(0.0);
                                             if UnicodeWidthStr::width(raw_owned.as_str()) > cap {
                                                 let ranges = wrap_cell_ranges(&raw_owned, cap);
                                                 let y_in_row = grid_row_y - acc;
-                                                let li = (((y_in_row - 7.0) / 19.0).floor()
-                                                    as i64)
-                                                    .clamp(
-                                                        0,
-                                                        ranges.len().saturating_sub(1) as i64,
-                                                    )
+                                                let li = (((y_in_row - 7.0) / 19.0).floor() as i64)
+                                                    .clamp(0, ranges.len().saturating_sub(1) as i64)
                                                     as usize;
                                                 let (ls, le) = ranges[li];
                                                 let shaped = window.text_system().shape_line(
@@ -4472,11 +4447,8 @@ impl EditorView {
                                     // (markup markers hidden, as
                                     // painted) and the visual line
                                     // under the click.
-                                    let cell_text = row
-                                        .cells
-                                        .get(col)
-                                        .cloned()
-                                        .unwrap_or_else(|| {
+                                    let cell_text =
+                                        row.cells.get(col).cloned().unwrap_or_else(|| {
                                             self.buffer.text[rs..re].to_string()
                                         });
                                     let (segs, _) = cell_styled_segments(
@@ -4518,10 +4490,7 @@ impl EditorView {
                                     let align = if Some(row.addr_row) == header_addr {
                                         ColAlign::Left
                                     } else {
-                                        tv.aligns
-                                            .get(col)
-                                            .copied()
-                                            .unwrap_or(ColAlign::Left)
+                                        tv.aligns.get(col).copied().unwrap_or(ColAlign::Left)
                                     };
                                     // The active cell paints raw text
                                     // from the left padding; inactive
@@ -4536,12 +4505,10 @@ impl EditorView {
                                             ColAlign::Left => 8.0,
                                         }
                                     };
-                                    let local_x =
-                                        (cx_rel - tv.col_x[col] - tx_rel).max(0.0);
+                                    let local_x = (cx_rel - tv.col_x[col] - tx_rel).max(0.0);
                                     let local = shaped.closest_index_for_x(px(local_x));
-                                    let src = cell_visible_to_src(&segs, ls + local)
-                                        .min(re)
-                                        .max(rs);
+                                    let src =
+                                        cell_visible_to_src(&segs, ls + local).min(re).max(rs);
                                     return Some(crate::buffer::clamp_boundary(
                                         &self.buffer.text,
                                         src,
@@ -4980,8 +4947,7 @@ impl EditorView {
             orgpaper_core::table::recalc_with_scope(&text, &self.core_cfg, table_start, scope)
                 .map_err(|e| e.to_string())?;
         if out.had_formulas {
-            let edited =
-                orgpaper_core::ops::Edited::from_texts(&text, out.edited.text.clone());
+            let edited = orgpaper_core::ops::Edited::from_texts(&text, out.edited.text.clone());
             self.apply_core_edited(edited, cx);
         }
         Ok(out)
@@ -5975,11 +5941,7 @@ impl EditorView {
 
     /// Display size for an image path, from cached intrinsic
     /// dimensions (the header is read once, not per frame).
-    fn image_disp_size(
-        &mut self,
-        path: &std::path::Path,
-        content_w: f32,
-    ) -> Option<(f32, f32)> {
+    fn image_disp_size(&mut self, path: &std::path::Path, content_w: f32) -> Option<(f32, f32)> {
         if let Some(&(iw, ih)) = self.image_size_cache.get(path) {
             return Some(image_disp(iw, ih, content_w));
         }
@@ -5992,11 +5954,7 @@ impl EditorView {
         Some(image_disp(iw, ih, content_w))
     }
 
-    fn compute_table_visual(
-        &self,
-        table_start: usize,
-        content_w: f32,
-    ) -> Option<Rc<TableVisual>> {
+    fn compute_table_visual(&self, table_start: usize, content_w: f32) -> Option<Rc<TableVisual>> {
         let grid = self.table_grid(table_start)?;
         let cols = grid.cols.max(1);
         // Per all-rows-index raw content ranges per cell (None for
@@ -6166,7 +6124,10 @@ impl EditorView {
         // Row heights: cells whose text exceeds their column's
         // wrap cap (cookie width, or the scaled-down allocated
         // width when the table overflows) wrap and grow the row.
-        let caps: Vec<usize> = col_widths.iter().map(|cw| col_cap_chars_for_width(*cw)).collect();
+        let caps: Vec<usize> = col_widths
+            .iter()
+            .map(|cw| col_cap_chars_for_width(*cw))
+            .collect();
         let row_heights: Vec<f32> = grid
             .rows
             .iter()
@@ -6182,13 +6143,8 @@ impl EditorView {
                                 .and_then(|v| v.as_ref())
                                 .and_then(|r| r.get(ci))
                                 .copied();
-                            let visible = cell_visible_text(
-                                &self.buffer.text,
-                                range,
-                                cell,
-                                &markups,
-                                &links,
-                            );
+                            let visible =
+                                cell_visible_text(&self.buffer.text, range, cell, &markups, &links);
                             lines = lines.max(wrap_cell_text(&visible, cap).len());
                         }
                     }
@@ -7139,7 +7095,11 @@ fn build_layout(
                     break;
                 }
             }
-            let (lo, hi) = if ci < anchor { (ci, anchor) } else { (anchor, ci) };
+            let (lo, hi) = if ci < anchor {
+                (ci, anchor)
+            } else {
+                (anchor, ci)
+            };
             for s in shaped.iter_mut().take(hi + 1).skip(lo) {
                 *s = true;
             }
@@ -7148,8 +7108,13 @@ fn build_layout(
     }
 
     enum HitSource {
-        Text { line_idx: usize },
-        Table { tv: Rc<TableVisual>, table_start: usize },
+        Text {
+            line_idx: usize,
+        },
+        Table {
+            tv: Rc<TableVisual>,
+            table_start: usize,
+        },
     }
     let mut entries: Vec<LayoutEntry> = Vec::new();
     let mut heights: Vec<f32> = Vec::new();
@@ -7251,8 +7216,7 @@ fn build_layout(
                         // lines for the group (previous behavior).
                         for li in ph.line_idx..ph.line_end {
                             let line = &dec.lines[li];
-                            let visual =
-                                view.build_text_visual(li, line, window, content_w);
+                            let visual = view.build_text_visual(li, line, window, content_w);
                             heights.push(visual.height);
                             entries.push(LayoutEntry::Text((*visual).clone()));
                             hit_sources.push(Some(HitSource::Text { line_idx: li }));
@@ -7537,9 +7501,10 @@ fn recalc_button_rect(
         underline: None,
         strikethrough: None,
     };
-    let shaped = window
-        .text_system()
-        .shape_line(SharedString::from(RECALC_LABEL), px(13.5), &[run], None);
+    let shaped =
+        window
+            .text_system()
+            .shape_line(SharedString::from(RECALC_LABEL), px(13.5), &[run], None);
     let bw = f32::from(shaped.width()) + 16.0;
     let first_row_w = visual.rows.first().map(|r| r.width).unwrap_or(0.0);
     if first_row_w + 8.0 + bw > content_w {
@@ -7577,9 +7542,10 @@ fn paint_recalc_button(
         underline: None,
         strikethrough: None,
     };
-    let shaped = window
-        .text_system()
-        .shape_line(SharedString::from(RECALC_LABEL), px(13.5), &[run], None);
+    let shaped =
+        window
+            .text_system()
+            .shape_line(SharedString::from(RECALC_LABEL), px(13.5), &[run], None);
     let tw = f32::from(shaped.width());
     let _ = shaped.paint(
         point(bx + px((w - tw) / 2.0), by),
@@ -8484,9 +8450,8 @@ fn paint_table(
             // line ranges).
             if is_active {
                 let nw = tv.col_cap_chars(ci);
-                let wraps = raw_range.is_some_and(|(rs, re)| {
-                    UnicodeWidthStr::width(&view.buffer.text[rs..re]) > nw
-                });
+                let wraps = raw_range
+                    .is_some_and(|(rs, re)| UnicodeWidthStr::width(&view.buffer.text[rs..re]) > nw);
                 if wraps {
                     if let Some((rs, re)) = raw_range {
                         caret_in_any_cell = true;
@@ -8646,7 +8611,10 @@ fn paint_table(
                                 ColAlign::Center => cx0 + ((cw - tw) / 2.0).max(8.0),
                                 ColAlign::Left => cx0 + 8.0,
                             };
-                            (tx + tw, 7.0 + (wrapped.len().saturating_sub(1)) as f32 * 19.0)
+                            (
+                                tx + tw,
+                                7.0 + (wrapped.len().saturating_sub(1)) as f32 * 19.0,
+                            )
                         } else {
                             (cx0 + 8.0 + f32::from(line.width()), 7.0)
                         }

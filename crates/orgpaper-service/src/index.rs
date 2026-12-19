@@ -114,7 +114,11 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         deadline: de_ts(r.get("deadline")?)?,
         closed: de_ts(r.get("closed")?)?,
         properties: serde_json::from_str(&props_json).map_err(to_rusqlite)?,
-        body_timestamps: serde_json::from_str(&r.get::<_, Option<String>>("body_timestamps")?.unwrap_or_else(|| "[]".to_string())).unwrap_or_default(),
+        body_timestamps: serde_json::from_str(
+            &r.get::<_, Option<String>>("body_timestamps")?
+                .unwrap_or_else(|| "[]".to_string()),
+        )
+        .unwrap_or_default(),
         id: r.get("id")?,
         effort: r.get("effort")?,
     })

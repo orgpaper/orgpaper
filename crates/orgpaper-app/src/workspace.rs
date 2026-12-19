@@ -107,9 +107,11 @@ mod contextual_completions_tests {
             line_start: 10,
         }));
         assert_eq!(second_displays(&formula), ["*", "C-c"]);
-        assert!(formula
-            .iter()
-            .all(|(_, c)| matches!(c, Cmd::CalcCurrentTblfm)));
+        assert!(
+            formula
+                .iter()
+                .all(|(_, c)| matches!(c, Cmd::CalcCurrentTblfm))
+        );
         assert_eq!(
             crate::keymap::cmd_info(formula[0].1).0,
             "org-table-calc-current-TBLFM"
@@ -3108,15 +3110,9 @@ impl WorkspaceView {
             ("org-table-insert-column", "Insert table column"),
             ("org-table-delete-column", "Delete table column"),
             ("org-table-recalculate", "Recalculate current row"),
-            (
-                "org-table-calc-current-TBLFM",
-                "Apply this #+TBLFM line",
-            ),
+            ("org-table-calc-current-TBLFM", "Apply this #+TBLFM line"),
             ("org-ctrl-c-ctrl-c", "Contextual command at point"),
-            (
-                "org-ctrl-c-star",
-                "Recalculate row or toggle heading",
-            ),
+            ("org-ctrl-c-star", "Recalculate row or toggle heading"),
             ("org-toggle-heading", "Toggle heading at point"),
             ("org-capture", "Capture"),
             ("org-open-at-point", "Open link at point"),
@@ -4905,35 +4901,36 @@ impl WorkspaceView {
         }
         self.hover_scroll_task.take();
         self.hover_scroll_dir = dir;
-        self.hover_scroll_task = Some(cx.spawn(async move |this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
-            loop {
-                let cont = this
-                    .update(cx, |ws, cx| {
-                        if ws.hover_scroll_task.is_none() || ws.hover_scroll_dir == 0 {
-                            return false;
-                        }
-                        let dir = ws.hover_scroll_dir;
-                        let cur = ws.sidebar_scroll.offset();
-                        let max = f32::from(ws.sidebar_scroll.max_offset().y);
-                        let next = if dir > 0 {
-                            (f32::from(cur.y) + 10.0).min(0.0)
-                        } else {
-                            (f32::from(cur.y) - 10.0).max(-max)
-                        };
-                        ws.sidebar_scroll
-                            .set_offset(gpui::point(cur.x, px(next)));
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !cont {
-                    break;
+        self.hover_scroll_task = Some(cx.spawn(
+            async move |this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
+                loop {
+                    let cont = this
+                        .update(cx, |ws, cx| {
+                            if ws.hover_scroll_task.is_none() || ws.hover_scroll_dir == 0 {
+                                return false;
+                            }
+                            let dir = ws.hover_scroll_dir;
+                            let cur = ws.sidebar_scroll.offset();
+                            let max = f32::from(ws.sidebar_scroll.max_offset().y);
+                            let next = if dir > 0 {
+                                (f32::from(cur.y) + 10.0).min(0.0)
+                            } else {
+                                (f32::from(cur.y) - 10.0).max(-max)
+                            };
+                            ws.sidebar_scroll.set_offset(gpui::point(cur.x, px(next)));
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !cont {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
                 }
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-            }
-        }));
+            },
+        ));
     }
 
     /// Expand a collapsed folder hovered for 500ms during a drag
@@ -5212,9 +5209,7 @@ impl WorkspaceView {
             if changed {
                 self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
                 self.open_confirm_yn(
-                    &format!(
-                        "{name} changed on disk; really edit the buffer? (y, n, r or C-h) "
-                    ),
+                    &format!("{name} changed on disk; really edit the buffer? (y, n, r or C-h) "),
                     window,
                     cx,
                 );
@@ -5899,8 +5894,7 @@ impl WorkspaceView {
             Some(TableContext::Cell { .. } | TableContext::GridRow { .. })
         );
         let on_formula_line = matches!(table_ctx, Some(TableContext::FormulaLine { .. }));
-        let in_heading =
-            !in_table && ed.update(cx, |e, _| e.heading_line_at_caret()).is_some();
+        let in_heading = !in_table && ed.update(cx, |e, _| e.heading_line_at_caret()).is_some();
         let link = if in_table || has_sel || in_heading {
             None
         } else {
@@ -6260,15 +6254,11 @@ impl WorkspaceView {
             Ok(out) => {
                 if !out.had_formulas {
                     let msg = match scope {
-                        orgpaper_core::table::RecalcScope::Row(_) => {
-                            "No formulas for this row"
-                        }
+                        orgpaper_core::table::RecalcScope::Row(_) => "No formulas for this row",
                         orgpaper_core::table::RecalcScope::FormulaLine(_) => {
                             "No formulas in this line"
                         }
-                        orgpaper_core::table::RecalcScope::Table => {
-                            "No formulas in this table"
-                        }
+                        orgpaper_core::table::RecalcScope::Table => "No formulas in this table",
                     };
                     self.set_status(msg, cx);
                 } else if !out.warnings.is_empty() {
@@ -6299,11 +6289,7 @@ impl WorkspaceView {
             Some(TableContext::FormulaLine {
                 table_start,
                 line_start,
-            }) => self.apply_table_recalc(
-                table_start,
-                RecalcScope::FormulaLine(line_start),
-                cx,
-            ),
+            }) => self.apply_table_recalc(table_start, RecalcScope::FormulaLine(line_start), cx),
             Some(ctx) => {
                 let ts = ctx.table_start();
                 let row = ctx.addr_row().unwrap_or(0);
@@ -6321,11 +6307,7 @@ impl WorkspaceView {
             Some(TableContext::FormulaLine {
                 table_start,
                 line_start,
-            }) => self.apply_table_recalc(
-                table_start,
-                RecalcScope::FormulaLine(line_start),
-                cx,
-            ),
+            }) => self.apply_table_recalc(table_start, RecalcScope::FormulaLine(line_start), cx),
             _ => self.set_status("No #+TBLFM at point", cx),
         }
     }
@@ -7205,8 +7187,7 @@ impl WorkspaceView {
         let in_table = !self.source_mode
             && (ed.read(cx).table_nav.is_some()
                 || ed.update(cx, |e, _| e.table_at_caret()).is_some());
-        let in_raw_table =
-            self.source_mode && ed.update(cx, |e, _| e.table_at_caret()).is_some();
+        let in_raw_table = self.source_mode && ed.update(cx, |e, _| e.table_at_caret()).is_some();
         if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
             if in_raw_table {
                 // Raw table line in source mode: plain text Tab.
@@ -7262,8 +7243,7 @@ impl WorkspaceView {
         // org-ctrl-c-star): intercepted before the global trie, like
         // the TAB/RET table keys above, because their meaning
         // depends on the caret — they are not global bindings.
-        if self.keymap.pending_len() == 1
-            && self.keymap.pending_chords() == vec![Chord::ctrl("c")]
+        if self.keymap.pending_len() == 1 && self.keymap.pending_chords() == vec![Chord::ctrl("c")]
         {
             let raw = crate::keymap::raw_chord(ks);
             // C-c *'s second chord is the bare `*` key (the prefix
@@ -7533,10 +7513,8 @@ impl WorkspaceView {
                         ws.hover_copy = copy_mod;
                         ws.kick_hover_scroll(pos, bounds, cx);
                         ws.drag_source = Some(DragSource::Files(src.clone()));
-                        ws.click_guard_file = Some((
-                            src,
-                            Instant::now() + Duration::from_millis(700),
-                        ));
+                        ws.click_guard_file =
+                            Some((src, Instant::now() + Duration::from_millis(700)));
                         ws.drag_target = ws.files_target_at(pos);
                         if let Some(DragTarget::EntryDir(d)) = &ws.drag_target.clone() {
                             let d = d.clone();
@@ -7559,16 +7537,13 @@ impl WorkspaceView {
                         }
                         ws.kick_hover_scroll(pos, bounds, cx);
                         ws.drag_source = Some(DragSource::Buffer(dragged));
-                        ws.click_guard_buffer = Some((
-                            dragged,
-                            Instant::now() + Duration::from_millis(700),
-                        ));
+                        ws.click_guard_buffer =
+                            Some((dragged, Instant::now() + Duration::from_millis(700)));
                         // Central target computation from painted row
                         // bounds (visual order, source row included at
                         // its live position): slot walks smoothly in
                         // both directions, no dead zones.
-                        let rows: Vec<gpui::Bounds<Pixels>> =
-                            ws.buffer_row_bounds.borrow().clone();
+                        let rows: Vec<gpui::Bounds<Pixels>> = ws.buffer_row_bounds.borrow().clone();
                         if rows.is_empty() {
                             return;
                         }
@@ -7924,34 +7899,25 @@ impl WorkspaceView {
         // switches the tree root between the configured org dir and
         // a free-standing external dir; below it, the (width-shortened)
         // root path with navigation buttons.
-            {
-                let bounds_cell = self.buffer_row_bounds.clone();
-                col = col.child(
-                    rows_col.on_children_prepainted(move |bounds, _w, _cx| {
-                        *bounds_cell.borrow_mut() = bounds;
-                    }),
-                );
-            }
+        {
+            let bounds_cell = self.buffer_row_bounds.clone();
+            col = col.child(rows_col.on_children_prepainted(move |bounds, _w, _cx| {
+                *bounds_cell.borrow_mut() = bounds;
+            }));
+        }
         // Bottom zone for buffer dragging: hovering it moves the
         // dragged row to the end live.
         if matches!(self.drag_source, Some(DragSource::Buffer(_))) {
             let n = self.editors.len();
             let this_end = this.clone();
             let this_end2 = this.clone();
-            col = col.child(
-                div()
-                    .h(px(14.0))
-                    .w_full()
-                    .on_drop::<BufferDragPayload>({
-                        let this_d = this_end2.clone();
-                        move |_payload: &BufferDragPayload,
-                              _w: &mut Window,
-                              cx: &mut App| {
-                            this_d.update(cx, |ws, cx| ws.clear_drag_state(cx));
-                            cx.stop_propagation();
-                        }
-                    }),
-            );
+            col = col.child(div().h(px(14.0)).w_full().on_drop::<BufferDragPayload>({
+                let this_d = this_end2.clone();
+                move |_payload: &BufferDragPayload, _w: &mut Window, cx: &mut App| {
+                    this_d.update(cx, |ws, cx| ws.clear_drag_state(cx));
+                    cx.stop_propagation();
+                }
+            }));
         }
 
         files_col = files_col.child(div().h(px(1.0)).w_full().bg(t.border).mt(px(space(3.0))));
@@ -8192,19 +8158,19 @@ impl WorkspaceView {
                     DragTarget::BufferIndex(_) => None,
                 };
                 if let Some(target_dir) = target_dir {
-                let label = format!(
-                    "{} to {}",
-                    if self.hover_copy { "Copy" } else { "Move" },
-                    crate::nav::display_home_path(&target_dir, &home)
-                );
-                files_col = files_col.child(
-                    div()
-                        .pl(px(space(2.0) + 14.0))
-                        .pb(px(space(1.0)))
-                        .text_size(px(11.0))
-                        .text_color(t.accent)
-                        .child(label),
-                );
+                    let label = format!(
+                        "{} to {}",
+                        if self.hover_copy { "Copy" } else { "Move" },
+                        crate::nav::display_home_path(&target_dir, &home)
+                    );
+                    files_col = files_col.child(
+                        div()
+                            .pl(px(space(2.0) + 14.0))
+                            .pb(px(space(1.0)))
+                            .text_size(px(11.0))
+                            .text_color(t.accent)
+                            .child(label),
+                    );
                 }
             }
         }
@@ -8336,7 +8302,8 @@ impl WorkspaceView {
                         let this_menu = this.clone();
                         let dir_plus = dir.clone();
                         let this_plus = this.clone();
-                        let is_drop_target = matches!(&self.drag_target, Some(DragTarget::EntryDir(p)) if p == &dir);
+                        let is_drop_target =
+                            matches!(&self.drag_target, Some(DragTarget::EntryDir(p)) if p == &dir);
                         let dir_drag = dir.clone();
                         let this_drag = this.clone();
                         let dir_dm = dir.clone();
@@ -8778,11 +8745,11 @@ impl WorkspaceView {
         self.files_visual_rows = files_visual;
         {
             let bounds_cell = self.files_row_bounds.clone();
-            files_col = files_col.child(
-                files_rows_col.on_children_prepainted(move |bounds, _w, _cx| {
+            files_col = files_col.child(files_rows_col.on_children_prepainted(
+                move |bounds, _w, _cx| {
                     *bounds_cell.borrow_mut() = bounds;
-                }),
-            );
+                },
+            ));
         }
         col = col.child(files_col);
         // Browse: divider + quiet subheader above Tags/Recent.

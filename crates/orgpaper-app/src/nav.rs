@@ -271,10 +271,7 @@ pub fn encode_link_target(s: &str) -> String {
 /// searches in Org) and `file:`-prefixed when absolute.
 pub fn org_link_for_file(source_file: Option<&Path>, file: &Path) -> String {
     let (target_raw, relative) = match source_file.and_then(Path::parent) {
-        Some(dir) => (
-            relative_path(dir, file).display().to_string(),
-            true,
-        ),
+        Some(dir) => (relative_path(dir, file).display().to_string(), true),
         None => (file.display().to_string(), false),
     };
     let encoded = encode_link_target(&target_raw);
