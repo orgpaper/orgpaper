@@ -8,11 +8,10 @@ Files on disk are always the source of truth. The SQLite index is only used to s
 
 * Repositories
 
-| Repository      | Description                                                                                                                                                          |
-|-----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `orgcst`        | Fork of vbuzin/orgcst 0.4.0. A lossless Org parser based on Rowan CST. Currently pinned and unmodified.                                                              |
-| `orgpaper-core` | Core Org functionality: entry model, agenda queries, editing operations, table formulas, capture templates, and spellcheck tokenization. No I/O or GUI dependencies. |
-| `orgpaper`      | Main application repository. Contains the Rust workspace and the GPUI application.                                                                                   |
+| Repository <20> | Description <70>                                                                                                                                                     |
+| =orgcst=        | Fork of vbuzin/orgcst 0.4.0. A lossless Org parser based on Rowan CST. Currently pinned and unmodified.                                                              |
+| =orgpaper-core= | Core Org functionality: entry model, agenda queries, editing operations, table formulas, capture templates, and spellcheck tokenization. No I/O or GUI dependencies. |
+| =orgpaper=      | Main application repository. Contains the Rust workspace and the GPUI application.                                                                                   |
 
 The =orgpaper= workspace consists of:
 
