@@ -11,8 +11,66 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+** [0.4.0] -- 2026-12-20
+
 *** Added
 
+- Live Org presentation: entities render as glyphs (=\alpha= -> α,
+  source revealed on the caret), sub/superscripts as Unicode
+  super/subscript glyphs, footnote references as superscripts with
+  jump-to-definition (RET/click, and back from the definition
+  label), macros as a chip plus their =#+MACRO:= expansion (or
+  their arguments when undefined, e.g. ={{{results(=30=)}}}=-style
+  babel results), citations as muted =@key= chips (visual only, no
+  citation processor), inline =src_LANG{…}= as a language chip
+  plus highlighted body, inline babel calls as a callee chip plus
+  code-span arguments, =<<targets>>=/radio targets as name chips,
+  =@@backend:…@@= export snippets as a backend chip plus raw
+  content, LaTeX fragments muted, and line breaks =\\= as a faint
+  marker (a real forced break remains export semantics). All
+  chips share one spaced grammar and never stick to neighbours.
+- Blocks: quote/center/special/verse blocks get a left bar,
+  indent, a label chip on the begin line (note/warning/tip are
+  colored admonitions; any other =#+begin_NAME= works too),
+  centered lines for center blocks, and folding; comment, export,
+  LaTeX-environment and dynamic (=#+BEGIN:=) blocks get src-like
+  header/body faces; fixed-width areas (incl. =#+RESULTS:=
+  output), =# comment= lines, footnote definitions and CLOCK
+  lines (also inside =:LOGBOOK:= drawers) have dedicated classes.
+  =#+RESULTS:= lines get a chip; multi-line and table results
+  render through the fixed-width/table paths unchanged.
+- Lists: descriptive terms are bold with the = :: = hidden until
+  reveal, ordered-list numbers are computed chips (honoring
+  =[@20]= starts and letter counters), and soft-wrapped item
+  continuations align under the item text (hanging indent).
+- Links: Ctrl+click follows links (plain click keeps Typora
+  caret reveal; a pointing-hand cursor shows under Ctrl+hover),
+  angle links =<https://…>= now open instead of misclassifying
+  as fuzzy headings, =[[#CUSTOM_ID]]= and standalone coderefs
+  resolve in-buffer, =#+LINK:= abbreviations expand at follow
+  time from the live buffer, fuzzy heading misses fall back to
+  an exact-title index search across files, and =::/regexp/=
+  searches warn in the status line (matching stays literal
+  substring in v1 — no regex engine by design).
+- Images: a standalone image link with a description
+  (= [[file:img.png][My workspace]]=) or an affiliated
+  =#+CAPTION:= previews with the caption under the image (the
+  CAPTION keyword line hides while consumed); missing files
+  paint a grey placeholder naming the file. Mid-paragraph and
+  in-table images remain link-styled text (v1 scope limit).
+- Capture contexts in the GUI: link-at-point for =%a %A %l %L=
+  and a limited =%:keyword= set (=link=, =description=,
+  =annotation=; unknown keys error), =%c=/%x= from kill-ring /
+  clipboard snapshots taken at launch, =%[file]= preloaded by
+  the service relative to the invoking buffer's directory
+  (contents inserted verbatim, never rescanned; unreadable files
+  abort the capture), per-occurrence prompts with
+  =%\N=/%\*N= back-references, specialized =%^{prompt}X= forms,
+  =%^{PROP}p= property prompts with buffer completions, =\%=
+  literal percent, and the =%i= line-prefix repetition.
+  =%(sexp)= stays refused and =%k=/%K= unsupported (no global
+  active-clock state); =%^C=/%^L= are partial (prompt defaulting
+  to the kill-ring head/clipboard, no candidate picker).
 - Files drag-and-drop: while dragging (internal Files drags and
   external files alike), a synthetic =..= row with a folder icon
   appears at the very top of the list. Dropping on it throws the
@@ -42,6 +100,19 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 *** Changed
 
+- Time is local now: capture timestamps, CLOSED stamps and
+  "today" use the platform timezone offset (DST included) instead
+  of UTC, matching Emacs =decode-time=. UTC remains available
+  internally as =now_utc=.
+- Keyword/src-header lines share one 13.5 meta size: the key is
+  muted, values and src header switches/params (=:var …=,
+  =:results …=) render monospace muted; the language token is
+  keyword-colored. Timestamp chips include the range end.
+- Priority cycling honors the document's =#+PRIORITIES:= range
+  (keyboard =Shift+Up/Down=, chip click and inspector chips share
+  the core cycle, numeric ranges included) instead of three
+  disagreeing hardcoded A->B->C orders. The agenda effective
+  default still comes from config.
 - Tables (live widget): no Nav/Edit modes anymore — the caret
   always sits in cell text, like in Word. =Tab=/=S-Tab= move to
   the next/previous cell selecting its content (Tab in the last
@@ -80,6 +151,22 @@ This changelog is written in Org syntax, like the rest of the project's document
   core or the GUI.
 
 *** Fixed
+
+- Crash: shaping a line with tabs and multi-byte text (e.g.
+  Cyrillic) panicked in GPUI ("end byte index … is not a char
+  boundary") because spellcheck run lengths were rescaled
+  proportionally between source and display bytes. Display
+  offsets now map exactly for plain segments, clamp to char
+  boundaries otherwise, and every run boundary is sanitized
+  before shaping.
+- Links: angle links (=<https://example.com>=) never opened —
+  activation kept the brackets and misclassified them as fuzzy
+  headings. Activation is shape-aware now (the link node's own
+  classification), which also honors bracket escapes.
+- CLOCK lines inside =:LOGBOOK:= drawers rendered as plain muted
+  text: their timestamps are excluded from the object walk, so
+  they never became chips. Clocks now collect explicitly and
+  render range + duration chips everywhere.
 
 - Tables: cell text that overflows its column (no width cookie, the
   table scaled down to fit the window) now wraps at the column's
