@@ -109,6 +109,67 @@ pub trait Platform: Send + Sync {
     }
 }
 
+/// Linux desktop-environment family, for window-chrome conventions
+/// (headerbar window buttons, corner radius). Only GNOME and KDE
+/// are distinguished today; everything else is `Other` (see
+/// `TODO.org` for Cinnamon/Xfce/MATE/tiling presets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopEnvironment {
+    Gnome,
+    Kde,
+    Other,
+}
+
+/// Detect the desktop environment from the session environment:
+/// `XDG_CURRENT_DESKTOP`, then `XDG_SESSION_DESKTOP`, then
+/// `DESKTOP_SESSION` (values there may be session names or paths).
+pub fn desktop_environment() -> DesktopEnvironment {
+    for var in [
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+    ] {
+        if let Ok(value) = std::env::var(var) {
+            let de = parse_desktop_environment(&value);
+            if de != DesktopEnvironment::Other {
+                return de;
+            }
+        }
+    }
+    DesktopEnvironment::Other
+}
+
+/// Parse a desktop/session value: a `:`-separated list
+/// (`ubuntu:GNOME`) or a single name/path token (`plasmawayland`,
+/// `/usr/share/xsessions/gnome`). The first recognized token wins.
+pub fn parse_desktop_environment(value: &str) -> DesktopEnvironment {
+    for token in value.split(':') {
+        let base = token.trim().rsplit('/').next().unwrap_or(token.trim());
+        let lower = base.to_ascii_lowercase();
+        if lower == "gnome" || lower.starts_with("gnome-") {
+            return DesktopEnvironment::Gnome;
+        }
+        if lower == "kde" || lower.starts_with("kde-") || lower.starts_with("plasma") {
+            return DesktopEnvironment::Kde;
+        }
+    }
+    DesktopEnvironment::Other
+}
+
+/// Window corner radius (px, all four corners) by desktop
+/// convention: GNOME ~15, KDE ~5, everything else square.
+/// Maximized/fullscreen windows are always square.
+pub fn window_corner_radius_px(de: DesktopEnvironment, maximized_or_fullscreen: bool) -> f32 {
+    if maximized_or_fullscreen {
+        return 0.0;
+    }
+    match de {
+        DesktopEnvironment::Gnome => 15.0,
+        DesktopEnvironment::Kde => 5.0,
+        DesktopEnvironment::Other => 0.0,
+    }
+}
+
 pub fn platform() -> Box<dyn Platform> {
     #[cfg(target_os = "macos")]
     {
@@ -150,4 +211,35 @@ pub(crate) fn move_to_trash(path: &Path, trash_dir: &Path) -> Result<(), String>
     std::fs::rename(path, &dest)
         .map_err(|e| format!("cannot move {} to trash: {e}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_desktop_environment_values() {
+        use DesktopEnvironment::*;
+        assert_eq!(parse_desktop_environment("GNOME"), Gnome);
+        assert_eq!(parse_desktop_environment("ubuntu:GNOME"), Gnome);
+        assert_eq!(parse_desktop_environment("KDE"), Kde);
+        assert_eq!(parse_desktop_environment("plasmawayland"), Kde);
+        assert_eq!(
+            parse_desktop_environment("/usr/share/xsessions/gnome"),
+            Gnome
+        );
+        assert_eq!(parse_desktop_environment("Xfce"), Other);
+        assert_eq!(parse_desktop_environment("Hyprland"), Other);
+        assert_eq!(parse_desktop_environment(""), Other);
+    }
+
+    #[test]
+    fn corner_radius_by_de_and_maximized() {
+        use DesktopEnvironment::*;
+        assert_eq!(window_corner_radius_px(Gnome, false), 15.0);
+        assert_eq!(window_corner_radius_px(Kde, false), 5.0);
+        assert_eq!(window_corner_radius_px(Other, false), 0.0);
+        assert_eq!(window_corner_radius_px(Gnome, true), 0.0);
+        assert_eq!(window_corner_radius_px(Kde, true), 0.0);
+    }
 }
