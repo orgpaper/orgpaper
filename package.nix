@@ -37,8 +37,8 @@
   orgpaperCoreSrc ? fetchFromGitHub {
     owner = "orgpaper";
     repo = "orgpaper-core";
-    rev = "v0.2.0";
-    hash = "sha256-RI7pQlmy4SNPZ7u1H15C2W7omjDNSys8wB59hcPg4J0=";
+    rev = "v0.2.1";
+    hash = "sha256-SnpPtKqRCia6Maz89A2h+iX6Tq89bvxJ31f9Rz2WC50=";
   },
 
   # orgcst has no tags; this is its final 0.4.0 release commit on main.

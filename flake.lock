@@ -35,11 +35,11 @@
     "orgpaperCore": {
       "flake": false,
       "locked": {
-        "lastModified": 1797629170,
-        "narHash": "sha256-RI7pQlmy4SNPZ7u1H15C2W7omjDNSys8wB59hcPg4J0=",
+        "lastModified": 1797640867,
+        "narHash": "sha256-SnpPtKqRCia6Maz89A2h+iX6Tq89bvxJ31f9Rz2WC50=",
         "owner": "orgpaper",
         "repo": "orgpaper-core",
-        "rev": "8c0c2d8fd7c866c561ea41b07b345089419512bd",
+        "rev": "89b12f4ce9e0d1aa7b254a9497351161cddb4c38",
         "type": "github"
       },
       "original": {
