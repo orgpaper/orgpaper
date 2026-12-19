@@ -45,6 +45,7 @@ Tag prompts (=%^g=) and date prompts (=%^t=) are handled through the minibuffer.
 ** Editor and windows
 
 - Splitting a buffer into multiple panes keeps the text synchronized, but each pane has its own undo history. Undo operations are not shared between panes.
+- Inline images inside table cells are not rendered: an image link in a cell shows as ordinary (link-styled) cell text, unlike standalone image lines in body text, which preview as images. Rendering images inside the table widget (including sizing rows to image heights) is not implemented.
 - Diary-sexp timestamps (=<%%(diary...)>=) are not supported.
 - =org-log-done = "note"= does not yet prompt for a state-change note. It currently behaves like =time= and only adds the =CLOSED:= timestamp.
 

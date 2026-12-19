@@ -5631,8 +5631,22 @@ impl WorkspaceView {
             action,
         };
         let mut items: Vec<EditorMenuItem> = Vec::new();
-        if in_table {
-            // Table structure only (text ops live in source mode).
+        if has_sel {
+            // Operations on the selection only — the same menu in
+            // plain text and inside table cells.
+            items.push(EditorMenuItem::ClipRow {
+                cut: true,
+                copy: true,
+                paste: paste_ok,
+            });
+            items.push(act("Link", EditorMenuAction::InsertLink));
+            items.push(act("Bold", EditorMenuAction::Wrap("*")));
+            items.push(act("Italic", EditorMenuAction::Wrap("/")));
+            items.push(act("Underline", EditorMenuAction::Wrap("_")));
+            items.push(act("Strikethrough", EditorMenuAction::Wrap("+")));
+            items.push(act("Code", EditorMenuAction::Wrap("~")));
+        } else if in_table {
+            // No selection: table structure only.
             items.push(act(
                 "Insert row above",
                 EditorMenuAction::TableInsertRowAbove,
@@ -5649,19 +5663,6 @@ impl WorkspaceView {
                 EditorMenuAction::TableInsertColumn,
             ));
             items.push(act("Delete column", EditorMenuAction::TableDeleteColumn));
-        } else if has_sel {
-            // Operations on the selection only.
-            items.push(EditorMenuItem::ClipRow {
-                cut: true,
-                copy: true,
-                paste: paste_ok,
-            });
-            items.push(act("Link", EditorMenuAction::InsertLink));
-            items.push(act("Bold", EditorMenuAction::Wrap("*")));
-            items.push(act("Italic", EditorMenuAction::Wrap("/")));
-            items.push(act("Underline", EditorMenuAction::Wrap("_")));
-            items.push(act("Strikethrough", EditorMenuAction::Wrap("+")));
-            items.push(act("Code", EditorMenuAction::Wrap("~")));
         } else if in_heading {
             items.push(act(
                 "Insert heading above",
@@ -5935,7 +5936,26 @@ impl WorkspaceView {
                             }
                         }
                         EditorMenuAction::InsertLink => {
-                            if a < b {
+                            if e.table_at_caret().is_some() {
+                                // Inside a table cell the plain
+                                // placeholder would contain a raw `|`
+                                // and split the cell; use a proper
+                                // `[[file:][desc]]` skeleton (no pipe
+                                // char) and escape pipes in the
+                                // description. Caret lands after
+                                // `file:` for typing the path.
+                                let escaped = e.buffer.text[a..b].replace('|', "\\vert{}");
+                                if a < b {
+                                    insert(
+                                        e,
+                                        &format!("[[file:][{escaped}]]"),
+                                        7,
+                                        crate::buffer::Group::New,
+                                    );
+                                } else {
+                                    insert(e, "[[file:]]", 7, crate::buffer::Group::New);
+                                }
+                            } else if a < b {
                                 // Selected text becomes the description;
                                 // caret lands inside the target brackets.
                                 let sel = e.buffer.text[a..b].to_string();
@@ -6648,12 +6668,20 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        // Table + fold keys.
+        // Table + fold keys. In source mode the live table widget
+        // rules (cell navigation on Tab/RET/Esc) do not apply to
+        // raw table lines; everything else keeps its bindings.
         let ed = self.focused_editor();
-        let in_table =
-            ed.read(cx).table_nav.is_some() || ed.update(cx, |e, _| e.table_at_caret()).is_some();
+        let in_table = !self.source_mode
+            && (ed.read(cx).table_nav.is_some()
+                || ed.update(cx, |e, _| e.table_at_caret()).is_some());
+        let in_raw_table =
+            self.source_mode && ed.update(cx, |e, _| e.table_at_caret()).is_some();
         if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
-            if in_table && ks.modifiers.shift {
+            if in_raw_table {
+                // Raw table line in source mode: plain text Tab.
+                ed.update(cx, |e, ecx| e.insert_tab_at_caret(ecx));
+            } else if in_table && ks.modifiers.shift {
                 ed.update(cx, |e, ecx| e.table_tab_prev(ecx));
             } else if in_table {
                 ed.update(cx, |e, ecx| e.table_tab(ecx));
@@ -6677,8 +6705,10 @@ impl WorkspaceView {
             return;
         }
         if ks.key == "escape" {
-            if in_table {
-                ed.update(cx, |e, ecx| e.table_exit(ecx));
+            // Live table: Esc first drops a whole-cell selection
+            // (from Tab) back to a caret; with none selected it
+            // falls through to the ordinary Esc handling below.
+            if in_table && ed.update(cx, |e, ecx| e.escape_table_selection(ecx)) {
                 cx.stop_propagation();
                 return;
             }

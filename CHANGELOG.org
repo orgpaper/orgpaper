@@ -26,6 +26,30 @@ This changelog is written in Org syntax, like the rest of the project's document
   =/italic/=, =_underline_=, =+strike+=, =~/=code=~/=verbatim=) now
   renders styled with the markers hidden, like in body text.
 
+*** Changed
+
+- Tables (live widget): no Nav/Edit modes anymore — the caret
+  always sits in cell text, like in Word. =Tab=/=S-Tab= move to
+  the next/previous cell selecting its content (Tab in the last
+  cell appends a new row), RET moves to the same column in the
+  row below at the same intra-cell offset, Up/Down walk visual
+  lines inside wrapped cells before crossing to the cell
+  above/below, Home/End go to the visual-line/cell start/end,
+  and Backspace/Delete at a cell edge cross into the neighbouring
+  cell instead of eating raw pipes. Up above the first row (and
+  Down below the last) leaves the table onto the adjacent line —
+  creating that line when the table touches the buffer edge — so
+  the table can always be exited by keyboard.
+- Tables: the align pass is gone (Esc, clicking away, and
+  structural edits no longer reformat the source), so raw tables
+  stay compact (=| test | test | / |--+--|= style); the widget
+  renders aligned widths regardless of raw padding.
+- Source (raw) mode: only the live table-widget rules are off on
+  raw table lines (arrows move plainly through pipes and spaces,
+  Tab inserts a tab there, no cell navigation); all other
+  bindings (heading Shift+arrows, list RET, org-cycle Tab)
+  behave exactly as in live mode.
+
 *** Fixed
 
 - Tables: cell text that overflows its column (no width cookie, the
@@ -37,6 +61,38 @@ This changelog is written in Org syntax, like the rest of the project's document
   no longer jumps out of the table from mid-cell: the edge-exit in
   `enter_table_step` mistook "no next cell" for "past the cell";
   being inside a cell now defers to the normal arrow movement.
+- Editor: the caret no longer vanishes at the end of a wrapped
+  visual line inside an active table cell (it fell into the
+  trimmed-whitespace gap between lines and was never painted).
+- Editor mouse: double-click now selects a word and triple-click
+  a line also inside table cells (triple-click selects the cell
+  content), and holding the button after a double/triple click
+  and dragging extends the selection by whole words/lines/cells
+  instead of doing nothing.
+- Tables: with text selected, the context menu is now the same
+  selection menu as in plain text (Cut/Copy/Paste, Link,
+  Bold/Italic/Underline/Strikethrough/Code) instead of the
+  structure-only items (those remain for the no-selection case).
+  Link descriptions and =~/~/==code==/verbatim= render styled
+  inside cells with markers hidden, widths/heights/click mapping
+  measure the visible text, and Insert Link inside a cell uses a
+  cell-safe =[[file:][desc]]= skeleton (pipes in the description
+  escaped as =\vert{}=) instead of splitting the cell. Inline
+  images in cells are still not rendered (see =DEFERRED.org=).
+- Tables: RET/Tab appending a new row placed the caret using
+  pre-insert grid data (stale document), so the caret could be
+  shown in the wrong row/column until the next keystroke; the
+  document is now rebuilt after the insert before locating the
+  new row.
+- Tables: clicking again inside the already-active cell mapped
+  the click through marker-free visible text instead of the raw
+  text the active cell actually paints, shifting the caret by
+  the markup/link marker widths; active-cell clicks now map
+  through the raw range like the paint does.
+- Tables: after RET appends a row, the caret in the new empty
+  aligned cell was painted after all its padding spaces,
+  overflowing into the neighbouring column; whitespace-only
+  active cells now display empty with the caret at the start.
 
 ** [0.2.2] -- 2026-12-19
 

@@ -102,12 +102,6 @@ const CHEVRON_W: f32 = 8.0;
 /// whether line numbers are shown or not.
 const GUTTER_GAP: f32 = 8.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TableMode {
-    Nav,
-    Edit,
-}
-
 /// Hoverable table zones: outer edges (insert row/column) and the
 /// header separator segments (cycle column cookie).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,12 +118,25 @@ enum TableHover {
     RowBoundary(usize),
 }
 
+/// Tracking for the cell the caret is currently editing in the
+/// table widget. There is no separate "selected cell" mode: the
+/// caret always lives in cell text (Word-like), and a whole-cell
+/// selection (e.g. after Tab) is an ordinary text selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableNav {
     pub table_start: usize,
     pub row: usize, // all-rows index
     pub col: usize,
-    pub mode: TableMode,
+}
+
+/// Unit a double/triple-click selection extends by while the
+/// mouse button stays held and drags (Word-like): word, logical
+/// line, or table cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickDragUnit {
+    Word,
+    Line,
+    Cell,
 }
 
 #[derive(Clone)]
@@ -233,6 +240,8 @@ struct TableVisual {
     /// Markup objects in the document (for styled cell rendering);
     /// collected once in `table_visual` instead of per paint/click.
     markups: Vec<MarkupSpan>,
+    /// Link objects in the document (description rendered in cells).
+    links: Vec<LinkSpan>,
     /// Header row (first data row when a rule follows it), if any.
     header_addr: Option<usize>,
 }
@@ -439,6 +448,39 @@ fn table_markup_spans(doc: &Document, full_text: &str) -> Vec<MarkupSpan> {
     out
 }
 
+/// One link object in the document: full range plus its
+/// description range when it has one (`[[target][desc]]`).
+#[derive(Clone, Copy, Debug)]
+struct LinkSpan {
+    full_start: usize,
+    desc: Option<(usize, usize)>,
+    full_end: usize,
+}
+
+/// Link objects in the document. Used to render link descriptions
+/// in table cells (tables are not segmented by decorations).
+fn table_link_spans(doc: &Document, _full_text: &str) -> Vec<LinkSpan> {
+    let mut out = Vec::new();
+    for obj in doc.objects() {
+        let Object::Link(l) = obj else { continue };
+        let r = l.range();
+        let desc = l.description().map(|d| {
+            let dr = d.range();
+            (
+                u32::from(dr.start()) as usize,
+                u32::from(dr.end()) as usize,
+            )
+        });
+        out.push(LinkSpan {
+            full_start: u32::from(r.start()) as usize,
+            desc,
+            full_end: u32::from(r.end()) as usize,
+        });
+    }
+    out.sort_by_key(|l| l.full_start);
+    out
+}
+
 /// One styled piece of a table cell's visible text (markup markers
 /// and cookie tokens already removed), with its source range for
 /// click/caret mapping.
@@ -458,6 +500,7 @@ fn cell_styled_segments(
     range: Option<(usize, usize)>,
     cell_text: &str,
     markups: &[MarkupSpan],
+    links: &[LinkSpan],
 ) -> (Vec<CellSeg>, Vec<String>) {
     let plain = |src_start: usize| {
         (
@@ -483,9 +526,42 @@ fn cell_styled_segments(
         return plain(base);
     }
     let base_end = base + cell_text.len();
+    // Unified styled items: markup spans (inner = marker-free
+    // text) and links (inner = description, or the whole raw link
+    // when it has none). Overlapping items (e.g. markup inside a
+    // link description) lose to the earlier-starting one below.
+    #[derive(Clone, Copy)]
+    struct CellItem {
+        full_start: usize,
+        inner_start: usize,
+        inner_end: usize,
+        full_end: usize,
+        style: RunStyle,
+    }
+    let mut items: Vec<CellItem> = markups
+        .iter()
+        .map(|m| CellItem {
+            full_start: m.full_start,
+            inner_start: m.inner_start,
+            inner_end: m.inner_end,
+            full_end: m.full_end,
+            style: m.style,
+        })
+        .collect();
+    items.extend(links.iter().map(|l| {
+        let (is_, ie) = l.desc.unwrap_or((l.full_start, l.full_end));
+        CellItem {
+            full_start: l.full_start,
+            inner_start: is_,
+            inner_end: ie,
+            full_end: l.full_end,
+            style: RunStyle::LinkText,
+        }
+    }));
+    items.sort_by_key(|im| im.full_start);
     let mut raw_segs: Vec<CellSeg> = Vec::new();
     let mut cursor = 0usize;
-    for span in markups {
+    for span in &items {
         let (s, is_, ie, e) = (
             span.full_start,
             span.inner_start,
@@ -623,6 +699,17 @@ fn cell_run(text: &str, style: RunStyle, theme: &Theme, source_mode: bool) -> Te
             None,
             false,
         ),
+        RunStyle::LinkText => (
+            font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+            theme.accent,
+            None,
+            Some(UnderlineStyle {
+                color: Some(theme.accent),
+                thickness: px(1.0),
+                wavy: false,
+            }),
+            false,
+        ),
         _ => (
             font(crate::theme::DOC_FONT, FontWeight::NORMAL),
             theme.ink,
@@ -654,8 +741,9 @@ fn cell_visible_text(
     range: Option<(usize, usize)>,
     cell_text: &str,
     markups: &[MarkupSpan],
+    links: &[LinkSpan],
 ) -> String {
-    let (segs, _) = cell_styled_segments(full_text, range, cell_text, markups);
+    let (segs, _) = cell_styled_segments(full_text, range, cell_text, markups, links);
     segs.iter().map(|s| s.text.as_str()).collect()
 }
 
@@ -681,6 +769,77 @@ fn cell_line_runs(
         acc = seg_end;
     }
     runs
+}
+
+/// Inverse of `cell_visible_to_src`: visible offset for a source
+/// offset inside the cell. A source offset landing in a hidden
+/// marker gap between segments maps to the end of the preceding
+/// segment's visible text.
+fn src_to_cell_visible(segs: &[CellSeg], src_off: usize) -> usize {
+    let mut acc = 0usize;
+    for seg in segs {
+        let seg_end_src = seg.src_start + seg.text.len();
+        if src_off <= seg_end_src {
+            return acc + src_off.saturating_sub(seg.src_start).min(seg.text.len());
+        }
+        acc += seg.text.len();
+    }
+    acc
+}
+
+/// Visual line index containing visible offset `voff` (offsets in
+/// the whitespace gap after a line belong to that line).
+fn visual_line_index(ranges: &[(usize, usize)], voff: usize) -> usize {
+    ranges
+        .iter()
+        .rposition(|(s, _)| voff >= *s)
+        .unwrap_or(0)
+}
+
+/// Up/Down target visible offset within a (possibly wrapped)
+/// cell: move one visual line, preserving the intra-line offset.
+/// `None` when already on the first/last visual line (the caller
+/// then moves to the cell above/below, preserving the whole-cell
+/// visible offset clamped to its length).
+fn vertical_visual_target(ranges: &[(usize, usize)], voff: usize, dir: i32) -> Option<usize> {
+    let li = visual_line_index(ranges, voff);
+    let (ls, le) = ranges[li];
+    let intra = voff.saturating_sub(ls).min(le - ls);
+    if dir > 0 {
+        let (ns, ne) = *ranges.get(li + 1)?;
+        Some(ns + intra.min(ne - ns))
+    } else {
+        if li == 0 {
+            return None;
+        }
+        let (ps, pe) = ranges[li - 1];
+        Some(ps + intra.min(pe - ps))
+    }
+}
+
+/// Previous/next data cell in table reading order over
+/// `(addr_row, cell_count)` rows (pure core of `table_neighbor`).
+fn neighbor_in_rows(
+    rows: &[(usize, usize)],
+    row: usize,
+    col: usize,
+    forward: bool,
+) -> Option<(usize, usize)> {
+    let idx = rows.iter().position(|(r, _)| *r == row)?;
+    if forward {
+        if col + 1 < rows[idx].1 {
+            Some((row, col + 1))
+        } else {
+            rows.get(idx + 1).map(|(r, _)| (*r, 0))
+        }
+    } else if col > 0 {
+        Some((row, col - 1))
+    } else if idx > 0 {
+        let (pr, pc) = rows[idx - 1];
+        Some((pr, pc.saturating_sub(1)))
+    } else {
+        None
+    }
 }
 
 /// Map a byte offset in a cell's concatenated visible text back to
@@ -906,6 +1065,9 @@ pub struct EditorView {
     pub scroll_y: f32,
     last_layout: Option<Rc<LayoutCache>>,
     selecting: bool,
+    /// Active double/triple-click drag extension: (unit, start, end)
+    /// of the originally selected unit while the button is held.
+    click_drag: Option<(ClickDragUnit, usize, usize)>,
     marked_range: Option<(usize, usize)>,
     pub folds: HashSet<usize>,
     folds_seeded: bool,
@@ -960,6 +1122,7 @@ impl EditorView {
             scroll_y: 0.0,
             last_layout: None,
             selecting: false,
+            click_drag: None,
             marked_range: None,
             folds: HashSet::new(),
             folds_seeded: false,
@@ -992,8 +1155,24 @@ impl EditorView {
 
     pub fn set_source_mode(&mut self, on: bool, cx: &mut Context<Self>) {
         self.source_mode = on;
+        if on {
+            // Source mode edits like a plain text file: no table
+            // widget state (and no align-on-exit) survives the
+            // switch, and caret movement there follows the plain
+            // text rules (see the `source_mode` guards on the
+            // table cursor handlers below).
+            self.table_nav = None;
+            self.hover_table = None;
+        }
         self.shape_cache.clear();
         cx.notify();
+    }
+
+    /// Insert a literal tab at the caret (source-mode Tab: plain
+    /// text editing, no cell navigation / org-cycle).
+    pub fn insert_tab_at_caret(&mut self, cx: &mut Context<Self>) {
+        self.buffer.insert_at_cursor("\t", Group::Coalesce);
+        self.after_text_change(cx);
     }
 
     pub fn do_undo(&mut self, cx: &mut Context<Self>) {
@@ -1127,6 +1306,10 @@ impl EditorView {
     /// must not outlive the caret leaving its table (arrows/clicks out
     /// of the widget would otherwise keep the old cell lit).
     fn clear_stale_table_nav(&mut self) {
+        if self.source_mode {
+            self.table_nav = None;
+            return;
+        }
         let Some(nav) = self.table_nav.clone() else {
             return;
         };
@@ -2035,7 +2218,7 @@ impl EditorView {
                 for c in cache
                     .cells
                     .iter()
-                    .filter(|c| c.table_start == tv.table_start && c.col == 0)
+                    .filter(|c| c.table_start == tv.table_start)
                 {
                     let dy = if target_y < c.y {
                         c.y - target_y
@@ -2087,7 +2270,6 @@ impl EditorView {
                             table_start: tv.table_start,
                             row,
                             col,
-                            mode: TableMode::Edit,
                         });
                         crs + local
                     }
@@ -2102,7 +2284,9 @@ impl EditorView {
         } else {
             self.buffer.collapse(new_offset);
             if let Some(nav) = entered_nav {
-                self.table_nav = Some(nav);
+                if !self.source_mode {
+                    self.table_nav = Some(nav);
+                }
             }
         }
         cx.notify();
@@ -2115,65 +2299,107 @@ impl EditorView {
 
     // -- actions ----------------------------------------------------------------
 
-    /// Backspace/Delete in Nav mode clears the selected cell instead
-    /// of eating the raw pipes around the (stale) text caret.
-    fn clear_nav_cell(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(nav) = self.table_nav.clone() else {
-            return false;
-        };
-        if nav.mode != TableMode::Nav {
+    /// Backspace at the very start of a cell's text: cross into the
+    /// previous cell (like Left) instead of eating the raw spaces/
+    /// pipe before it. At the first cell there is nothing to delete
+    /// (the keypress is consumed as a no-op). Live mode only, and
+    /// only with no active selection (a selection deletes normally).
+    fn backspace_at_cell_start(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.source_mode || self.buffer.anchor != self.buffer.head {
             return false;
         }
-        let Some((rs, re)) = self.table_cell_raw(nav.table_start, nav.row, nav.col) else {
+        let Some((ts, row, col, (rs, _re))) = self.table_cell_at_caret() else {
             return false;
         };
-        self.buffer.replace_range(rs, re, "", Group::New);
-        self.table_nav = Some(TableNav {
-            mode: TableMode::Edit,
-            ..nav
-        });
-        self.after_text_change(cx);
+        if self.buffer.cursor() != rs {
+            return false;
+        }
+        if let Some((prow, pcol)) = self.table_neighbor(ts, row, col, false) {
+            if let Some((_, pre)) = self.table_cell_raw(ts, prow, pcol) {
+                self.buffer.collapse(pre);
+                self.table_nav = Some(TableNav {
+                    table_start: ts,
+                    row: prow,
+                    col: pcol,
+                });
+                cx.notify();
+            }
+        }
+        true
+    }
+
+    /// Delete at the very end of a cell's text: cross into the next
+    /// cell (like Right) instead of eating the raw pipe after it.
+    fn delete_at_cell_end(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.source_mode || self.buffer.anchor != self.buffer.head {
+            return false;
+        }
+        let Some((ts, row, col, (_rs, re))) = self.table_cell_at_caret() else {
+            return false;
+        };
+        if self.buffer.cursor() != re {
+            return false;
+        }
+        if let Some((nrow, ncol)) = self.table_neighbor(ts, row, col, true) {
+            if let Some((nrs, _)) = self.table_cell_raw(ts, nrow, ncol) {
+                self.buffer.collapse(nrs);
+                self.table_nav = Some(TableNav {
+                    table_start: ts,
+                    row: nrow,
+                    col: ncol,
+                });
+                cx.notify();
+            }
+        }
         true
     }
 
     fn on_backspace(&mut self, _: &EditorBackspace, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.clear_nav_cell(cx) {
-            return;
-        }
         self.last_was_kill = false;
         self.yank_span = None;
         self.mark_mode = false;
+        if self.backspace_at_cell_start(cx) {
+            return;
+        }
         self.arm_goggle();
         self.buffer.backspace();
         self.after_text_change(cx);
     }
 
     fn on_delete(&mut self, _: &EditorDelete, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.clear_nav_cell(cx) {
-            return;
-        }
         self.last_was_kill = false;
         self.yank_span = None;
         self.mark_mode = false;
+        if self.delete_at_cell_end(cx) {
+            return;
+        }
         self.arm_goggle();
         self.buffer.delete_forward();
         self.after_text_change(cx);
     }
 
     fn on_left(&mut self, _: &EditorLeft, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.table_nav.as_ref().map(|t| t.mode) == Some(TableMode::Nav) {
-            self.table_move(0, -1, cx);
-            return;
-        }
         if self.mark_mode {
             self.yank_span = None;
             self.select_left(cx);
             return;
         }
+        // An active selection (e.g. cell content selected by Tab)
+        // collapses to its start first, like plain text.
+        if self.buffer.anchor != self.buffer.head {
+            self.move_left(cx);
+            return;
+        }
         // At the very start of a cell's text, Left crosses into the
-        // previous cell (Obsidian/Excel behavior); at the first cell
+        // previous cell (Word/Excel behavior); at the first cell
         // it leaves the widget to the end of the previous line.
-        if let Some((ts, row, col, (rs, _re))) = self.table_cell_at_caret() {
+        // (Source mode: plain text movement, no cell crossing.)
+        let cell_at = if self.source_mode {
+            None
+        } else {
+            self.table_cell_at_caret()
+        };
+        if let Some((ts, row, col, (rs, _re))) = cell_at {
             if self.buffer.cursor() == rs {
                 if let Some((prow, pcol)) = self.table_neighbor(ts, row, col, false) {
                     if let Some((_, pre)) = self.table_cell_raw(ts, prow, pcol) {
@@ -2182,7 +2408,6 @@ impl EditorView {
                             table_start: ts,
                             row: prow,
                             col: pcol,
-                            mode: TableMode::Edit,
                         });
                         cx.notify();
                         return;
@@ -2206,16 +2431,23 @@ impl EditorView {
     }
 
     fn on_right(&mut self, _: &EditorRight, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.table_nav.as_ref().map(|t| t.mode) == Some(TableMode::Nav) {
-            self.table_move(0, 1, cx);
-            return;
-        }
         if self.mark_mode {
             self.yank_span = None;
             self.select_right(cx);
             return;
         }
-        if let Some((ts, row, col, (_rs, re))) = self.table_cell_at_caret() {
+        // An active selection collapses to its end first (plain
+        // text semantics), instead of crossing out of the cell.
+        if self.buffer.anchor != self.buffer.head {
+            self.move_right(cx);
+            return;
+        }
+        let cell_at = if self.source_mode {
+            None
+        } else {
+            self.table_cell_at_caret()
+        };
+        if let Some((ts, row, col, (_rs, re))) = cell_at {
             if self.buffer.cursor() == re {
                 if let Some((nrow, ncol)) = self.table_neighbor(ts, row, col, true) {
                     if let Some((nrs, _)) = self.table_cell_raw(ts, nrow, ncol) {
@@ -2224,7 +2456,6 @@ impl EditorView {
                             table_start: ts,
                             row: nrow,
                             col: ncol,
-                            mode: TableMode::Edit,
                         });
                         cx.notify();
                         return;
@@ -2248,16 +2479,12 @@ impl EditorView {
     }
 
     fn on_up(&mut self, _: &EditorUp, w: &mut Window, cx: &mut Context<Self>) {
-        if self.table_nav.as_ref().map(|t| t.mode) == Some(TableMode::Nav) {
-            self.table_move(-1, 0, cx);
-            return;
-        }
         if self.mark_mode {
             self.yank_span = None;
             self.move_vertical(-1, true, w, cx);
             return;
         }
-        if self.table_vertical(-1, cx) {
+        if self.buffer.anchor == self.buffer.head && self.table_vertical(-1, cx) {
             return;
         }
         if self.buffer.cursor() == 0 {
@@ -2281,6 +2508,22 @@ impl EditorView {
         self.buffer
             .replace_range(last_end, last_end, "\n", Group::New);
         self.buffer.collapse(last_end + 1);
+        self.table_nav = None;
+        self.after_text_change(cx);
+        true
+    }
+
+    /// Symmetric to `create_line_below_table`: when the table is the
+    /// first thing in the buffer (no line above it), insert an
+    /// empty line above it and put the caret there, so Up can
+    /// always leave the table upwards without source mode.
+    /// Returns `false` when a line above already exists.
+    fn create_line_above_table(&mut self, table_start: usize, cx: &mut Context<Self>) -> bool {
+        if table_start != 0 {
+            return false;
+        }
+        self.buffer.replace_range(0, 0, "\n", Group::New);
+        self.buffer.collapse(0);
         self.table_nav = None;
         self.after_text_change(cx);
         true
@@ -2418,58 +2661,132 @@ impl EditorView {
             }
         };
         match res {
-            Ok(edited) => {
-                // Keep the source aligned (canonical Org output).
-                let aligned = orgpaper_core::table::align_table(&edited.text, &cfg, ts)
-                    .map(|a| a.text)
-                    .unwrap_or(edited.text.clone());
-                self.apply_table_text(aligned, cx);
-            }
+            // No align pass: the source stays compact (the widget
+            // renders aligned widths regardless of raw padding).
+            Ok(edited) => self.apply_table_text(edited.text, cx),
             Err(_) => {}
         }
     }
 
-    /// Up/Down inside a table cell: same column, row ±1, preserving the
-    /// intra-cell offset (clamped). At the table edge, jump to the
-    /// cell's start/end first; the next press leaves the table.
+    /// Styled visible segments + text of one cell (markup markers
+    /// and cookie tokens removed, as painted).
+    fn styled_cell(
+        &self,
+        ts: usize,
+        row: usize,
+        col: usize,
+        range: (usize, usize),
+    ) -> Option<(Vec<CellSeg>, String)> {
+        let (rs, re) = range;
+        let cell_text = self
+            .table_grid(ts)
+            .and_then(|g| {
+                g.rows
+                    .iter()
+                    .find(|r| r.addr_row == row)
+                    .and_then(|r| r.cells.get(col).cloned())
+            })
+            .unwrap_or_else(|| self.buffer.text[rs..re].trim().to_string());
+        let markups = match self.document.as_deref() {
+            Some(doc) => table_markup_spans(doc, &self.buffer.text),
+            None => Vec::new(),
+        };
+        let links = match self.document.as_deref() {
+            Some(doc) => table_link_spans(doc, &self.buffer.text),
+            None => Vec::new(),
+        };
+        let (segs, _) = cell_styled_segments(
+            &self.buffer.text,
+            Some(range),
+            &cell_text,
+            &markups,
+            &links,
+        );
+        let visible: String = segs.iter().map(|s| s.text.as_str()).collect();
+        Some((segs, visible))
+    }
+
+    /// Wrap cap (in display chars) of one column from the last
+    /// painted layout; `usize::MAX` (single line) before any paint.
+    fn table_col_cap(&self, ts: usize, col: usize) -> usize {
+        if let Some(cache) = self.last_layout.as_ref() {
+            for entry in &cache.entries {
+                if let LayoutEntry::Table(tv) = entry {
+                    if tv.table_start == ts {
+                        return tv.col_cap_chars(col);
+                    }
+                }
+            }
+        }
+        usize::MAX
+    }
+
+    /// Up/Down inside a table cell (Word-like): move by visual
+    /// lines within a wrapped cell first; at the cell's top/bottom
+    /// visual line move to the cell above/below in the same column
+    /// (preserving the whole-cell visible offset, clamped). At the
+    /// table edge, leave to the line above/below — creating that
+    /// line first when the table touches the buffer edge — so the
+    /// table can always be exited by keyboard, no source mode
+    /// needed.
     fn table_vertical(&mut self, dir: i32, cx: &mut Context<Self>) -> bool {
-        let Some((ts, row, col, (rs, _re))) = self.table_cell_at_caret() else {
+        if self.source_mode {
+            return false;
+        }
+        let Some((ts, row, col, (rs, re))) = self.table_cell_at_caret() else {
             return false;
         };
         let rows = self.table_data_rows(ts);
         let Some(idx) = rows.iter().position(|(r, _)| *r == row) else {
             return false;
         };
-        let local = self.buffer.cursor().saturating_sub(rs);
+        let Some((segs, visible)) = self.styled_cell(ts, row, col, (rs, re)) else {
+            return false;
+        };
+        let caret = self.buffer.cursor();
+        let voff = src_to_cell_visible(&segs, caret).min(visible.len());
+        let ranges = wrap_cell_ranges(&visible, self.table_col_cap(ts, col));
+        if let Some(target_voff) = vertical_visual_target(&ranges, voff, dir) {
+            let off = cell_visible_to_src(&segs, target_voff).clamp(rs, re);
+            self.buffer.collapse(off);
+            self.table_nav = Some(TableNav {
+                table_start: ts,
+                row,
+                col,
+            });
+            cx.notify();
+            return true;
+        }
         let target_idx = idx as i32 + dir;
         if target_idx < 0 {
-            // Straight column walk (Obsidian-like): leaving the table
-            // upwards lands on the line above at the same column
-            // offset — no extra press to the cell start first.
+            // First row: leave upwards to the line above the table.
+            if self.create_line_above_table(ts, cx) {
+                return true;
+            }
             let text = self.buffer.text.clone();
-            let line_start = text[..rs].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            let prev_end = line_start.saturating_sub(1);
+            let prev_end = if ts > 0 && text.as_bytes()[ts - 1] == b'\n' {
+                ts - 1
+            } else {
+                ts
+            };
             let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            let off = prev_start + local.min(prev_end - prev_start);
+            let raw_off = prev_start + voff.min(prev_end - prev_start);
+            let off = crate::buffer::clamp_boundary(&text, raw_off);
             self.table_nav = None;
             self.buffer.collapse(off);
             cx.notify();
             return true;
         }
         if target_idx as usize >= rows.len() {
-            // At the last row: leave the table downwards in one press
-            // (creating the line below at EOF when needed). When
-            // no line exists below yet (table at EOF), create it;
-            // otherwise land on the following line directly — the
-            // generic vertical move would land in the widget's bottom
-            // padding and snap back into the last cell.
+            // Last row: leave downwards (creating the line below at
+            // EOF when the table ends the buffer).
             if self.create_line_below_table(ts, cx) {
                 return true;
             }
             let Some((_, last_end)) = self.table_bounds(ts) else {
                 return false;
             };
-            let text = &self.buffer.text;
+            let text = self.buffer.text.clone();
             let line_start = if last_end < text.len() && text.as_bytes()[last_end] == b'\n' {
                 last_end + 1
             } else {
@@ -2479,64 +2796,39 @@ impl EditorView {
                 .find('\n')
                 .map(|i| line_start + i)
                 .unwrap_or(text.len());
-            let off = line_start + local.min(line_end - line_start);
+            let raw_off = line_start + voff.min(line_end - line_start);
+            let off = crate::buffer::clamp_boundary(&text, raw_off);
             self.table_nav = None;
             self.buffer.collapse(off);
             cx.notify();
             return true;
         }
         let (trow, _) = rows[target_idx as usize];
-        if let Some((trs, tre)) = self.table_cell_raw(ts, trow, col) {
-            let off = trs + local.min(tre - trs);
-            self.buffer.collapse(off);
-            self.table_nav = Some(TableNav {
-                table_start: ts,
-                row: trow,
-                col,
-                mode: TableMode::Edit,
-            });
-            cx.notify();
-            return true;
-        }
-        false
+        let Some((trs, tre)) = self.table_cell_raw(ts, trow, col) else {
+            return false;
+        };
+        let Some((tsegs, tvisible)) = self.styled_cell(ts, trow, col, (trs, tre)) else {
+            return false;
+        };
+        let target_voff = voff.min(tvisible.len());
+        let off = cell_visible_to_src(&tsegs, target_voff).clamp(trs, tre);
+        self.buffer.collapse(off);
+        self.table_nav = Some(TableNav {
+            table_start: ts,
+            row: trow,
+            col,
+        });
+        cx.notify();
+        true
     }
 
     fn on_down(&mut self, _: &EditorDown, w: &mut Window, cx: &mut Context<Self>) {
-        if self.table_nav.as_ref().map(|t| t.mode) == Some(TableMode::Nav) {
-            // Down past the last row leaves the widget — creating the
-            // line below when the table ends the buffer.
-            let at_last_row = self.table_nav.as_ref().map(|nav| {
-                let rows = self.table_data_rows(nav.table_start);
-                rows.last().map(|(r, _)| *r) == Some(nav.row)
-            });
-            if at_last_row == Some(true) {
-                let nav = self.table_nav.as_ref().unwrap().clone();
-                let ts = nav.table_start;
-                if !self.create_line_below_table(ts, cx) {
-                    if let Some((_, last_end)) = self.table_bounds(ts) {
-                        let off = if last_end < self.buffer.text.len()
-                            && self.buffer.text.as_bytes()[last_end] == b'\n'
-                        {
-                            last_end + 1
-                        } else {
-                            last_end
-                        };
-                        self.table_nav = None;
-                        self.buffer.collapse(off);
-                        cx.notify();
-                    }
-                }
-                return;
-            }
-            self.table_move(1, 0, cx);
-            return;
-        }
         if self.mark_mode {
             self.yank_span = None;
             self.move_vertical(1, true, w, cx);
             return;
         }
-        if self.table_vertical(1, cx) {
+        if self.buffer.anchor == self.buffer.head && self.table_vertical(1, cx) {
             return;
         }
         if self.buffer.cursor() >= self.buffer.text.len() {
@@ -2563,11 +2855,43 @@ impl EditorView {
         self.move_vertical(1, true, w, cx);
     }
 
+    /// Home/End inside a live table cell (Word-like): start/end of
+    /// the current visual line of the wrapped cell; pressing again
+    /// when already there goes to the cell's start/end. Returns
+    /// the target source offset, or `None` outside a cell/source
+    /// mode (physical-line behavior applies there).
+    fn table_home_end_target(&mut self, home: bool) -> Option<usize> {
+        if self.source_mode {
+            return None;
+        }
+        let (ts, row, col, (rs, re)) = self.table_cell_at_caret()?;
+        let (segs, visible) = self.styled_cell(ts, row, col, (rs, re))?;
+        let voff = src_to_cell_visible(&segs, self.buffer.cursor()).min(visible.len());
+        let ranges = wrap_cell_ranges(&visible, self.table_col_cap(ts, col));
+        let li = visual_line_index(&ranges, voff);
+        let (ls, le) = ranges[li];
+        let target_voff = if home {
+            if voff == ls && li > 0 {
+                0
+            } else {
+                ls
+            }
+        } else if voff == le && li + 1 < ranges.len() {
+            visible.len()
+        } else {
+            le
+        };
+        Some(cell_visible_to_src(&segs, target_voff).clamp(rs, re))
+    }
+
     fn on_home(&mut self, _: &EditorHome, _w: &mut Window, cx: &mut Context<Self>) {
-        let col_start = self.buffer.text[..self.buffer.head]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let col_start = match self.table_home_end_target(true) {
+            Some(off) => off,
+            None => self.buffer.text[..self.buffer.head]
+                .rfind('\n')
+                .map(|i| i + 1)
+                .unwrap_or(0),
+        };
         if self.mark_mode {
             self.buffer.set_head(col_start);
         } else {
@@ -2578,10 +2902,13 @@ impl EditorView {
     }
 
     fn on_end(&mut self, _: &EditorEnd, _w: &mut Window, cx: &mut Context<Self>) {
-        let end = self.buffer.text[self.buffer.head..]
-            .find('\n')
-            .map(|i| self.buffer.head + i)
-            .unwrap_or(self.buffer.text.len());
+        let end = match self.table_home_end_target(false) {
+            Some(off) => off,
+            None => self.buffer.text[self.buffer.head..]
+                .find('\n')
+                .map(|i| self.buffer.head + i)
+                .unwrap_or(self.buffer.text.len()),
+        };
         if self.mark_mode {
             self.buffer.set_head(end);
         } else {
@@ -3059,10 +3386,6 @@ impl EditorView {
         self.mark_mode = false;
         if let Some(item) = cx.read_from_clipboard() {
             if let Some(s) = item.text() {
-                if !s.contains('\n') && self.typing_in_nav_replaces_cell(&s) {
-                    self.after_text_change(cx);
-                    return;
-                }
                 self.buffer.insert_at_cursor(&s, Group::New);
                 self.after_text_change(cx);
             }
@@ -3204,6 +3527,10 @@ impl EditorView {
     }
 
     pub fn sync_table_nav_from_caret(&mut self) {
+        if self.source_mode {
+            self.table_nav = None;
+            return;
+        }
         if self.table_nav.is_some() {
             return;
         }
@@ -3232,113 +3559,236 @@ impl EditorView {
             table_start,
             row,
             col,
-            mode: TableMode::Edit,
         });
     }
 
-    pub fn table_move(&mut self, drow: i32, dcol: i32, cx: &mut Context<Self>) {
-        let Some(mut nav) = self.table_nav.clone() else {
-            return;
+    /// The cell the caret is editing: from the caret position if
+    /// it is inside cell content, else from the tracking record
+    /// (caret on a pipe/space segment of the tracked cell).
+    fn current_table_cell(&mut self) -> Option<(usize, usize, usize, (usize, usize))> {
+        if let Some(cell) = self.table_cell_at_caret() {
+            return Some(cell);
+        }
+        let nav = self.table_nav.clone()?;
+        let range = self.table_cell_raw(nav.table_start, nav.row, nav.col)?;
+        Some((nav.table_start, nav.row, nav.col, range))
+    }
+
+    /// Select a cell's whole content (Tab entry, Word-like) and
+    /// start tracking it. Typing/backspace/paste then replace the
+    /// selection through the ordinary buffer paths.
+    fn select_cell_content(
+        &mut self,
+        ts: usize,
+        row: usize,
+        col: usize,
+        range: (usize, usize),
+    ) {
+        self.buffer.anchor = range.0;
+        self.buffer.head = range.1;
+        self.table_nav = Some(TableNav {
+            table_start: ts,
+            row,
+            col,
+        });
+    }
+
+    /// Place the caret at visible offset `voff` (clamped) in a cell.
+    fn place_caret_in_cell(
+        &mut self,
+        ts: usize,
+        row: usize,
+        col: usize,
+        range: (usize, usize),
+        voff: usize,
+    ) -> bool {
+        let Some((segs, visible)) = self.styled_cell(ts, row, col, range) else {
+            return false;
         };
-        let Some(grid) = self.table_grid(nav.table_start) else {
-            return;
+        let off = cell_visible_to_src(&segs, voff.min(visible.len())).clamp(range.0, range.1);
+        self.buffer.collapse(off);
+        self.table_nav = Some(TableNav {
+            table_start: ts,
+            row,
+            col,
+        });
+        true
+    }
+
+    /// Visible offset of the caret within its current cell.
+    fn caret_visible_offset(
+        &mut self,
+        ts: usize,
+        row: usize,
+        col: usize,
+        range: (usize, usize),
+    ) -> usize {
+        match self.styled_cell(ts, row, col, range) {
+            Some((segs, visible)) => {
+                src_to_cell_visible(&segs, self.buffer.cursor()).min(visible.len())
+            }
+            None => 0,
+        }
+    }
+
+    /// Collapse a whole-cell selection (as made by Tab) to the
+    /// cell start. Returns `true` when there was one to collapse.
+    fn deselect_cell_content(&mut self) -> bool {
+        let Some((_ts, _row, _col, (rs, re))) = self.current_table_cell() else {
+            return false;
         };
-        let data_rows: Vec<usize> = grid
+        if rs == re {
+            return false;
+        }
+        let (a, b) = self.buffer.selection_range();
+        if a == rs && b == re {
+            self.buffer.collapse(rs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Esc inside a live table: drop a whole-cell selection (from
+    /// Tab) back to a caret at the cell start. No align pass, no
+    /// text change. Returns `false` when there is nothing
+    /// table-specific to consume, so the caller falls through to
+    /// the ordinary Esc handling (mark, menus).
+    pub fn escape_table_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.source_mode {
+            return false;
+        }
+        let Some((ts, row, col, _range)) = self.current_table_cell() else {
+            return false;
+        };
+        if self.deselect_cell_content() {
+            self.table_nav = Some(TableNav {
+                table_start: ts,
+                row,
+                col,
+            });
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Insert a new empty row below the last data row; returns the
+    /// new row's addr_row. (No align pass afterwards.)
+    fn append_table_row(&mut self, ts: usize, cx: &mut Context<Self>) -> Option<usize> {
+        let grid = self.table_grid(ts)?;
+        let last_row = grid
             .rows
             .iter()
             .filter(|r| !r.rule)
-            .map(|r| r.addr_row)
-            .collect();
-        if data_rows.is_empty() {
-            return;
-        }
-        let cur_idx = data_rows.iter().position(|r| *r == nav.row).unwrap_or(0);
-        let mut idx = (cur_idx as i32 + drow).clamp(0, data_rows.len() as i32 - 1) as usize;
-        let mut col = (nav.col as i32 + dcol).clamp(0, grid.cols.saturating_sub(1) as i32) as usize;
-        if drow > 0 && idx == data_rows.len() - 1 && cur_idx == idx {
-            // RET/Down past the last row: add a new row (handled by caller
-            // via table_next_row semantics in RET; arrows just stop).
-            let _ = &mut idx;
-            let _ = &mut col;
-            return;
-        }
-        nav.row = data_rows[idx];
-        nav.col = col;
-        nav.mode = TableMode::Nav;
-        self.table_nav = Some(nav);
-        cx.notify();
+            .last()
+            .map(|r| r.addr_row)?;
+        let empty: Vec<String> = vec![String::new(); grid.cols];
+        let edited = orgpaper_core::table::insert_row(
+            &self.buffer.text,
+            &self.core_cfg,
+            ts,
+            Some(last_row),
+            empty,
+        )
+        .ok()?;
+        self.apply_edited(edited, cx);
+        // The document is stale until rebuilt: without this the
+        // "new last row" below still comes from the pre-insert
+        // grid, and the caller places the caret in the old last
+        // row instead of the freshly appended one.
+        self.ensure_decorations();
+        self.table_data_rows(ts).last().map(|(r, _)| *r)
     }
 
-    /// TAB (next cell) / RET (next row, same column) from Nav mode.
+    /// TAB: move to the next cell and select its content. In the
+    /// last cell, append a new row and select its first cell
+    /// (Word/Excel behavior).
     pub fn table_tab(&mut self, cx: &mut Context<Self>) {
+        if self.source_mode {
+            return;
+        }
         self.sync_table_nav_from_caret();
-        let Some(nav) = self.table_nav.clone() else {
+        let Some((ts, row, col, _range)) = self.current_table_cell() else {
             return;
         };
-        let Some(grid) = self.table_grid(nav.table_start) else {
+        if let Some((nrow, ncol)) = self.table_neighbor(ts, row, col, true) {
+            if let Some(nrange) = self.table_cell_raw(ts, nrow, ncol) {
+                self.select_cell_content(ts, nrow, ncol, nrange);
+                cx.notify();
+            }
             return;
-        };
-        if nav.col + 1 < grid.cols {
-            self.table_move(0, 1, cx);
-        } else {
-            // Wrap to next row first column; create row handled by RET path.
-            self.table_move(1, -(nav.col as i32), cx);
+        }
+        if let Some(new_row) = self.append_table_row(ts, cx) {
+            if let Some(nrange) = self.table_cell_raw(ts, new_row, 0) {
+                self.select_cell_content(ts, new_row, 0, nrange);
+                cx.notify();
+            }
         }
     }
 
+    /// Shift+TAB: previous cell with its content selected.
+    pub fn table_tab_prev(&mut self, cx: &mut Context<Self>) {
+        if self.source_mode {
+            return;
+        }
+        self.sync_table_nav_from_caret();
+        let Some((ts, row, col, _range)) = self.current_table_cell() else {
+            return;
+        };
+        if let Some((prow, pcol)) = self.table_neighbor(ts, row, col, false) {
+            if let Some(prange) = self.table_cell_raw(ts, prow, pcol) {
+                self.select_cell_content(ts, prow, pcol, prange);
+                cx.notify();
+            }
+        }
+    }
+
+    /// RET: move to the same column in the next row at the same
+    /// intra-cell offset (creating a new row below the last one).
+    /// From a whole-cell selection (after Tab) the offset is 0.
     pub fn table_ret(&mut self, cx: &mut Context<Self>) {
+        if self.source_mode {
+            return;
+        }
         self.sync_table_nav_from_caret();
-        let Some(nav) = self.table_nav.clone() else {
+        let Some((ts, row, col, range)) = self.current_table_cell() else {
             return;
         };
-        let Some(grid) = self.table_grid(nav.table_start) else {
-            return;
-        };
-        let data_rows: Vec<usize> = grid
-            .rows
-            .iter()
-            .filter(|r| !r.rule)
-            .map(|r| r.addr_row)
-            .collect();
-        let cur_idx = data_rows.iter().position(|r| *r == nav.row).unwrap_or(0);
-        if cur_idx + 1 < data_rows.len() {
-            self.table_move(1, 0, cx);
+        let (rs, re) = range;
+        let whole_cell_selected = rs != re && self.buffer.selection_range() == (rs, re);
+        let voff = if whole_cell_selected {
+            0
         } else {
-            // Create a new row below and move into it.
-            let empty: Vec<String> = vec![String::new(); grid.cols];
-            match orgpaper_core::table::insert_row(
-                &self.buffer.text,
-                &self.core_cfg,
-                nav.table_start,
-                Some(nav.row),
-                empty,
-            ) {
-                Ok(e) => {
-                    self.apply_edited(e, cx);
-                    self.table_nav = Some(TableNav {
-                        table_start: nav.table_start,
-                        row: nav.row + 1,
-                        col: nav.col,
-                        mode: TableMode::Nav,
-                    });
-                }
-                Err(_) => {}
+            self.caret_visible_offset(ts, row, col, range)
+        };
+        let rows = self.table_data_rows(ts);
+        let Some(idx) = rows.iter().position(|(r, _)| *r == row) else {
+            return;
+        };
+        let target_row = if idx + 1 < rows.len() {
+            rows[idx + 1].0
+        } else {
+            match self.append_table_row(ts, cx) {
+                Some(r) => r,
+                None => return,
+            }
+        };
+        if let Some(trange) = self.table_cell_raw(ts, target_row, col) {
+            if self.place_caret_in_cell(ts, target_row, col, trange, voff) {
+                cx.notify();
             }
         }
     }
 
+    /// Leave table tracking without touching the text (no align
+    /// pass): collapse a whole-cell selection if present and drop
+    /// the tracking record. Used by C-g/Abort and by clicks
+    /// outside the widget.
     pub fn table_exit(&mut self, cx: &mut Context<Self>) {
-        if let Some(nav) = &self.table_nav {
-            if nav.mode == TableMode::Edit {
-                // Commit: align the table.
-                if let Ok(e) = orgpaper_core::table::align_table(
-                    &self.buffer.text,
-                    &self.core_cfg,
-                    nav.table_start,
-                ) {
-                    self.apply_edited(e, cx);
-                }
-            }
+        if !self.source_mode {
+            let _ = self.deselect_cell_content();
         }
         self.table_nav = None;
         cx.notify();
@@ -3423,6 +3873,100 @@ impl EditorView {
                                     })
                                     .copied();
                                 if let Some((rs, re)) = raw_range {
+                                    // Clicking the currently active
+                                    // cell: it paints its RAW text
+                                    // (markers visible), so map the
+                                    // click through the raw range
+                                    // exactly like the paint does —
+                                    // mapping through the marker-free
+                                    // visible text would shift the
+                                    // caret by the marker widths.
+                                    {
+                                        let text = &self.buffer.text;
+                                        let s0 = text[..rs].rfind('|').map(|i| i + 1).unwrap_or(rs);
+                                        let e0 = text[re..]
+                                            .find('|')
+                                            .map(|i| re + i)
+                                            .unwrap_or(re);
+                                        let caret_now = self.buffer.cursor();
+                                        if caret_now >= s0 && caret_now <= e0 {
+                                            let mut ds = s0;
+                                            if ds < e0 && text.as_bytes()[ds] == b' ' {
+                                                ds += 1;
+                                            }
+                                            let mut de = e0;
+                                            if de > ds && text.as_bytes()[de - 1] == b' ' {
+                                                de -= 1;
+                                            }
+                                            if ds > de {
+                                                ds = de;
+                                            }
+                                            let raw_owned = text[ds..de].to_string();
+                                            let cap = tv.col_cap_chars(col);
+                                            let local_x =
+                                                (cx_rel - tv.col_x[col] - 8.0).max(0.0);
+                                            if UnicodeWidthStr::width(raw_owned.as_str()) > cap {
+                                                let ranges = wrap_cell_ranges(&raw_owned, cap);
+                                                let y_in_row = grid_row_y - acc;
+                                                let li = (((y_in_row - 7.0) / 19.0).floor()
+                                                    as i64)
+                                                    .clamp(
+                                                        0,
+                                                        ranges.len().saturating_sub(1) as i64,
+                                                    )
+                                                    as usize;
+                                                let (ls, le) = ranges[li];
+                                                let shaped = window.text_system().shape_line(
+                                                    SharedString::from(
+                                                        raw_owned[ls..le].to_string(),
+                                                    ),
+                                                    px(14.5),
+                                                    &[TextRun {
+                                                        len: le - ls,
+                                                        font: font(
+                                                            crate::theme::DOC_FONT,
+                                                            FontWeight::NORMAL,
+                                                        ),
+                                                        color: self.theme.ink,
+                                                        background_color: None,
+                                                        underline: None,
+                                                        strikethrough: None,
+                                                    }],
+                                                    None,
+                                                );
+                                                let local = shaped
+                                                    .closest_index_for_x(px(local_x))
+                                                    .min(le - ls);
+                                                return Some(crate::buffer::clamp_boundary(
+                                                    &self.buffer.text,
+                                                    ds + ls + local,
+                                                ));
+                                            }
+                                            let shaped = window.text_system().shape_line(
+                                                SharedString::from(raw_owned.clone()),
+                                                px(14.5),
+                                                &[TextRun {
+                                                    len: raw_owned.len(),
+                                                    font: font(
+                                                        crate::theme::DOC_FONT,
+                                                        FontWeight::NORMAL,
+                                                    ),
+                                                    color: self.theme.ink,
+                                                    background_color: None,
+                                                    underline: None,
+                                                    strikethrough: None,
+                                                }],
+                                                None,
+                                            );
+                                            let local = shaped
+                                                .closest_index_for_x(px(local_x))
+                                                .min(de - ds);
+                                            return Some(crate::buffer::clamp_boundary(
+                                                &self.buffer.text,
+                                                ds + local,
+                                            ));
+                                        }
+                                    }
                                     // Map through the visible text
                                     // (markup markers hidden, as
                                     // painted) and the visual line
@@ -3439,6 +3983,7 @@ impl EditorView {
                                         Some((rs, re)),
                                         &cell_text,
                                         &tv.markups,
+                                        &tv.links,
                                     );
                                     let visible: String =
                                         segs.iter().map(|s| s.text.as_str()).collect();
@@ -3574,6 +4119,44 @@ impl EditorView {
         None
     }
 
+    /// Count consecutive clicks at the same offset (450ms window,
+    /// capped at 3) and remember this click for the next one.
+    fn register_click(&mut self, off: usize) -> u8 {
+        let now = Instant::now();
+        let clicks = match self.last_click {
+            Some((t, last_off, count))
+                if now.duration_since(t) < Duration::from_millis(450) && last_off == off =>
+            {
+                (count + 1).min(3)
+            }
+            _ => 1,
+        };
+        self.last_click = Some((now, off, clicks));
+        clicks
+    }
+
+    /// Source range of the click-drag unit (word / logical line /
+    /// table cell) containing `off`. For `Cell`, falls back to the
+    /// logical line when the offset is not inside any cell.
+    fn click_unit_range(&self, unit: ClickDragUnit, off: usize) -> (usize, usize) {
+        match unit {
+            ClickDragUnit::Word => word_range_at(&self.buffer.text, off),
+            ClickDragUnit::Line => line_range_at(&self.buffer.text, off),
+            ClickDragUnit::Cell => {
+                if let Some(cache) = self.last_layout.as_ref() {
+                    // Cells are disjoint and roughly ordered; pick
+                    // the one containing the offset.
+                    for c in &cache.cells {
+                        if off >= c.cell_src_start && off <= c.cell_src_end {
+                            return (c.cell_src_start, c.cell_src_end);
+                        }
+                    }
+                }
+                line_range_at(&self.buffer.text, off)
+            }
+        }
+    }
+
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
@@ -3589,39 +4172,68 @@ impl EditorView {
             return;
         }
         // Table outer-edge / separator hover zones act on click.
-        if let Some((ts, hover)) = self.table_hover_at(ev.position) {
+        // (None of the table widget mouse paths run in source mode:
+        // clicks there land in the raw text, like any other line.)
+        let hover_hit = if self.source_mode {
+            None
+        } else {
+            self.table_hover_at(ev.position)
+        };
+        if let Some((ts, hover)) = hover_hit {
             self.table_edge_action(ts, hover, cx);
             return;
         }
-        if let Some(cell) = self.cell_at(ev.position) {
-            // Single click enters the cell (Word-like): select + edit
-            // with the caret at the click position. Dragging then
-            // extends the selection (also out of the table); Shift+
+        let cell_hit = if self.source_mode {
+            None
+        } else {
+            self.cell_at(ev.position)
+        };
+        if let Some(cell) = cell_hit {
+            // Click in a cell (Word-like): single click places the
+            // caret, double click selects the word, triple click
+            // selects the cell content; holding and dragging then
+            // extends by that unit (also out of the cell). Shift+
             // click extends from the existing anchor.
             self.table_nav = Some(TableNav {
                 table_start: cell.table_start,
                 row: cell.addr_row,
                 col: cell.col,
-                mode: TableMode::Edit,
             });
             if let Some(off) = self.offset_for_point(ev.position, window) {
                 if ev.modifiers.shift {
                     self.buffer.head = off;
+                    self.click_drag = None;
                 } else {
-                    self.buffer.collapse(off);
+                    match self.register_click(off) {
+                        2 => {
+                            let (ws, we) = word_range_at(&self.buffer.text, off);
+                            self.buffer.anchor = ws;
+                            self.buffer.head = we;
+                            self.click_drag = Some((ClickDragUnit::Word, ws, we));
+                        }
+                        3 => {
+                            let (cs, ce) = (cell.cell_src_start, cell.cell_src_end);
+                            self.buffer.anchor = cs;
+                            self.buffer.head = ce;
+                            self.click_drag = Some((ClickDragUnit::Cell, cs, ce));
+                        }
+                        _ => {
+                            self.buffer.collapse(off);
+                            self.click_drag = None;
+                        }
+                    }
                 }
                 self.selecting = true;
-                self.last_click = None;
             }
             cx.notify();
             return;
         }
         // Clicking just below a table that ends the buffer creates
         // the line after the table and puts the caret there.
-        if self.table_below_click(ev.position, cx) {
+        if !self.source_mode && self.table_below_click(ev.position, cx) {
             return;
         }
-        if self.table_nav.as_ref().map(|n| n.mode) == Some(TableMode::Edit) {
+        if !self.source_mode && self.table_nav.is_some() {
             self.table_exit(cx);
         }
         self.table_nav = None;
@@ -3629,31 +4241,26 @@ impl EditorView {
             return;
         };
         if !ev.modifiers.shift {
-            let now = Instant::now();
-            let clicks = match self.last_click {
-                Some((t, last_off, count))
-                    if now.duration_since(t) < Duration::from_millis(450) && last_off == off =>
-                {
-                    (count + 1).min(3)
+            match self.register_click(off) {
+                2 => {
+                    let (ws, we) = word_range_at(&self.buffer.text, off);
+                    self.buffer.anchor = ws;
+                    self.buffer.head = we;
+                    self.click_drag = Some((ClickDragUnit::Word, ws, we));
+                    self.selecting = true;
+                    cx.notify();
+                    return;
                 }
-                _ => 1,
-            };
-            self.last_click = Some((now, off, clicks));
-            if clicks == 2 {
-                let (ws, we) = word_range_at(&self.buffer.text, off);
-                self.buffer.anchor = ws;
-                self.buffer.head = we;
-                self.selecting = false;
-                cx.notify();
-                return;
-            }
-            if clicks == 3 {
-                let (ls, le) = line_range_at(&self.buffer.text, off);
-                self.buffer.anchor = ls;
-                self.buffer.head = le;
-                self.selecting = false;
-                cx.notify();
-                return;
+                3 => {
+                    let (ls, le) = line_range_at(&self.buffer.text, off);
+                    self.buffer.anchor = ls;
+                    self.buffer.head = le;
+                    self.click_drag = Some((ClickDragUnit::Line, ls, le));
+                    self.selecting = true;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
             }
         }
         if ev.modifiers.shift {
@@ -3661,6 +4268,7 @@ impl EditorView {
         } else {
             self.buffer.collapse(off);
         }
+        self.click_drag = None;
         self.selecting = true;
         cx.notify();
     }
@@ -3676,13 +4284,28 @@ impl EditorView {
             return;
         }
         if let Some(off) = self.offset_for_point(ev.position, window) {
-            self.buffer.head = off;
+            if let Some((unit, a0, a1)) = self.click_drag {
+                // Double/triple-click held down: extend the
+                // selection by whole units (words/lines/cells)
+                // from the originally selected unit.
+                let (us, ue) = self.click_unit_range(unit, off);
+                if off < a0 {
+                    self.buffer.anchor = a1;
+                    self.buffer.head = us;
+                } else {
+                    self.buffer.anchor = a0;
+                    self.buffer.head = ue;
+                }
+            } else {
+                self.buffer.head = off;
+            }
             cx.notify();
         }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
         self.selecting = false;
+        self.click_drag = None;
         cx.notify();
     }
 
@@ -3943,7 +4566,6 @@ impl EditorView {
             table_start,
             row,
             col,
-            mode: TableMode::Edit,
         });
         cx.notify();
     }
@@ -4063,63 +4685,7 @@ impl EditorView {
         forward: bool,
     ) -> Option<(usize, usize)> {
         let rows = self.table_data_rows(table_start);
-        let idx = rows.iter().position(|(r, _)| *r == row)?;
-        let cols = rows[idx].1;
-        if forward {
-            if col + 1 < cols {
-                Some((row, col + 1))
-            } else {
-                rows.get(idx + 1).map(|(r, _)| (*r, 0))
-            }
-        } else if col > 0 {
-            Some((row, col - 1))
-        } else {
-            rows.get(idx.wrapping_sub(1))
-                .filter(|_| idx > 0)
-                .map(|(r, c)| (*r, c.saturating_sub(1)))
-        }
-    }
-
-    /// Obsidian-style: typing while a cell is merely selected (Nav)
-    /// replaces the cell's contents and enters editing.
-    fn typing_in_nav_replaces_cell(&mut self, new_text: &str) -> bool {
-        let Some(nav) = self.table_nav.clone() else {
-            return false;
-        };
-        if nav.mode != TableMode::Nav || new_text.is_empty() || new_text == "\n" {
-            return false;
-        }
-        let Some((rs, re)) = self.table_cell_raw(nav.table_start, nav.row, nav.col) else {
-            return false;
-        };
-        self.buffer.replace_range(rs, re, new_text, Group::New);
-        self.table_nav = Some(TableNav {
-            mode: TableMode::Edit,
-            ..nav
-        });
-        true
-    }
-
-    /// Shift+Tab: previous cell (wrapping to the previous row).
-    pub fn table_tab_prev(&mut self, cx: &mut Context<Self>) {
-        self.sync_table_nav_from_caret();
-        let Some(nav) = self.table_nav.clone() else {
-            return;
-        };
-        let Some((prow, pcol)) = self.table_neighbor(nav.table_start, nav.row, nav.col, false)
-        else {
-            return;
-        };
-        self.table_nav = Some(TableNav {
-            table_start: nav.table_start,
-            row: prow,
-            col: pcol,
-            mode: TableMode::Edit,
-        });
-        if let Some((rs, _)) = self.table_cell_raw(nav.table_start, prow, pcol) {
-            self.buffer.collapse(rs);
-        }
-        cx.notify();
+        neighbor_in_rows(&rows, row, col, forward)
     }
 
     pub fn table_at_caret(&mut self) -> Option<(usize, usize)> {
@@ -4613,6 +5179,10 @@ impl EditorView {
             Some(doc) => table_markup_spans(doc, &self.buffer.text),
             None => Vec::new(),
         };
+        let links: Vec<LinkSpan> = match self.document.as_ref() {
+            Some(doc) => table_link_spans(doc, &self.buffer.text),
+            None => Vec::new(),
+        };
         // Column cookies from the first separator (rule) row.
         let mut cookies = vec![ColCookie::default(); cols];
         if let Some(rule) = grid.rows.iter().find(|r| r.rule) {
@@ -4692,7 +5262,8 @@ impl EditorView {
                         .and_then(|v| v.as_ref())
                         .and_then(|r| r.get(c))
                         .copied();
-                    let visible = cell_visible_text(&self.buffer.text, range, cell, &markups);
+                    let visible =
+                        cell_visible_text(&self.buffer.text, range, cell, &markups, &links);
                     w = w.max(UnicodeWidthStr::width(visible.as_str()) as f32);
                 }
             }
@@ -4758,8 +5329,13 @@ impl EditorView {
                                 .and_then(|v| v.as_ref())
                                 .and_then(|r| r.get(ci))
                                 .copied();
-                            let visible =
-                                cell_visible_text(&self.buffer.text, range, cell, &markups);
+                            let visible = cell_visible_text(
+                                &self.buffer.text,
+                                range,
+                                cell,
+                                &markups,
+                                &links,
+                            );
                             lines = lines.max(wrap_cell_text(&visible, cap).len());
                         }
                     }
@@ -4776,6 +5352,7 @@ impl EditorView {
             aligns,
             row_heights,
             markups,
+            links,
             header_addr,
         }))
     }
@@ -5454,11 +6031,7 @@ fn build_layout(
         .min(PAGE_MAX_WIDTH)
         .max(120.0);
     let content_x = (bw - content_w - gutter_w) / 2.0 + gutter_w;
-    let caret_in_table = view
-        .table_nav
-        .as_ref()
-        .map(|n| n.mode == TableMode::Edit)
-        .unwrap_or(false);
+    let caret_in_table = view.table_nav.is_some();
 
     let mut entries: Vec<LayoutEntry> = Vec::new();
     let mut y_tops: Vec<f32> = Vec::new();
@@ -6438,6 +7011,14 @@ fn paint_table(
                     if ds > de {
                         ds = de;
                     }
+                    // Whitespace-only (empty aligned) cell: display
+                    // nothing instead of every padding space, so
+                    // the caret sits at the cell start — painting
+                    // the spaces pushed it past the cell border
+                    // into the neighbouring column.
+                    if text[ds..de].trim().is_empty() {
+                        de = ds;
+                    }
                     (ds, de)
                 })
             } else {
@@ -6496,7 +7077,6 @@ fn paint_table(
                         caret_in_any_cell = true;
                         let raw = &view.buffer.text[rs..re];
                         let ranges = wrap_cell_ranges(raw, nw);
-                        let nav_mode = nav_here.map(|n| n.mode);
                         let (sa, sb) = view.buffer.selection_range();
                         for (li, (ls, le)) in ranges.iter().enumerate() {
                             let seg_text = &raw[*ls..*le];
@@ -6540,11 +7120,18 @@ fn paint_table(
                                 window,
                                 cx,
                             );
-                            if nav_mode != Some(TableMode::Nav) && caret_rect.is_none() {
+                            if caret_rect.is_none() {
+                                // The caret at (or in the trimmed
+                                // whitespace gap just past) a visual
+                                // line's end belongs to that line:
+                                // paint it at the line's end width
+                                // instead of dropping it between
+                                // lines (invisible caret).
                                 let local = caret.saturating_sub(rs);
-                                let last = li + 1 == ranges.len();
-                                if local >= *ls && (local < *le || (last && local <= *le)) {
-                                    let cxpos = f32::from(seg_line.x_for_index(local - ls));
+                                if visual_line_index(&ranges, local) == li {
+                                    let cxpos = f32::from(
+                                        seg_line.x_for_index(local.min(*le).saturating_sub(*ls)),
+                                    );
                                     caret_rect = Some(Bounds::new(
                                         point(origin.x + px(cx0 + 8.0 + cxpos), ly),
                                         size(px(2.0), px(16.0)),
@@ -6564,8 +7151,7 @@ fn paint_table(
             }
             if is_active {
                 caret_in_any_cell = true;
-                // Text selection overlay only in the highlighted cell
-                // (in Nav mode the caret may still sit in the old cell).
+                // Text selection overlay only in the highlighted cell.
                 if selected {
                     if let Some((rs, re)) = raw_range {
                         let (sa, sb) = view.buffer.selection_range();
@@ -6586,10 +7172,8 @@ fn paint_table(
                         }
                     }
                 }
-                // Caret rect (painted by paint_layout): suppressed in
-                // Nav mode where the cell selection is the focus cue.
-                let nav_mode = nav_here.map(|n| n.mode);
-                if nav_mode != Some(TableMode::Nav) && caret_rect.is_none() {
+                // Caret rect (painted by paint_layout).
+                if caret_rect.is_none() {
                     if let Some((rs, re)) = raw_range {
                         let local = caret.saturating_sub(rs).min(re - rs);
                         let cxpos = f32::from(line.x_for_index(local));
@@ -6617,6 +7201,7 @@ fn paint_table(
                             raw_range,
                             &display_text,
                             &tv.markups,
+                            &tv.links,
                         );
                         if UnicodeWidthStr::width(visible.as_str()) > cap {
                             let wrapped = wrap_cell_text(&visible, cap);
@@ -6699,6 +7284,7 @@ fn paint_table(
                     raw_range,
                     &display_text,
                     &tv.markups,
+                    &tv.links,
                 );
                 let visible: String = segs.iter().map(|s| s.text.as_str()).collect();
                 let ranges = wrap_cell_ranges(&visible, cap);
@@ -7017,12 +7603,6 @@ impl EntityInputHandler for EditorView {
         self.last_was_kill = false;
         self.yank_span = None;
         self.mark_mode = false;
-        if range.is_none() && self.typing_in_nav_replaces_cell(new_text) {
-            self.marked_range = None;
-            window.notify_text_input_changed(&self.focus_handle);
-            self.after_text_change(cx);
-            return;
-        }
         let (start, end) = match range {
             Some(r) => (
                 offset_from_utf16(&self.buffer.text.clone(), r.start),
@@ -7040,8 +7620,8 @@ impl EntityInputHandler for EditorView {
         self.buffer.replace_range(start, end, new_text, group);
         self.marked_range = None;
         // Keep table_nav: typing inside a cell must not drop the
-        // widget's Edit state (Tab/ret/exit rely on it; leaving the
-        // table clears it via clear_stale_table_nav).
+        // widget tracking (Tab/RET rely on it; leaving the table
+        // clears it via clear_stale_table_nav).
         window.notify_text_input_changed(&self.focus_handle);
         self.after_text_change(cx);
     }
@@ -7057,12 +7637,6 @@ impl EntityInputHandler for EditorView {
         self.last_was_kill = false;
         self.yank_span = None;
         self.mark_mode = false;
-        if range.is_none() && self.typing_in_nav_replaces_cell(new_text) {
-            self.marked_range = None;
-            window.notify_text_input_changed(&self.focus_handle);
-            self.after_text_change(cx);
-            return;
-        }
         let (start, end) = match range {
             Some(r) => {
                 let t = self.buffer.text.clone();
@@ -7411,10 +7985,11 @@ mod tests {
         let src = "| *bold* and /it/ <50> |\n|---+---|\n| a | b |\n";
         let doc = orgcst::parse_with(src, &cfg.parse_config());
         let markups = table_markup_spans(&doc, src);
+        let links = table_link_spans(&doc, src);
         let cell = "*bold* and /it/ <50>";
         let rs = src.find(cell).unwrap();
         let (segs, tokens) =
-            cell_styled_segments(src, Some((rs, rs + cell.len())), cell, &markups);
+            cell_styled_segments(src, Some((rs, rs + cell.len())), cell, &markups, &links);
         let visible: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(visible, "bold and it ", "markups={markups:?} segs={segs:?}");
         assert!(
@@ -7432,5 +8007,76 @@ mod tests {
         assert_eq!(cell_visible_to_src(&segs, 0), rs + 1);
         let it_src = src.find("/it/").unwrap() + 1;
         assert_eq!(cell_visible_to_src(&segs, 9), it_src);
+        // And back: source offsets inside markers map to the
+        // visible end of the preceding segment.
+        assert_eq!(src_to_cell_visible(&segs, rs + 1), 0);
+        assert_eq!(src_to_cell_visible(&segs, rs + 5), 4);
+        assert_eq!(src_to_cell_visible(&segs, it_src), 9);
+    }
+
+    #[test]
+    fn cell_segments_render_link_description_and_code() {
+        let cfg = CoreConfig::default();
+        let src = "| [[file:x.org][desc]] | ~code~ |\n|---+---|\n| a | b |\n";
+        let doc = orgcst::parse_with(src, &cfg.parse_config());
+        let markups = table_markup_spans(&doc, src);
+        let links = table_link_spans(&doc, src);
+        // Link cell: only the description shows, styled as link text.
+        let cell = "[[file:x.org][desc]]";
+        let rs = src.find(cell).unwrap();
+        let (segs, _) =
+            cell_styled_segments(src, Some((rs, rs + cell.len())), cell, &markups, &links);
+        let visible: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(visible, "desc", "links={links:?} segs={segs:?}");
+        assert!(
+            segs.iter()
+                .any(|s| s.style == RunStyle::LinkText && s.text == "desc"),
+            "{segs:?}"
+        );
+        assert_eq!(cell_visible_to_src(&segs, 0), src.find("desc").unwrap());
+        // Code cell: markers hidden, code style kept.
+        let cell = "~code~";
+        let rs = src.find(cell).unwrap();
+        let (segs, _) =
+            cell_styled_segments(src, Some((rs, rs + cell.len())), cell, &markups, &links);
+        let visible: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(visible, "code", "segs={segs:?}");
+        assert!(
+            segs.iter()
+                .any(|s| s.style == RunStyle::Code && s.text == "code"),
+            "{segs:?}"
+        );
+    }
+
+    #[test]
+    fn neighbor_walks_reading_order() {
+        // (addr_row, cols) with a rule row at 1.
+        let rows = [(0, 2), (2, 2), (3, 3)];
+        assert_eq!(neighbor_in_rows(&rows, 0, 0, true), Some((0, 1)));
+        assert_eq!(neighbor_in_rows(&rows, 0, 1, true), Some((2, 0)));
+        assert_eq!(neighbor_in_rows(&rows, 3, 2, true), None); // last cell
+        assert_eq!(neighbor_in_rows(&rows, 2, 0, false), Some((0, 1)));
+        assert_eq!(neighbor_in_rows(&rows, 3, 0, false), Some((2, 1)));
+        assert_eq!(neighbor_in_rows(&rows, 0, 0, false), None); // first cell
+        assert_eq!(neighbor_in_rows(&rows, 9, 0, true), None); // unknown row
+    }
+
+    #[test]
+    fn vertical_target_moves_by_visual_line() {
+        // Wrapped cell: "alpha beta" / "gamma delta" / "epsilon".
+        let text = "alpha beta gamma delta epsilon";
+        let ranges = wrap_cell_ranges(text, 12);
+        assert_eq!(ranges, vec![(0, 10), (11, 22), (23, 30)]);
+        // Down from line 1 keeps the intra-line offset.
+        assert_eq!(vertical_visual_target(&ranges, 3, 1), Some(14));
+        assert_eq!(vertical_visual_target(&ranges, 8, 1), Some(19));
+        // Down from the last line leaves the cell.
+        assert_eq!(vertical_visual_target(&ranges, 25, 1), None);
+        // Up from line 2, and off the top.
+        assert_eq!(vertical_visual_target(&ranges, 13, -1), Some(2));
+        assert_eq!(vertical_visual_target(&ranges, 2, -1), None);
+        // Caret in the whitespace gap belongs to the line above it.
+        assert_eq!(visual_line_index(&ranges, 10), 0);
+        assert_eq!(visual_line_index(&ranges, 16), 1);
     }
 }
