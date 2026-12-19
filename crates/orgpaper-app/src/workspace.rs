@@ -2352,6 +2352,17 @@ impl WorkspaceView {
             }
             None => None,
         };
+        // `::/…/` matching is literal substring in v1; say so when
+        // the pattern smells like a regexp instead of silently
+        // searching for the literal text.
+        if let Some(SearchOption::Regexp(pat)) = search {
+            if orgpaper_core::link::regexp_looks_like_regexp(pat) {
+                self.set_status(
+                    "Regexp search is literal-substring only in v1 (regexp unsupported)",
+                    cx,
+                );
+            }
+        }
         if let Some(off) = target {
             self.focused_editor().update(cx, |e, ecx| {
                 e.buffer.collapse(off);
@@ -5954,9 +5965,35 @@ impl WorkspaceView {
     }
 
     /// org-open-at-point: follow the Org link at the caret.
-    fn open_link_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_link_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_link_at_caret_inner(Some(window), cx);
+    }
+
+    /// Deferred variant for ctrl+click from the editor: GPUI defer
+    /// callbacks have no `Window`, so editor refocusing is skipped
+    /// (the mouse-down already focused the editor).
+    pub(crate) fn open_link_at_caret_no_window(&mut self, cx: &mut Context<Self>) {
+        self.open_link_at_caret_inner(None, cx);
+    }
+
+    fn open_link_at_caret_inner(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let ed = self.focused_editor();
-        let Some((_, _, raw)) = ed.update(cx, |e, _| e.link_at_caret()) else {
+        let Some(link_ctx) = ed.update(cx, |e, _| e.link_context_at_caret()) else {
+            // Caret on a footnote reference/definition jumps between them.
+            if let Some(target) = ed.update(cx, |e, _| e.footnote_target_at_caret()) {
+                ed.update(cx, |e, ecx| {
+                    e.buffer.collapse(target.min(e.buffer.text.len()));
+                    ecx.notify();
+                });
+                if let Some(w) = window.as_deref_mut() {
+                    self.focus_editor_view(w, cx);
+                }
+                return;
+            }
             self.set_status("No link at point", cx);
             return;
         };
@@ -5966,13 +6003,19 @@ impl WorkspaceView {
             .path
             .clone()
             .unwrap_or_else(|| PathBuf::from("scratch.org"));
-        match self.service.resolve_link(&source, &raw) {
+        match self.service.resolve_classified_with_abbrevs(
+            &source,
+            &link_ctx.classified,
+            &link_ctx.abbrevs,
+        ) {
             orgpaper_core::link::Resolution::File { path, search } => {
                 if path.is_dir() {
                     self.show_dir_in_files(&path, cx);
                 } else if is_org_path(&path) {
                     self.open_file_replace(&path, search, cx);
-                    self.focus_editor_view(window, cx);
+                    if let Some(w) = window.as_deref_mut() {
+                        self.focus_editor_view(w, cx);
+                    }
                 } else if let Err(e) = self.service.open_external(&path) {
                     self.set_status(e, cx);
                 }
@@ -5991,7 +6034,9 @@ impl WorkspaceView {
                         e.buffer.collapse(start.min(e.buffer.text.len()));
                         ecx.notify();
                     });
-                    self.focus_editor_view(window, cx);
+                    if let Some(w) = window.as_deref_mut() {
+                        self.focus_editor_view(w, cx);
+                    }
                 }
                 None => self.set_status(format!("No entry with ID {id}"), cx),
             },
@@ -6004,16 +6049,85 @@ impl WorkspaceView {
                             e.buffer.collapse(off);
                             ecx.notify();
                         });
-                        self.focus_editor_view(window, cx);
+                        if let Some(w) = window.as_deref_mut() {
+                            self.focus_editor_view(w, cx);
+                        }
                     }
-                    None => self.set_status(format!("No heading {heading:?}"), cx),
+                    None => {
+                        // Emacs also searches the agenda files; fall
+                        // back to the index with an exact normalized
+                        // title match (unsaved buffers invisible, same
+                        // limitation as `id:` links).
+                        let want =
+                            orgpaper_core::link::normalize_title(heading.trim_start_matches('*'));
+                        let mut hits: Vec<_> = self
+                            .service
+                            .search_entries(&heading)
+                            .into_iter()
+                            .filter(|e| {
+                                !e.commented
+                                    && orgpaper_core::link::normalize_title(&e.title) == want
+                            })
+                            .collect();
+                        if hits.is_empty() {
+                            self.set_status(format!("No heading {heading:?}"), cx);
+                        } else {
+                            let first = hits.remove(0);
+                            let ambiguous = !hits.is_empty();
+                            self.open_file(&first.file, None, cx);
+                            let ed2 = self.focused_editor();
+                            let start = first.start;
+                            ed2.update(cx, |e, ecx| {
+                                e.buffer.collapse(start.min(e.buffer.text.len()));
+                                ecx.notify();
+                            });
+                            if let Some(w) = window.as_deref_mut() {
+                                self.focus_editor_view(w, cx);
+                            }
+                            if ambiguous {
+                                self.set_status(
+                                    "Multiple headings with that title; opened the first",
+                                    cx,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             orgpaper_core::link::Resolution::CustomId(id) => {
-                self.set_status(format!("Custom ID link not resolved: {id}"), cx)
+                let text = ed.read(cx).buffer.text.clone();
+                let doc = orgcst::parse_with(&text, &self.service.config().core.parse_config());
+                match orgpaper_core::link::find_custom_id(&doc, &id) {
+                    Some(off) => {
+                        ed.update(cx, |e, ecx| {
+                            e.buffer.collapse(off);
+                            ecx.notify();
+                        });
+                        if let Some(w) = window.as_deref_mut() {
+                            self.focus_editor_view(w, cx);
+                        }
+                    }
+                    None => self.set_status(format!("No heading with CUSTOM_ID {id}"), cx),
+                }
             }
             orgpaper_core::link::Resolution::Coderef(label) => {
-                self.set_status(format!("Coderef not resolved: ({label})"), cx)
+                let text = ed.read(cx).buffer.text.clone();
+                let doc = orgcst::parse_with(&text, &self.service.config().core.parse_config());
+                match orgpaper_core::link::find_by_search(
+                    &doc,
+                    &orgpaper_core::link::SearchOption::Coderef(label.clone()),
+                ) {
+                    Some(off) => {
+                        ed.update(cx, |e, ecx| {
+                            e.buffer.collapse(off);
+                            ecx.notify();
+                        });
+                        if let Some(w) = window.as_deref_mut() {
+                            self.focus_editor_view(w, cx);
+                        }
+                    }
+                    None => self.set_status(format!("Coderef not resolved: ({label})"), cx),
+                }
             }
             orgpaper_core::link::Resolution::Unsupported(msg) => self.set_status(msg, cx),
         }
@@ -6022,7 +6136,7 @@ impl WorkspaceView {
     /// Copy the address of the link at the caret to the clipboard.
     fn copy_link_at_caret(&mut self, cx: &mut Context<Self>) {
         let ed = self.focused_editor();
-        let Some((_, _, raw)) = ed.update(cx, |e, _| e.link_at_caret()) else {
+        let Some(link_ctx) = ed.update(cx, |e, _| e.link_context_at_caret()) else {
             self.set_status("No link at point", cx);
             return;
         };
@@ -6032,7 +6146,12 @@ impl WorkspaceView {
             .path
             .clone()
             .unwrap_or_else(|| PathBuf::from("scratch.org"));
-        let addr = match self.service.resolve_link(&source, &raw) {
+        let raw = link_ctx.raw_target.clone();
+        let addr = match self.service.resolve_classified_with_abbrevs(
+            &source,
+            &link_ctx.classified,
+            &link_ctx.abbrevs,
+        ) {
             orgpaper_core::link::Resolution::File { path, .. } => path.display().to_string(),
             orgpaper_core::link::Resolution::External(url) => url,
             orgpaper_core::link::Resolution::Id(id) => format!("id:{id}"),

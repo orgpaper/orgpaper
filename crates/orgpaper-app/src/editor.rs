@@ -21,10 +21,10 @@ use gpui::{
     Point, Render, ScrollDelta, ScrollEvent, SharedString, Style, Styled, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, div, fill, point, px, size,
 };
-use orgcst::{AstNode as OrgAstNode, Document, MarkupKind, Object};
+use orgcst::{AstNode as OrgAstNode, Document, HasParts as _, MarkupKind, Object};
+use orgpaper_core::model::Priority;
 use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::Date;
-use orgpaper_core::model::Priority;
 use orgpaper_core::spell::Misspelling;
 use orgpaper_service::OrgService;
 use unicode_width::UnicodeWidthStr;
@@ -1237,6 +1237,10 @@ pub struct EditorView {
     pub table_nav: Option<TableNav>,
     /// (table_start, zone) currently hovered for insert affordances.
     hover_table: Option<(usize, TableHover)>,
+    /// Ctrl is held and the pointer is over a link/footnote/widget:
+    /// render shows the pointing-hand cursor (browser-style
+    /// ctrl+click affordance; plain click still places the caret).
+    hover_pointer: bool,
     core_cfg: CoreConfig,
     pub source_mode: bool,
     last_deco_source: Option<bool>,
@@ -1297,6 +1301,7 @@ impl EditorView {
             folds_seeded: false,
             table_nav: None,
             hover_table: None,
+            hover_pointer: false,
             core_cfg: CoreConfig::default(),
             source_mode: false,
             last_deco_source: None,
@@ -2024,6 +2029,13 @@ impl EditorView {
             }
             return;
         }
+        if let WidgetKind::FootnoteJump { target } = widget {
+            let t = (*target).min(self.buffer.text.len());
+            let t = crate::buffer::clamp_boundary(&self.buffer.text, t);
+            self.buffer.collapse(t);
+            cx.notify();
+            return;
+        }
         let path = self
             .buffer
             .path
@@ -2158,21 +2170,93 @@ impl EditorView {
 
     /// Org link range + raw target at the caret, if any.
     /// Returns (start, end, target-as-written before any description).
+    /// The target comes from the link node's own `raw_link()`, so
+    /// angle links lose their `<>` and bracket escapes are honored —
+    /// slicing the raw text here used to misclassify `<https://…>`
+    /// as a fuzzy heading.
     pub fn link_at_caret(&mut self) -> Option<(usize, usize, String)> {
+        let caret = self.buffer.cursor();
+        self.link_at_offset(caret)
+    }
+
+    /// Like [`Self::link_at_caret`] but for an arbitrary offset
+    /// (ctrl+click hit-testing).
+    pub fn link_at_offset(&mut self, offset: usize) -> Option<(usize, usize, String)> {
+        self.ensure_decorations();
+        let doc = self.document.as_ref()?;
+        for link in doc.links() {
+            let r = link.range();
+            let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
+            if offset >= s && offset <= e && e <= self.buffer.text.len() {
+                return Some((s, e, link.raw_link()));
+            }
+        }
+        None
+    }
+
+    /// Full link context at the caret: shape-aware classification,
+    /// description text, and the document's `#+LINK:` abbreviations —
+    /// everything follow-time resolution and capture need.
+    pub fn link_context_at_caret(&mut self) -> Option<LinkContext> {
         self.ensure_decorations();
         let doc = self.document.as_ref()?;
         let caret = self.buffer.cursor();
         for link in doc.links() {
             let r = link.range();
             let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
-            if caret >= s && caret <= e && e <= self.buffer.text.len() {
-                let raw = &self.buffer.text[s..e];
-                let inner = raw
-                    .strip_prefix("[[")
-                    .and_then(|r| r.strip_suffix("]]"))
-                    .unwrap_or(raw);
-                let target = inner.split("][").next().unwrap_or(inner).to_string();
-                return Some((s, e, target));
+            if caret >= s && caret <= e {
+                let description = link.description().map(|d| doc.slice(d.range()).to_string());
+                return Some(LinkContext {
+                    start: s,
+                    end: e,
+                    raw_target: link.raw_link(),
+                    description,
+                    classified: link.classified(),
+                    abbrevs: doc
+                        .link_abbrevs()
+                        .map(|a| (a.key().to_string(), a.template().to_string()))
+                        .collect(),
+                });
+            }
+        }
+        None
+    }
+
+    /// Footnote jump target at the caret: a named reference jumps to
+    /// its definition; on a definition label, to its first reference.
+    pub fn footnote_target_at_caret(&mut self) -> Option<usize> {
+        let caret = self.buffer.cursor();
+        self.footnote_target_at_offset(caret)
+    }
+
+    pub fn footnote_target_at_offset(&mut self, offset: usize) -> Option<usize> {
+        self.ensure_decorations();
+        let doc = self.document.as_ref()?;
+        for r in doc.footnote_references() {
+            if r.shape() != orgcst::FootnoteShape::Named {
+                continue;
+            }
+            let rr = r.range();
+            let (s, e) = (u32::from(rr.start()) as usize, u32::from(rr.end()) as usize);
+            if offset >= s && offset <= e {
+                let label = r.label().map(|lr| doc.slice(lr).to_string())?;
+                let foot = doc.footnote(&label);
+                let def = foot.definition()?;
+                let dr = def.range();
+                return Some(u32::from(dr.start()) as usize);
+            }
+        }
+        for d in doc.footnote_definitions() {
+            let dr = d.range();
+            let (s, e) = (u32::from(dr.start()) as usize, u32::from(dr.end()) as usize);
+            if offset >= s && offset <= e {
+                let label = d
+                    .part_content_range(orgcst::FootnotePart::Label)
+                    .map(|lr| doc.slice(lr).to_string())?;
+                let foot = doc.footnote(&label);
+                let first = foot.references().first()?;
+                let rr = first.range();
+                return Some(u32::from(rr.start()) as usize);
             }
         }
         None
@@ -3780,6 +3864,15 @@ impl EditorView {
     /// the list (bullet removed). Starting the next item is Alt+RET
     /// ([`Self::insert_next_list_item`]); Shift+RET is a plain newline.
     fn newline_impl(&mut self, cx: &mut Context<Self>) {
+        // RET on a footnote reference jumps to its definition (and
+        // on a definition label back to the first reference), like
+        // clicking it. Everywhere else RET keeps its editing meaning.
+        if let Some(t) = self.footnote_target_at_caret() {
+            let t = crate::buffer::clamp_boundary(&self.buffer.text, t.min(self.buffer.text.len()));
+            self.buffer.collapse(t);
+            cx.notify();
+            return;
+        }
         let caret = self.buffer.cursor();
         let text = self.buffer.text.clone();
         let direct = list_item_at(&text, caret);
@@ -4499,6 +4592,7 @@ impl EditorView {
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.hover_pointer = false;
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
         if !ev.modifiers.shift {
@@ -4511,6 +4605,27 @@ impl EditorView {
         if let Some(widget) = self.widget_at(ev.position) {
             self.widget_action(&widget, ev.modifiers.shift, cx);
             return;
+        }
+        // Ctrl+click follows links (browser-style): plain click
+        // still just places the caret and reveals the raw path.
+        // Footnote widgets above already jump on any click. Caret
+        // is collapsed onto the link first, then the workspace
+        // opens it deferred (we are inside our own update).
+        if ev.modifiers.control && !self.source_mode {
+            if let Some(off) = self.offset_for_point(ev.position, window) {
+                if self.link_at_offset(off).is_some() {
+                    self.buffer.collapse(off);
+                    if let Some(target) = self.context_menu_target.clone() {
+                        cx.defer(move |cx| {
+                            let _ = target.update(cx, |ws, cx| {
+                                ws.open_link_at_caret_no_window(cx);
+                            });
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
         }
         // Table outer-edge / separator hover zones act on click.
         // (None of the table widget mouse paths run in source mode:
@@ -4620,6 +4735,21 @@ impl EditorView {
             let hover = self.table_hover_at(ev.position);
             if hover != self.hover_table {
                 self.hover_table = hover;
+                cx.notify();
+            }
+            // Pointing-hand cursor while Ctrl is held over a
+            // clickable (link / footnote / widget).
+            let ptr = ev.modifiers.control
+                && !self.source_mode
+                && (self.widget_at(ev.position).is_some()
+                    || self
+                        .offset_for_point(ev.position, window)
+                        .is_some_and(|off| {
+                            self.link_at_offset(off).is_some()
+                                || self.footnote_target_at_offset(off).is_some()
+                        }));
+            if ptr != self.hover_pointer {
+                self.hover_pointer = ptr;
                 cx.notify();
             }
             return;
@@ -6091,6 +6221,21 @@ fn src_to_disp(t: &TextVisual, offset: usize) -> usize {
     }
     let frac = (offset - s0) as f64 / (s1 - s0) as f64;
     d0 + ((d1 - d0) as f64 * frac) as usize
+}
+
+/// Everything follow-time link resolution needs about the link at
+/// the caret, taken from the live parse (unsaved `#+LINK:` lines in
+/// the buffer count, unlike a fresh read of the file).
+pub struct LinkContext {
+    pub start: usize,
+    pub end: usize,
+    /// Target as written in `raw_link()` form: bracket escapes
+    /// resolved, angle brackets stripped, description excluded.
+    pub raw_target: String,
+    pub description: Option<String>,
+    pub classified: orgcst::ClassifiedLink,
+    /// `(key, template)` pairs from the document's `#+LINK:` lines.
+    pub abbrevs: Vec<(String, String)>,
 }
 
 /// Parsed plain-list item on the caret's line (Org `org-return` input).
@@ -8515,7 +8660,11 @@ impl Render for EditorView {
             .flex_col()
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
-            .cursor(gpui::CursorStyle::IBeam)
+            .cursor(if self.hover_pointer {
+                gpui::CursorStyle::PointingHand
+            } else {
+                gpui::CursorStyle::IBeam
+            })
             .size_full()
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))

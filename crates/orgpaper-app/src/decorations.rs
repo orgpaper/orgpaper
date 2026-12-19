@@ -63,6 +63,10 @@ pub enum WidgetKind {
         table_start: usize,
         line_start: usize,
     },
+    /// Jump to the footnote definition at this source offset. Plain
+    /// click still places the caret (Typora reveal); Ctrl+click and
+    /// RET on the reference activate it, like links.
+    FootnoteJump { target: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

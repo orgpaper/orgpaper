@@ -630,6 +630,24 @@ impl OrgService {
         orgpaper_core::link::resolve(source_file, &c)
     }
 
+    /// Resolve an already-classified link (the editor's shape-aware
+    /// classification of the actual link node).
+    pub fn resolve_classified(&self, source_file: &Path, c: &orgcst::ClassifiedLink) -> Resolution {
+        orgpaper_core::link::resolve(source_file, c)
+    }
+
+    /// Resolve with the source document's `#+LINK:` abbreviations
+    /// (supplied by the editor from its live parse, so unsaved
+    /// definitions count).
+    pub fn resolve_classified_with_abbrevs(
+        &self,
+        source_file: &Path,
+        c: &orgcst::ClassifiedLink,
+        abbrevs: &[(String, String)],
+    ) -> Resolution {
+        orgpaper_core::link::resolve_with_abbrevs(source_file, c, abbrevs)
+    }
+
     /// Native OS context menu (NSMenu on macOS). See
     /// `Platform::popup_menu` for the return-value contract.
     pub fn native_menu_supported(&self) -> bool {
