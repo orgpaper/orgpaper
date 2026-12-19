@@ -381,7 +381,33 @@ impl ContextPopupView {
                     ent.update(cx, |ws, cx| {
                         ws.context_popup = None;
                         ws.context_popup_handle = None;
+                        ws.context_popup_gen = ws.context_popup_gen.wrapping_add(1);
                         f(ws, win, cx);
+                    });
+                }
+            });
+        }
+    }
+
+    /// Close the popup from its own window (Escape in its key
+    /// handler): remove this window directly — we hold
+    /// `&mut Window` here, unlike the workspace interceptor path
+    /// whose handle update fails mid-dispatch — then clear the
+    /// workspace-side state on the main window.
+    fn close(ws: WeakEntity<WorkspaceView>, window: &mut Window, cx: &mut App) {
+        let main = ws
+            .upgrade()
+            .and_then(|e| Some(e.read(cx).main_window_handle))
+            .flatten();
+        window.remove_window();
+        if let Some(main) = main {
+            let _ = main.update(cx, |view, _win, cx| {
+                if let Ok(ent) = view.downcast::<WorkspaceView>() {
+                    ent.update(cx, |ws, cx| {
+                        ws.context_popup = None;
+                        ws.context_popup_handle = None;
+                        ws.context_popup_gen = ws.context_popup_gen.wrapping_add(1);
+                        cx.notify();
                     });
                 }
             });
@@ -411,6 +437,15 @@ impl Render for ContextPopupView {
             .p(px(space(1.0)))
             .id("context-popup")
             .track_focus(&self.focus_handle)
+            .on_key_down({
+                let ws_k = self.ws.clone();
+                move |ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App| {
+                    if ev.keystroke.key == "escape" {
+                        ContextPopupView::close(ws_k.clone(), window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            })
             .on_mouse_move({
                 let ws_m = self.ws.clone();
                 move |ev: &MouseMoveEvent, _w: &mut Window, cx: &mut App| {
@@ -1017,6 +1052,11 @@ pub struct WorkspaceView {
     main_window_handle: Option<gpui::AnyWindowHandle>,
     context_popup: Option<Entity<ContextPopupView>>,
     context_popup_handle: Option<gpui::AnyWindowHandle>,
+    /// Generation of the current context-popup open attempt:
+    /// bumped on every close/open so a late async completion can
+    /// tell it was superseded and remove its window instead of
+    /// resurrecting a stale menu.
+    context_popup_gen: u64,
     pending_rename: Option<PathBuf>,
     pending_structure_template: bool,
     pending_emphasize: bool,
@@ -1229,6 +1269,7 @@ impl WorkspaceView {
             main_window_handle: None,
             context_popup: None,
             context_popup_handle: None,
+            context_popup_gen: 0,
             pending_rename: None,
             pending_structure_template: false,
             pending_emphasize: false,
@@ -5436,9 +5477,28 @@ impl WorkspaceView {
     }
 
     fn close_context_popup(&mut self, cx: &mut Context<Self>) {
+        // Invalidate any in-flight open: its completion must not
+        // resurrect (or overwrite) a menu after this close.
+        self.context_popup_gen = self.context_popup_gen.wrapping_add(1);
         self.context_popup = None;
         if let Some(handle) = self.context_popup_handle.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            // `update` fails while the popup window itself is
+            // mid-dispatch (GPUI takes it out of the windows map
+            // then — e.g. ESC reaching this via the workspace
+            // interceptor during the popup's own key dispatch).
+            // Retrying in a defer lands after dispatch, when the
+            // removal succeeds. Losing the handle instead would
+            // leave a live grabbed popup with no owner, and the
+            // next popup's grab is a Wayland protocol error
+            // (compositor disconnects: broken pipe on flush).
+            if handle
+                .update(cx, |_, window, _| window.remove_window())
+                .is_err()
+            {
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+            }
         }
     }
 
@@ -5477,6 +5537,7 @@ impl WorkspaceView {
         };
         // A previous popup must not linger.
         self.close_context_popup(cx);
+        let popup_gen = self.context_popup_gen;
         let (w, h) = (popup_model_width(&model), popup_base_height(&model));
         // Screen-space origin for the plain PopUp attempt (macOS):
         // flip/clamp against the display so it stays on-screen but
@@ -5559,13 +5620,27 @@ impl WorkspaceView {
                 match first.await {
                     Ok(handle) => {
                         if let Some(ent) = cell_a.borrow_mut().take() {
-                            let _ = ws_weak.update(cx, |ws, cx| {
-                                ws.context_popup = Some(ent);
-                                ws.context_popup_handle = Some(handle.into());
-                                ws.context_menu = None;
-                                ws.editor_menu = None;
-                                cx.notify();
-                            });
+                            let any_handle: gpui::AnyWindowHandle = handle.into();
+                            // Superseded by a close or a newer open
+                            // while this spawn was in flight: remove
+                            // the just-opened window instead of
+                            // resurrecting a stale grabbed popup.
+                            let stale = ws_weak
+                                .update(cx, |ws, _cx| ws.context_popup_gen != popup_gen)
+                                .unwrap_or(true);
+                            if stale {
+                                let _ = any_handle.update(cx, |_, window, _| {
+                                    window.remove_window();
+                                });
+                            } else {
+                                let _ = ws_weak.update(cx, |ws, cx| {
+                                    ws.context_popup = Some(ent);
+                                    ws.context_popup_handle = Some(any_handle);
+                                    ws.context_menu = None;
+                                    ws.editor_menu = None;
+                                    cx.notify();
+                                });
+                            }
                         }
                     }
                     Err(e) => {
@@ -5582,13 +5657,23 @@ impl WorkspaceView {
                         match second.await {
                             Ok(handle) => {
                                 if let Some(ent) = cell_b.borrow_mut().take() {
-                                    let _ = ws_weak.update(cx, |ws, cx| {
-                                        ws.context_popup = Some(ent);
-                                        ws.context_popup_handle = Some(handle.into());
-                                        ws.context_menu = None;
-                                        ws.editor_menu = None;
-                                        cx.notify();
-                                    });
+                                    let any_handle: gpui::AnyWindowHandle = handle.into();
+                                    let stale = ws_weak
+                                        .update(cx, |ws, _cx| ws.context_popup_gen != popup_gen)
+                                        .unwrap_or(true);
+                                    if stale {
+                                        let _ = any_handle.update(cx, |_, window, _| {
+                                            window.remove_window();
+                                        });
+                                    } else {
+                                        let _ = ws_weak.update(cx, |ws, cx| {
+                                            ws.context_popup = Some(ent);
+                                            ws.context_popup_handle = Some(any_handle);
+                                            ws.context_menu = None;
+                                            ws.editor_menu = None;
+                                            cx.notify();
+                                        });
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -5596,7 +5681,9 @@ impl WorkspaceView {
                                     "orgpaper: context popup PopUp failed ({e:#}); using in-window fallback"
                                 );
                                 let _ = ws_weak.update(cx, |ws, _cx| {
-                                    ws.popup_fallback(model);
+                                    if ws.context_popup_gen == popup_gen {
+                                        ws.popup_fallback(model);
+                                    }
                                 });
                             }
                         }
