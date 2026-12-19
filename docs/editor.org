@@ -2,8 +2,6 @@
 #+language: en
 #+options: toc:nil num:nil
 
-* Editor rendering map
-
 What the GPUI editor (=crates/orgpaper-app/src/decorations.rs= +
 =editor.rs=) actually shows for each Org construct, as of
 2026-12-19. The parser (orgcst) recognizes everything in
@@ -19,7 +17,7 @@ Legend for the "visual state" column:
   activating it does nothing extra.
 - *Raw* - shown as ordinary body text, byte for byte.
 
-** Reveal rule (applies to most of the below)
+* Reveal rule (applies to most of the below)
 
 Markers are hidden Typora-style and revealed when the caret or
 selection touches the element itself: heading stars are the
@@ -30,19 +28,19 @@ the badge background on-element; tags likewise (" work " vs
 today +1w -2d ") and show raw source on-element. Moving the caret
 recomputes only affected lines (=rebuild_affected=).
 
-** Line classification (=BlockClass=, decorations.rs:94)
+* Line classification (=BlockClass=, decorations.rs:94)
 
-| BlockClass                    | Lines                                                              | Visual                                      |
-| ----------------------------- | ------------------------------------------------------------------ | ------------------------------------------- |
-| =Heading {level}=             | TODO, priority, comment and tags become chips; title markup styled | Full for badges (below)                     |
-| =Planning=                    | =SCHEDULED:/DEADLINE:/CLOSED:= timestamps become humanized chips   | Visual only (no click-to-edit)              |
-| =SrcHeader=                   | =#+BEGIN_SRC/EXAMPLE= and matching =#+END_= lines                  | muted header style                          |
-| =SrcBody=                     | src/example interiors                                              | naive syntax highlight (below)              |
-| =DrawerHeader= / =DrawerBody= | =:NAME:= / =:END:= lines muted; body muted mono                    | Full (fold)                                 |
-| =Table=                       | table lines handed to the table widget                             | Full (widget, below)                        |
-| =HorizontalRule=              | 5+ dashes only (text test, not CST)                                | faint empty line (hidden unless reveal-all) |
-| =Keyword=                     | every =#+KEY:= line                                                | muted                                       |
-| =Body=                        | *everything else*                                                  | see raw list below                          |
+| BlockClass                | Lines                                                              | Visual                                      |
+|---------------------------+--------------------------------------------------------------------+---------------------------------------------|
+| =Heading {level}=           | TODO, priority, comment and tags become chips; title markup styled | Full for badges (below)                     |
+| =Planning=                  | =SCHEDULED:/DEADLINE:/CLOSED:= timestamps become humanized chips     | Visual only (no click-to-edit)              |
+| =SrcHeader=                 | =#+BEGIN_SRC/EXAMPLE= and matching =#+END_= lines                      | muted header style                          |
+| =SrcBody=                   | src/example interiors                                              | naive syntax highlight (below)              |
+| =DrawerHeader= / =DrawerBody= | =:NAME:= / =:END:= lines muted; body muted mono                        | Full (fold)                                 |
+| =Table=                     | table lines handed to the table widget                             | Full (widget, below)                        |
+| =HorizontalRule=            | 5+ dashes only (text test, not CST)                                | faint empty line (hidden unless reveal-all) |
+| =Keyword=                   | every =#+KEY:= line                                                  | muted                                       |
+| =Body=                      | *everything else*                                                    | see raw list below                          |
 
 Drawer bodies are muted mono text; timestamps inside
 drawer bodies are humanized to chips.
@@ -58,15 +56,15 @@ classify as =Body=, so any markup/links/timestamps *inside* them
 still get body styling, but the block itself has no look: begin/end
 lines are visible raw text, no indent bar, no shading, no label.
 
-** Inline objects (=object_segs_in= / =body_segs=)
+* Inline objects (=object_segs_in= / =body_segs=)
 
 Only four object kinds get segments; the match ends in `_ => {}`:
 
-| Object            | Visual state | Display                                                                                                 |
-| ----------------- | ------------ | ------------------------------------------------------------------------------------------------------- |
-| Markup            | Styled       | markers hidden until reveal; bold/italic/underline/strike/code; also inside table cells                 |
-| Link              | Visual only  | description shown underlined, path hidden until reveal                                                  |
-| Timestamp         | Visual only  | humanized chip " Mon 15 · in 3d 10:00 +1w -2d "; range ends never shown in the chip                     |
+| Object            | Visual state | Display                                                                                               |
+|-------------------+--------------+-------------------------------------------------------------------------------------------------------|
+| Markup            | Styled       | markers hidden until reveal; bold/italic/underline/strike/code; also inside table cells               |
+| Link              | Visual only  | description shown underlined, path hidden until reveal                                                |
+| Timestamp         | Visual only  | humanized chip " Mon 15 · in 3d 10:00 +1w -2d "; range ends never shown in the chip                   |
 | Statistics cookie | Visual only  | chip with raw =[2/5]= text; it updates only when a checkbox/todo operation recomputes cookies, not live |
 
 Raw (parsed by orgcst, shown byte-for-byte, no segment at all):
@@ -94,19 +92,19 @@ Desired target shapes for the raw group (examples):
 ;;                                                source revealed on caret)
 #+end_example
 
-** Widgets (click actions)
+* Widgets (click actions)
 
-| Widget                                                  | Click                                                           | Notes                                                                                                 |
-| ------------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| TODO badge                                              | cycle state (incl. repeater flip via core ops)                  | Full                                                                                                  |
+| Widget                                                  | Click                                                           | Notes                                                                                             |
+|---------------------------------------------------------+-----------------------------------------------------------------+---------------------------------------------------------------------------------------------------|
+| TODO badge                                              | cycle state (incl. repeater flip via core ops)                  | Full                                                                                              |
 | Priority chip                                           | cycles A -> B -> C -> none (hardcoded)                          | ignores =#+PRIORITIES:= ranges and numeric cookies; never writes the =#B= default                     |
-| Checkbox                                                | binary toggle [ ] <-> [X] (parents -> [-]); Shift+click partial | Full, via core ops                                                                                    |
-| Tag chip / planning chip / timestamp chip / cookie chip | -                                                               | widgets are =None=; visual only                                                                       |
+| Checkbox                                                | binary toggle [ ] <-> [X] (parents -> [-]); Shift+click partial | Full, via core ops                                                                                |
+| Tag chip / planning chip / timestamp chip / cookie chip | -                                                               | widgets are =None=; visual only                                                                     |
 | Fold indicators (heading/drawer/src)                    | fold / unfold                                                   | Full - drawers start folded by default (config); =:VISIBILITY:= honored at load; =#+STARTUP:= ignored |
-| Table row/column icons                                  | insert/delete row or column                                     | Full (core structural ops)                                                                            |
-| #+TBLFM: right-edge Recalculate button                  | apply that formula line only                                    | Full; hidden in source mode and on lines reaching the right edge                                    |
+| Table row/column icons                                  | insert/delete row or column                                     | Full (core structural ops)                                                                        |
+| #+TBLFM: right-edge Recalculate button                  | apply that formula line only                                    | Full; hidden in source mode and on lines reaching the right edge                                  |
 
-** Tables in the editor
+* Tables in the editor
 
 - Rendered as a widget from the core grid: header row left-aligned,
   other columns by cookie (=<l>/<c>/<r>=, optional width =<r10>=)
@@ -136,7 +134,7 @@ Desired target shapes for the raw group (examples):
   what is deliberately not implemented (in-table =C-c C-c=,
   =C-u= forms).
 
-** Images
+* Images
 
 Inline preview only for: bare =file:= link, no description,
 image extension (png/jpg/jpeg/gif/webp/svg/bmp/ico), file exists,
@@ -145,7 +143,7 @@ link, a captioned image, or =[[url][file:img.png]]= all render as
 link text. A missing/unloadable standalone image falls back to raw
 link text - no grey placeholder box.
 
-** Source-block highlighting
+* Source-block highlighting
 
 Hand-rolled, language-agnostic: quoted strings ('...' and "..."),
 comments (# or // to end of line), numbers, and a hardcoded generic
@@ -155,7 +153,7 @@ or a keyword from an unlisted language will be colored wrong. The
 =#+BEGIN_SRC= header arguments (=:exports=, =:results=, =-n= switches...)
 are not interpreted visually at all.
 
-** Folding
+* Folding
 
 Subtree, drawer, and src/example folds exist as =FoldRange=s and
 toggle at the caret (TAB = =org-cycle=). Everything else that could
@@ -164,7 +162,7 @@ comment blocks, verse, footnote definitions - folding them needs a
 BlockClass-adjacent range source, which decorations.rs does not
 currently collect for those kinds.
 
-** Spelling
+* Spelling
 
 Misspellings are underlined from the core tokenizer (exclusions:
 src/example/comment interiors, links, timestamps, clocks,
