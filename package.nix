@@ -25,8 +25,8 @@
   orgpaperSrc ? fetchFromGitHub {
     owner = "orgpaper";
     repo = "orgpaper";
-    rev = "v0.2.1";
-    # TODO: fill in the real hash after tagging v0.2.1 (the tagged
+    rev = "v0.2.2";
+    # TODO: fill in the real hash after tagging v0.2.2 (the tagged
     # tree contains this file, so the hash cannot match itself).
     hash = lib.fakeHash;
   },
@@ -57,7 +57,7 @@ in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "orgpaper";
   # Keep in sync with the crate versions in Cargo.toml / the release tag.
-  version = "0.2.1";
+  version = "0.2.2";
 
   src = orgpaperSrc;
 

@@ -3639,7 +3639,7 @@ dependencies = [
 
 [[package]]
 name = "orgpaper-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -3665,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "orgpaper-platform"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -3674,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "orgpaper-service"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "dirs 7.0.0",
  "notify",

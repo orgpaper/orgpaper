@@ -24,6 +24,7 @@
     <category>TextEditor</category>
   </categories>
   <releases>
+    <release version="0.2.2" date="2026-12-19"/>
     <release version="0.2.1" date="2026-12-19"/>
     <release version="0.2.0" date="2026-12-18"/>
     <release version="0.1.0" date="2026-12-16"/>
