@@ -14,7 +14,7 @@ This section lists features that are not yet supported or are planned for later 
 
   This requires collecting file-level property defaults in the core and making them available to the inspector.
 
-- =#+PRIORITIES:= declarations are parsed and agenda sorting uses priority letters. However, custom priority ranges are not yet fully supported in the inspector when cycling priorities with =Shift+Up= / =Shift+Down=.
+- =#+PRIORITIES:= declarations are honored by priority cycling (keyboard =Shift+Up/Down=, chip click, inspector chips) and agenda sorting uses priority letters. Still pending: a cookie-less entry's *effective* priority in the agenda comes from the config default, not yet from the document's declared default.
 
 The following keywords are already supported:
 
@@ -33,12 +33,19 @@ The following keywords are already supported:
 
 ** Capture
 
-The following template escapes are not supported:
+Supported now: =%[file]= (preloaded by the service; contents are
+inserted verbatim and never rescanned), link-at-point contexts
+=%a %A %l %L= and a limited =%:keyword= set (=link=,
+=description=, =annotation=), =%c=/%x= from kill-ring/clipboard
+snapshots, =%\N=/%\*N= back-references, specialized prompt forms
+(=%^{prompt}X=, =%^{PROP}p=) and =\%=.
 
-- =%(sexp)= -- requires Elisp evaluation.
-- =%[file]= -- inserts the contents of an external file.
-- =%:keyword= -- inserts values from context-dependent properties.
-- =%a %A %l %L %c %x %k %K= -- annotation/link/clock/kill-ring/clipboard contexts: there is no context source in the core or the GUI, so these escapes error instead of expanding to the (always empty) values they used to produce.
+Still not supported:
+
+- =%(sexp)= -- requires Elisp evaluation, refused by policy.
+- =%k %K= -- need a global active-clock state, which Org Paper does not have yet.
+- =%^C %^L= candidate picker -- the prompt defaults to the kill-ring head / clipboard instead of offering a choice list.
+- Type-specific =%:keyword= properties (bbdb/gnus/info/w3m/…) -- no such context sources in this GUI.
 
 Elisp evaluation is intentionally not supported.
 
