@@ -3641,6 +3641,7 @@ dependencies = [
 name = "orgpaper-app"
 version = "0.3.0"
 dependencies = [
+ "dirs 7.0.0",
  "gpui",
  "gpui_platform",
  "orgcst",

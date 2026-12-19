@@ -47,6 +47,7 @@ Tag prompts (=%^g=) and date prompts (=%^t=) are handled through the minibuffer.
 - Splitting a buffer into multiple panes keeps the text synchronized, but each pane has its own undo history. Undo operations are not shared between panes.
 - Inline images inside table cells are not rendered: an image link in a cell shows as ordinary (link-styled) cell text, unlike standalone image lines in body text, which preview as images. Rendering images inside the table widget (including sizing rows to image heights) is not implemented.
 - Diary-sexp timestamps (=<%%(diary...)>=) are not supported.
+- Table recalculation limits: =C-c C-c= inside a table itself and the =C-u= prefix forms (=C-u C-c *= whole table, =org-table-iterate=) are not implemented, and there is no cell-only recalculation (the row is the unit, as in Emacs). Whole-table recalculation is available from the table context menu; see =docs/table.org= in the orgpaper-core repo.
 - =org-log-done = "note"= does not yet prompt for a state-change note. It currently behaves like =time= and only adds the =CLOSED:= timestamp.
 
 ** Spell checking

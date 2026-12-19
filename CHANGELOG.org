@@ -25,6 +25,20 @@ This changelog is written in Org syntax, like the rest of the project's document
   punctuation mark, and Org emphasis inside cells (=*bold*=,
   =/italic/=, =_underline_=, =+strike+=, =~/=code=~/=verbatim=) now
   renders styled with the markers hidden, like in body text.
+- Tables: recalculation is reachable from the GUI — a quiet
+  =Recalculate= button at the right edge of each =#+TBLFM:= line
+  (applies that line only), =C-c C-c= on a formula line,
+  =C-c *= for the current row (outside a table it toggles the
+  heading), table context-menu items, and =M-x
+  org-table-recalculate= / =org-table-calc-current-TBLFM= — all
+  one action. Pausing after =C-c= shows which-key with the
+  contextual sequences for the caret context, labeled with the
+  command each will run. A table with no formulas in scope is
+  left untouched and says so in the status line.
+- Crashes: a panic hook appends a report (payload, location,
+  backtrace) to =crash.log= in the app data dir
+  (=~/.local/share/orgpaper/crash.log= on Linux);
+  =ORGPAPER_CRASH_TEST=1 triggers a test panic.
 
 *** Changed
 
@@ -49,6 +63,11 @@ This changelog is written in Org syntax, like the rest of the project's document
   Tab inserts a tab there, no cell navigation); all other
   bindings (heading Shift+arrows, list RET, org-cycle Tab)
   behave exactly as in live mode.
+- Capture: no keybinding anymore — =C-c C-c= is now the
+  contextual =org-ctrl-c-ctrl-c= (on a =#+TBLFM:= line it
+  applies that line). Use the modeline Capture button or =M-x
+  org-capture=; the picker itself shows no =C-c= key hints
+  anymore either.
 
 *** Fixed
 

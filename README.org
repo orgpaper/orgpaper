@@ -161,6 +161,14 @@ The following features are not planned for the first version:
 - Alternative keymap profiles.
 - Windows support.
 
+* Documentation
+
+Topic references live in =docs/= (this repo: =docs/editor.org=
+rendering map, =docs/agenda.org= panel side, =docs/roadmap.org=
+known-gaps index) and in the =orgpaper-core= repo's =docs/=
+(=agenda.org=, =table.org=, =capture.org=, =link.org=,
+=semantics.org=). =DEFERRED.org= above remains the short list.
+
 * License
 
 Apache-2.0.

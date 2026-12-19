@@ -11,6 +11,7 @@ name = "orgpaper"
 path = "src/main.rs"
 
 [dependencies]
+dirs.workspace = true
 orgpaper-core.workspace = true
 orgpaper-service = { path = "../orgpaper-service" }
 orgpaper-platform = { path = "../orgpaper-platform" }

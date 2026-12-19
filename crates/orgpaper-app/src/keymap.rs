@@ -271,6 +271,16 @@ pub enum Cmd {
     BalanceWindows,
     LineNumberMode,
     GlobalLineNumberMode,
+    /// The actions the contextual C-c sequences run, by caret
+    /// context (C-c * recalculates the row in a table, toggles the
+    /// heading on a plain line; C-c C-c / C-c * on a formula line
+    /// apply that line). Deliberately not global bindings (the
+    /// workspace intercepts them before the trie); these variants
+    /// exist so which-key can name the command each sequence will
+    /// actually run here. Dispatching them runs the same actions.
+    TableRecalculate,
+    CalcCurrentTblfm,
+    ToggleHeading,
 }
 
 /// Emacs command name + short description (for M-x and which-key).
@@ -317,6 +327,9 @@ pub fn cmd_info(cmd: Cmd) -> (&'static str, &'static str) {
             "global-line-number-mode",
             "Toggle line numbers in all windows",
         ),
+        Cmd::TableRecalculate => ("org-table-recalculate", "Recalculate current row"),
+        Cmd::CalcCurrentTblfm => ("org-table-calc-current-TBLFM", "Apply this #+TBLFM line"),
+        Cmd::ToggleHeading => ("org-toggle-heading", "Toggle heading at point"),
     }
 }
 
@@ -358,6 +371,14 @@ pub fn raw_chord(ks: &gpui::Keystroke) -> Chord {
                 .unwrap_or(false),
         key,
     }
+}
+
+/// Whether a chord is the `*` key itself: the second chord of
+/// `C-c *` (`org-ctrl-c-star`). The Ctrl belongs to the prefix
+/// chord, so the `*` arrives bare (Shift+8) — a still-held Ctrl
+/// is accepted too. `raw_chord` canonicalizes Shift+8 to `*`.
+pub fn is_star_chord(c: &Chord) -> bool {
+    !c.alt && c.key == "*"
 }
 
 /// Emacs-style display of a chord (`C-x`, `M-f`, `C-_`, `M-<`).
@@ -408,7 +429,10 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
             vec![C::ctrl("c"), C::ctrl("x"), C::ctrl("i")],
             Cmd::ClockToggle,
         ),
-        (vec![C::ctrl("c"), C::ctrl("c")], Cmd::Capture),
+        // No global C-c C-c: that chord is the contextual
+        // org-ctrl-c-ctrl-c, intercepted in the workspace before
+        // the trie (its meaning depends on the caret). Capture
+        // keeps its UI button and M-x org-capture, no keybinding.
         (vec![C::ctrl("c"), C::ctrl("r")], Cmd::Refile),
         (vec![C::ctrl("c"), C::ctrl("f")], Cmd::FocusToggle),
         (vec![C::ctrl("s")], Cmd::Save),
@@ -627,6 +651,8 @@ impl Keymap {
     }
 
     /// Bindings whose sequence starts with `prefix` (for which-key).
+    /// Contextual sequences (C-c C-c / C-c *) are not trie bindings;
+    /// the workspace layer adds them from the caret context.
     pub fn completions(&self, prefix: &[Chord]) -> Vec<(Vec<Chord>, Cmd)> {
         let mut out: Vec<(Vec<Chord>, Cmd)> = Vec::new();
         for (seq, cmd) in self.bindings.iter() {
@@ -697,6 +723,30 @@ mod tests {
     }
 
     #[test]
+    fn completions_exclude_contextual_c_c_sequences() {
+        // C-c C-c / C-c * are contextual intercepts, not trie
+        // bindings: the keymap's own completions (and feed) must
+        // not produce them; the workspace adds them per context.
+        let km = Keymap::new();
+        let comps = km.completions(&[Chord::ctrl("c")]);
+        assert!(comps.iter().all(|(_, c)| !matches!(
+            c,
+            Cmd::TableRecalculate | Cmd::CalcCurrentTblfm | Cmd::ToggleHeading
+        )));
+        // The star chord still displays as bare `*`.
+        assert_eq!(
+            chord_display(&Chord {
+                ctrl: false,
+                alt: false,
+                shift: true,
+                key: "*".into(),
+            }),
+            "*"
+        );
+        assert_eq!(chord_display(&Chord::ctrl("c")), "C-c");
+    }
+
+    #[test]
     fn canonical_shift_pairs() {
         // Ctrl+Shift+- (C-_), bare _, and Ctrl+_ all canonicalize alike.
         assert_eq!(canonical_key("-", true), ("_".to_string(), true));
@@ -716,6 +766,61 @@ mod tests {
             "M-O"
         );
         assert_eq!(chord_display(&Chord::ctrl("x")), "C-x");
+    }
+
+    #[test]
+    fn raw_chord_ctrl_star() {
+        use gpui::{Keystroke, Modifiers};
+        // C-c * (org-ctrl-c-star): the second chord is the bare `*`
+        // key (Shift+8, prefix Ctrl already released), as `*` or as
+        // `8` depending on what GPUI reports. A still-held Ctrl
+        // matches too.
+        let star = Keystroke {
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            key: "*".to_string(),
+            key_char: None,
+        };
+        let raw = raw_chord(&star);
+        assert_eq!(
+            raw,
+            Chord {
+                ctrl: false,
+                alt: false,
+                shift: true,
+                key: "*".into(),
+            }
+        );
+        assert!(is_star_chord(&raw));
+        let eight = Keystroke {
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            key: "8".to_string(),
+            key_char: Some("*".into()),
+        };
+        assert!(is_star_chord(&raw_chord(&eight)));
+        let ctrl_eight = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "8".to_string(),
+            key_char: None,
+        };
+        let raw = raw_chord(&ctrl_eight);
+        assert_eq!(raw.key, "*");
+        assert!(is_star_chord(&raw));
+        // A bare `8` (no Shift) after C-c is not the star chord.
+        assert!(!is_star_chord(&raw_chord(&Keystroke {
+            modifiers: Modifiers::default(),
+            key: "8".to_string(),
+            key_char: None,
+        })));
     }
 
     #[test]

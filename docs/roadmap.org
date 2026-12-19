@@ -1,0 +1,98 @@
+#+title: Roadmap: Org semantics not yet implemented
+#+language: en
+#+options: toc:nil num:nil
+
+* Roadmap / known gaps
+
+One-page progress map of "exists in Org semantics (or in our parser)
+but not yet in the product". Detail lives in the topic docs; this
+file is the index. Status snapshot: 2026-12-19.
+
+Status words: *Missing* = planned work, *Partial* = works with
+documented deviations, *Non-goal (v1)* = deliberate refusal or scope
+limit, *Orphaned* = implemented in core, unreachable in UI.
+
+Topic docs: core repo =docs/{agenda,table,capture,link,semantics}.org=;
+this repo =docs/{editor,agenda,roadmap}.org=. (DEFERRED.org remains
+the short list; these files carry the detail + examples.)
+
+** Parser (orgcst) vs. org-element
+
+| Item                                                    | Status                        | Note                                                                                         |
+| ------------------------------------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------- |
+| All Org elements/objects (sections 4-5 of org-syntax)   | done (parity)                 | pinned-Emacs differential harness                                                            |
+| table.el grids                                          | Non-goal                      | diverge D-table-el                                                                           |
+| Radio-link occurrences as links                         | Missing (design)              | definition parses; occurrence matching is a query (Document::radio_links) unused by core/app |
+| Same-line LaTeX environment (begin and end on one line) | Missing (design)              | deliberate diverge                                                                           |
+| Nesting >128 flattening                                 | Missing (design)              | stack-safety budget                                                                          |
+| =x^a\alpha-b= entity under superscript                  | *Bug* (D-script-mid-tile)     | known fix-welcome                                                                            |
+| =$a$= followed by U+00A0/2013/2014/2019/2026            | *Bug* (D-dollar-post-unicode) | known fix-welcome                                                                            |
+
+** Core semantics (orgpaper-core)
+
+| Area                                                                                                                    | Status                             | Where detailed                                    |
+| ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------- |
+| Agenda: Upcoming/Anytime/Someday/Logbook                                                                                | Orphaned                           | docs/agenda.org (core)                            |
+| Agenda: custom commands, search views, clockreport, habits, effort, timeline, diary                                     | Missing / Non-goal                 | docs/agenda.org (core)                            |
+| Agenda dedup                                                                                                            | Partial (default on, deviation)    | docs/agenda.org (core)                            |
+| Tables: Elisp/Calc formulas, Calc function lib                                                                          | Non-goal (refused)                 | docs/table.org (core)                             |
+| Tables: remote/named-table formulas, ;%.2f flags, auto-recalc                                                           | Missing                            | docs/table.org (core)                             |
+| Tables: recalc UI entry point                                                                                           | Partial (button/menu/keys/M-x/which-key with executed-command names; in-table C-c C-c, C-u forms, cell-only not implemented) | docs/table.org (core) |
+| Capture: %[file]                                                                                                        | Missing, feasible                  | docs/capture.org (core)                           |
+| Capture: %:keyword                                                                                                      | Missing, needs annotation contexts | docs/capture.org (core)                           |
+| Capture: %(sexp), %^C/%^L, %\N                                                                                          | Non-goal / Missing                 | docs/capture.org (core)                           |
+| Capture: %a/%c/%x/%k from GUI                                                                                           | Partial (always empty today)       | docs/capture.org (core)                           |
+| Links: CUSTOM_ID, standalone coderef, ::/regexp/ true regex, #+LINK: expansion, fuzzy across files, mouse click-to-open | Missing                            | docs/link.org (core)                              |
+| Links: elisp:/shell: execution                                                                                          | Non-goal (refused)                 | docs/link.org (core)                              |
+| Diary timestamps                                                                                                        | Missing (dropped in model)         | docs/semantics.org (core)                         |
+| LOGBOOK state-change logging, org-log-done="note" prompt                                                                | Missing                            | docs/semantics.org (core)                         |
+| Inherited properties (#+PROPERTY defaults, KEY+) in model/UI                                                            | Partial (parsed, unused)           | docs/semantics.org (core)                         |
+| #+SETUPFILE:, #+OPTIONS:, #+STARTUP:, #+TOC:, #+INCLUDE:                                                                | Missing (inert keywords)           | docs/semantics.org (core)                         |
+| Macro expansion (={{{name}}}=)                                                                                          | Missing                            | docs/semantics.org (core)                         |
+| Affiliated CAPTION/NAME/ATTR_* consumption                                                                              | Missing                            | docs/semantics.org (core), docs/editor.org (here) |
+
+** Editor presentation (orgpaper app)
+
+| Area                                                         | Status                          | Target shape                                |
+| ------------------------------------------------------------ | ------------------------------- | ------------------------------------------- |
+| Entities (=\alpha=) on screen                                | Missing                         | show the character; reveal source on caret  |
+| Sub/superscript typography                                   | Missing                         | lowered / raised small text                 |
+| Footnote ref rendering + jump                                | Missing                         | superscript number, RET/click to definition |
+| LaTeX fragments/env display                                  | Non-goal (v1)                   | at minimum styled/raw-toggle, preview later |
+| Quote/center/special/admonition blocks                       | Missing                         | indent bar + shaded box with label ("Note") |
+| Verse/comment/export/fixed-width/clock/comment lines styling | Missing                         | dedicated BlockClasses                      |
+| Descriptive list tags, ordered numbers                       | Missing                         | term bold, numbers chip-like                |
+| Macros on screen                                             | Missing                         | expanded text, source on reveal             |
+| Citations, inline src/babel, targets, export snippets        | Missing                         | muted/code styling at minimum               |
+| Line breaks \\                                               | Missing                         | forced break, marker revealed on caret      |
+| Priority click honoring #+PRIORITIES:                        | Partial (hardcoded A -> B -> C) | cycle declared range                        |
+| Mouse click follows links                                    | Missing                         | same action as org-open-at-point            |
+| Images: mid-paragraph / captioned / in-table                 | Missing                         | inline image in flow; cell height sizing    |
+| Per-language src highlighting                                | Missing                         | tree-sitter or keep naive (decision)        |
+
+Example of the desired end state for blocks (today: raw lines):
+
+#+begin_example
+;; today:
+#+begin_note
+This is a useful note.
+#+end_note
+;; desired: a shaded inset box labeled "Note", begin/end lines hidden
+;;          unless the caret is inside (Typora reveal).
+#+end_example
+
+** Explicit non-goals (v1 scope, README.org)
+
+Export to HTML/LaTeX/ODT/..., Babel execution and result refresh,
+Elisp and Calc evaluation (anywhere), LaTeX preview, org-plot,
+clocktable and habit graphs, alternative keymap profiles, Windows.
+These are scope decisions, not backlogs - revisit only by changing
+the README list first.
+
+** How to update these files
+
+When a row changes status, update its topic doc *and* this index in
+the same commit. The executable truth is the test suites:
+=agenda.rs=, =table.rs=, =capture.rs=, =link.rs= tests in the core;
+=decorations.rs= tests in the app. If a claim here cannot be traced
+to a test or a code site named in the topic doc, treat it as stale.

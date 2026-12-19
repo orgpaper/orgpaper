@@ -130,6 +130,48 @@ pub struct TableNav {
     pub col: usize,
 }
 
+/// Where the caret sits relative to a table: inside a cell's
+/// content, on a grid-row line outside cell content (a pipe or a
+/// rule row), or on one of the table's `#+TBLFM:` lines. Drives the
+/// contextual table commands (C-c C-c / C-c *) and the table
+/// context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableContext {
+    Cell {
+        table_start: usize,
+        addr_row: usize,
+        col: usize,
+    },
+    GridRow {
+        table_start: usize,
+        addr_row: usize,
+    },
+    FormulaLine {
+        table_start: usize,
+        line_start: usize,
+    },
+}
+
+impl TableContext {
+    pub fn table_start(&self) -> usize {
+        match self {
+            TableContext::Cell { table_start, .. }
+            | TableContext::GridRow { table_start, .. }
+            | TableContext::FormulaLine { table_start, .. } => *table_start,
+        }
+    }
+
+    /// All-rows index of the caret's row, for cell/grid contexts.
+    pub fn addr_row(&self) -> Option<usize> {
+        match self {
+            TableContext::Cell { addr_row, .. } | TableContext::GridRow { addr_row, .. } => {
+                Some(*addr_row)
+            }
+            TableContext::FormulaLine { .. } => None,
+        }
+    }
+}
+
 /// Unit a double/triple-click selection extends by while the
 /// mouse button stays held and drags (Word-like): word, logical
 /// line, or table cell.
@@ -920,6 +962,24 @@ fn neighbor_in_rows(
     }
 }
 
+/// Pure core of `toggle_heading_at_caret`: given one line (no
+/// newline) and the caret's byte offset in it, return the toggled
+/// line and the caret's new offset in it. A heading (`*`s + space)
+/// loses its stars; anything else gains a `* ` prefix. `*s` without
+/// a following space (emphasis runs like `**bold`) are not headings.
+fn toggle_heading_in_line(line: &str, caret_off: usize) -> (String, usize) {
+    let stars = line.chars().take_while(|&c| c == '*').count();
+    if stars > 0 && line[stars..].starts_with(' ') {
+        let rest = line[stars + 1..].to_string();
+        let off = caret_off
+            .saturating_sub(stars + 1)
+            .min(rest.len());
+        (rest, off)
+    } else {
+        (format!("* {line}"), caret_off + 2)
+    }
+}
+
 /// Map a byte offset in a cell's concatenated visible text back to
 /// a source offset.
 fn cell_visible_to_src(segs: &[CellSeg], off: usize) -> usize {
@@ -1589,6 +1649,15 @@ impl EditorView {
         }
     }
 
+    /// Like [`Self::echo`] for owned messages (formula warnings).
+    fn echo_owned(&self, msg: String, cx: &mut Context<Self>) {
+        if let Some(target) = self.context_menu_target.clone() {
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |ws, cx| ws.echo_message(&msg, cx));
+            });
+        }
+    }
+
     /// Arm a goggles highlight for the next text change (discrete
     /// commands only: undo, yank, kill, delete, transpose).
     fn arm_goggle(&mut self) {
@@ -1926,6 +1995,31 @@ impl EditorView {
     }
 
     fn widget_action(&mut self, widget: &WidgetKind, shift: bool, cx: &mut Context<Self>) {
+        // The `#+TBLFM:` button: same single recalculation path as the
+        // keyboard/context-menu/M-x entry points, with its outcome
+        // reported in the workspace echo area.
+        if let WidgetKind::TableRecalc {
+            table_start,
+            line_start,
+        } = widget
+        {
+            match self.recalc_table(
+                *table_start,
+                orgpaper_core::table::RecalcScope::FormulaLine(*line_start),
+                cx,
+            ) {
+                Ok(out) => {
+                    if !out.had_formulas {
+                        self.echo("No formulas in this table", cx);
+                    } else if !out.warnings.is_empty() {
+                        let msg = out.warnings.join("; ");
+                        self.echo_owned(msg, cx);
+                    }
+                }
+                Err(e) => self.echo_owned(e, cx),
+            }
+            return;
+        }
         let path = self
             .buffer
             .path
@@ -1962,6 +2056,8 @@ impl EditorView {
                     };
                     orgpaper_core::ops::set_priority(text, cfg, *entry_start, next).ok()
                 }
+                // Handled above, before this closure is built.
+                WidgetKind::TableRecalc { .. } => None,
             }
         };
         if let Some(e) = run(&self.buffer.text.clone(), &self.core_cfg) {
@@ -2034,6 +2130,26 @@ impl EditorView {
         if let Some(key) = best {
             self.toggle_fold_key(key, cx);
         }
+    }
+
+    /// org-toggle-heading: the caret's line becomes a heading
+    /// (`* ` prefix), or an existing heading loses its stars and
+    /// becomes plain text. Single line only (a region toggle is not
+    /// implemented). The caret keeps its column where possible.
+    pub fn toggle_heading_at_caret(&mut self, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
+        let text = &self.buffer.text;
+        let line_start = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = text[caret..]
+            .find('\n')
+            .map(|i| caret + i)
+            .unwrap_or(text.len());
+        let line = text[line_start..line_end].to_string();
+        let (new_line, caret_off) = toggle_heading_in_line(&line, caret - line_start);
+        self.buffer
+            .replace_range(line_start, line_end, &new_line, Group::New);
+        self.buffer.collapse(line_start + caret_off);
+        self.after_text_change(cx);
     }
 
     /// Org link range + raw target at the caret, if any.
@@ -4646,6 +4762,30 @@ impl EditorView {
         self.apply_edited(edited, cx);
     }
 
+    /// The single recalculation path every entry point shares (the
+    /// `#+TBLFM:` button, C-c C-c / C-c *, the context menu, M-x):
+    /// run the core formula engine over the table at `table_start`
+    /// in `scope` and apply the result — unless the scope held no
+    /// formulas, in which case the text is left untouched (the
+    /// outcome's `edited` would differ only by alignment).
+    pub fn recalc_table(
+        &mut self,
+        table_start: usize,
+        scope: orgpaper_core::table::RecalcScope,
+        cx: &mut Context<Self>,
+    ) -> Result<orgpaper_core::table::RecalcOutcome, String> {
+        let text = self.buffer.text.clone();
+        let out =
+            orgpaper_core::table::recalc_with_scope(&text, &self.core_cfg, table_start, scope)
+                .map_err(|e| e.to_string())?;
+        if out.had_formulas {
+            let edited =
+                orgpaper_core::ops::Edited::from_texts(&text, out.edited.text.clone());
+            self.apply_core_edited(edited, cx);
+        }
+        Ok(out)
+    }
+
     /// `(table_start, row_index)` of the table around the caret, if any.
     /// (table_start, addr_row, col, raw_range) of the cell containing
     /// the caret, if any.
@@ -4942,6 +5082,51 @@ impl EditorView {
             }
         }
         None
+    }
+
+    /// `(table_start, line_start)` when the caret is on one of a
+    /// table's `#+TBLFM:` lines (the lines directly after the grid).
+    pub fn tblfm_at_caret(&mut self) -> Option<(usize, usize)> {
+        self.ensure_decorations();
+        let doc = self.document.as_ref()?;
+        let caret = self.buffer.cursor();
+        for table in doc.tables() {
+            let tstart = table
+                .rows()
+                .next()
+                .map(|r| u32::from(orgcst::AstNode::range(&r).start()) as usize)
+                .unwrap_or(u32::from(table.range().start()) as usize);
+            for kw in table.formulas() {
+                let r = orgcst::AstNode::range(&kw);
+                let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
+                if caret >= s && caret <= e {
+                    return Some((tstart, s));
+                }
+            }
+        }
+        None
+    }
+
+    /// The caret's table context, if any (see [`TableContext`]).
+    pub fn table_context_at_caret(&mut self) -> Option<TableContext> {
+        if let Some((table_start, line_start)) = self.tblfm_at_caret() {
+            return Some(TableContext::FormulaLine {
+                table_start,
+                line_start,
+            });
+        }
+        if let Some((table_start, addr_row, col, _)) = self.table_cell_at_caret() {
+            return Some(TableContext::Cell {
+                table_start,
+                addr_row,
+                col,
+            });
+        }
+        self.table_at_caret()
+            .map(|(table_start, addr_row)| TableContext::GridRow {
+                table_start,
+                addr_row,
+            })
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -6702,6 +6887,30 @@ fn build_layout(
                         });
                     }
                     collect_widgets(view, line, visual, y_tops[ei], content_w, &mut widgets);
+                    // Right-edge Recalculate button on #+TBLFM: lines
+                    // (painted in paint_layout from the same rect).
+                    if !view.source_mode {
+                        if let Some(tstart) = view
+                            .deco_store
+                            .as_ref()
+                            .and_then(|s| s.tblfm_table_start(line.src_start))
+                        {
+                            if let Some((x, y, w, h)) =
+                                recalc_button_rect(visual, content_w, window)
+                            {
+                                widgets.push(HitWidget {
+                                    x,
+                                    y: y_tops[ei] + y,
+                                    w,
+                                    h,
+                                    kind: WidgetKind::TableRecalc {
+                                        table_start: tstart,
+                                        line_start: line.src_start,
+                                    },
+                                });
+                            }
+                        }
+                    }
                 }
             }
             Some(HitSource::Table { tv, table_start }) => {
@@ -6900,6 +7109,83 @@ fn collect_widgets(
 
 /// Aspect-preserving display size from intrinsic dimensions,
 /// capped like `load_image_size` was.
+/// Label of the button painted at the right edge of a `#+TBLFM:`
+/// line. Fixed text, so the button's width is stable.
+const RECALC_LABEL: &str = "Recalculate";
+
+/// Right-edge button geometry for a formula line, in content
+/// coordinates (`x` relative to the text column, `y` relative to
+/// the line's first visual row): `(x, y, w, h)`. `None` when the
+/// formula text itself reaches the right edge, so the button never
+/// paints over (or shifts) the text — the keyboard and menu entry
+/// points still work on such lines.
+fn recalc_button_rect(
+    visual: &TextVisual,
+    content_w: f32,
+    window: &mut Window,
+) -> Option<(f32, f32, f32, f32)> {
+    let run = TextRun {
+        len: RECALC_LABEL.len(),
+        font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(SharedString::from(RECALC_LABEL), px(13.5), &[run], None);
+    let bw = f32::from(shaped.width()) + 16.0;
+    let first_row_w = visual.rows.first().map(|r| r.width).unwrap_or(0.0);
+    if first_row_w + 8.0 + bw > content_w {
+        return None;
+    }
+    let bh = visual.line_height;
+    Some((content_w - bw, 0.0, bw, bh))
+}
+
+/// Paint the right-edge Recalculate button for a formula line
+/// (quiet chip surface, ink label — the same colors as text chips).
+fn paint_recalc_button(
+    view: &EditorView,
+    visual: &TextVisual,
+    origin: Point<Pixels>,
+    content_w: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some((x, y, w, h)) = recalc_button_rect(visual, content_w, window) else {
+        return;
+    };
+    let theme = &view.theme;
+    let bx = origin.x + px(x);
+    let by = origin.y + px(y);
+    window.paint_quad(fill(
+        Bounds::new(point(bx, by), size(px(w), px(h))),
+        theme.chip_bg,
+    ));
+    let run = TextRun {
+        len: RECALC_LABEL.len(),
+        font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+        color: theme.ink,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(SharedString::from(RECALC_LABEL), px(13.5), &[run], None);
+    let tw = f32::from(shaped.width());
+    let _ = shaped.paint(
+        point(bx + px((w - tw) / 2.0), by),
+        px(h),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
 fn image_disp(iw: f32, ih: f32, content_w: f32) -> (f32, f32) {
     let max_w = content_w.min(720.0).max(1.0);
     let max_h = 520.0f32;
@@ -7176,6 +7462,18 @@ fn paint_layout(
                     );
                     let _ = estyle;
                 }
+            }
+        }
+        // Right-edge Recalculate button on #+TBLFM: lines (same rect
+        // as the registered hit widget; absent in source mode).
+        if let LayoutEntry::Text(t) = entry {
+            if !view.source_mode
+                && view
+                    .deco_store
+                    .as_ref()
+                    .is_some_and(|s| s.tblfm_table_start(t.src_start).is_some())
+            {
+                paint_recalc_button(view, t, entry_origin, cache.content_w, window, cx);
             }
         }
         match entry {
@@ -8431,6 +8729,26 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_heading_in_line_cases() {
+        // Plain line becomes a level-1 heading; caret shifts by 2.
+        assert_eq!(toggle_heading_in_line("hello", 3), ("* hello".into(), 5));
+        assert_eq!(toggle_heading_in_line("", 0), ("* ".into(), 2));
+        // Headings of any level lose all stars + the one space.
+        assert_eq!(toggle_heading_in_line("* hello", 4), ("hello".into(), 2));
+        assert_eq!(toggle_heading_in_line("*** hello", 9), ("hello".into(), 5));
+        // Caret inside the stripped prefix lands at the line start.
+        assert_eq!(toggle_heading_in_line("** hello", 1), ("hello".into(), 0));
+        // Emphasis runs are not headings.
+        assert_eq!(
+            toggle_heading_in_line("**bold**", 0),
+            ("* **bold**".into(), 2)
+        );
+        // Round trip.
+        let (l, c) = toggle_heading_in_line("Task one", 8);
+        assert_eq!(toggle_heading_in_line(&l, c), ("Task one".into(), 8));
+    }
 
     #[test]
     fn goggle_worthy_counts_characters_not_bytes() {

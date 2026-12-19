@@ -1,4 +1,5 @@
 mod buffer;
+mod crash;
 mod decorations;
 mod editor;
 mod keymap;
@@ -15,6 +16,11 @@ use orgpaper_service::OrgService;
 use workspace::{QuitApp, WorkspaceView};
 
 fn main() {
+    // First thing: panics from here on also land in crash.log.
+    crash::install();
+    if std::env::var_os("ORGPAPER_CRASH_TEST").is_some() {
+        panic!("orgpaper crash-test trigger (ORGPAPER_CRASH_TEST)");
+    }
     let service = match OrgService::with_default_locations() {
         Ok(s) => Arc::new(s),
         Err(e) => {

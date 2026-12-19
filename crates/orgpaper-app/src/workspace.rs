@@ -24,7 +24,7 @@ use orgpaper_service::service::{AgendaHit, FileEntry, ServiceEvent};
 use orgpaper_service::{OrgService, ThemeChoice};
 
 use crate::buffer::Buffer;
-use crate::editor::EditorView;
+use crate::editor::{EditorView, TableContext};
 use crate::keymap::{Chord, Cmd, KeyOutcome, Keymap, normalize};
 use crate::minibuffer::{Candidate, MiniMode, MinibufferView, Payload};
 use crate::theme::{Theme, space};
@@ -38,6 +38,83 @@ fn make_keymap(service: &OrgService) -> Keymap {
         crate::keymap::parse_key_seq(&cfg.sidebar_key),
         crate::keymap::parse_key_seq(&cfg.inspector_key),
     )
+}
+
+/// Contextual C-c sequences for which-key, by caret context, each
+/// paired with the command it will actually run here: `C-c *` is
+/// `org-toggle-heading` on a plain line, `org-table-recalculate`
+/// in a table, and `org-table-calc-current-TBLFM` on a formula
+/// line; `C-c C-c` is listed only on a formula line (the one
+/// context where it does something — in a table its branch is
+/// unimplemented, and elsewhere it can only report that it can
+/// do nothing useful), running the same apply-the-line command.
+fn contextual_c_c_completions(ctx: Option<TableContext>) -> Vec<(Vec<Chord>, Cmd)> {
+    let star = Chord {
+        ctrl: false,
+        alt: false,
+        shift: true,
+        key: "*".into(),
+    };
+    match ctx {
+        Some(TableContext::FormulaLine { .. }) => vec![
+            (vec![Chord::ctrl("c"), star], Cmd::CalcCurrentTblfm),
+            (
+                vec![Chord::ctrl("c"), Chord::ctrl("c")],
+                Cmd::CalcCurrentTblfm,
+            ),
+        ],
+        Some(_) => vec![(vec![Chord::ctrl("c"), star], Cmd::TableRecalculate)],
+        None => vec![(vec![Chord::ctrl("c"), star], Cmd::ToggleHeading)],
+    }
+}
+
+#[cfg(test)]
+mod contextual_completions_tests {
+    use super::*;
+
+    fn second_displays(comps: &[(Vec<Chord>, Cmd)]) -> Vec<String> {
+        comps
+            .iter()
+            .map(|(seq, _)| crate::keymap::chord_display(&seq[1]))
+            .collect()
+    }
+
+    #[test]
+    fn contextual_c_c_by_context() {
+        // Plain line: only `*`, running org-toggle-heading.
+        let plain = contextual_c_c_completions(None);
+        assert_eq!(second_displays(&plain), ["*"]);
+        assert!(matches!(plain[0].1, Cmd::ToggleHeading));
+        assert_eq!(crate::keymap::cmd_info(plain[0].1).0, "org-toggle-heading");
+        // Inside a table: only `*`, running org-table-recalculate;
+        // C-c C-c there is the unimplemented branch, so it is not
+        // advertised.
+        let cell = contextual_c_c_completions(Some(TableContext::Cell {
+            table_start: 0,
+            addr_row: 2,
+            col: 1,
+        }));
+        assert_eq!(second_displays(&cell), ["*"]);
+        assert!(matches!(cell[0].1, Cmd::TableRecalculate));
+        assert_eq!(
+            crate::keymap::cmd_info(cell[0].1).0,
+            "org-table-recalculate"
+        );
+        // On a formula line: both `*` and `C-c`, each running
+        // org-table-calc-current-TBLFM.
+        let formula = contextual_c_c_completions(Some(TableContext::FormulaLine {
+            table_start: 0,
+            line_start: 10,
+        }));
+        assert_eq!(second_displays(&formula), ["*", "C-c"]);
+        assert!(formula
+            .iter()
+            .all(|(_, c)| matches!(c, Cmd::CalcCurrentTblfm)));
+        assert_eq!(
+            crate::keymap::cmd_info(formula[0].1).0,
+            "org-table-calc-current-TBLFM"
+        );
+    }
 }
 
 /// Build find-file candidates for one directory (dirs first,
@@ -208,6 +285,8 @@ pub enum EditorMenuAction {
     OpenLink,
     CopyLinkAddress,
     TableRecalc,
+    TableRecalcRow,
+    TableRecalcLine,
     TableInsertRow,
     TableInsertRowAbove,
     TableDeleteRow,
@@ -3017,6 +3096,18 @@ impl WorkspaceView {
             ("org-table-kill-row", "Delete table row"),
             ("org-table-insert-column", "Insert table column"),
             ("org-table-delete-column", "Delete table column"),
+            ("org-table-recalculate", "Recalculate current row"),
+            (
+                "org-table-calc-current-TBLFM",
+                "Apply this #+TBLFM line",
+            ),
+            ("org-ctrl-c-ctrl-c", "Contextual command at point"),
+            (
+                "org-ctrl-c-star",
+                "Recalculate row or toggle heading",
+            ),
+            ("org-toggle-heading", "Toggle heading at point"),
+            ("org-capture", "Capture"),
             ("org-open-at-point", "Open link at point"),
             ("org-copy-link-address", "Copy link address"),
             ("org-cycle", "Fold/unfold at point (TAB)"),
@@ -3107,11 +3198,10 @@ impl WorkspaceView {
             .capture_templates
             .iter()
             .map(|t| {
-                Candidate::new(
-                    t.name.clone(),
-                    format!("C-c {}", t.key),
-                    Payload::CaptureKey(t.key.clone()),
-                )
+                // No key hints: the template keys are not C-c
+                // chords in this app, so annotating them as such
+                // would only mislead.
+                Candidate::new(t.name.clone(), "", Payload::CaptureKey(t.key.clone()))
             })
             .collect();
         if cands.is_empty() {
@@ -3586,6 +3676,15 @@ impl WorkspaceView {
                 self.apply_line_numbers(cx);
                 cx.notify();
             }
+            // Not trie bindings (contextual intercepts run first);
+            // these name the actions the contextual sequences run
+            // per context. Dispatched only if reached directly.
+            Cmd::TableRecalculate => self.recalc_row_from_context(cx),
+            Cmd::CalcCurrentTblfm => self.recalc_line_from_context(cx),
+            Cmd::ToggleHeading => {
+                let ed = self.focused_editor();
+                ed.update(cx, |e, ecx| e.toggle_heading_at_caret(ecx));
+            }
             Cmd::SplitWindowBelow => {
                 // Same buffer in both windows (Emacs split-window-below);
                 // the user then opens another buffer there via C-x C-f
@@ -3749,6 +3848,27 @@ impl WorkspaceView {
             }
             "org-table-delete-column" => {
                 self.do_editor_action(EditorMenuAction::TableDeleteColumn, window, cx);
+                None
+            }
+            "org-table-recalculate" => {
+                self.do_editor_action(EditorMenuAction::TableRecalcRow, window, cx);
+                None
+            }
+            "org-table-calc-current-TBLFM" => {
+                self.do_editor_action(EditorMenuAction::TableRecalcLine, window, cx);
+                None
+            }
+            "org-ctrl-c-ctrl-c" => {
+                self.org_ctrl_c_ctrl_c(cx);
+                None
+            }
+            "org-ctrl-c-star" => {
+                self.org_ctrl_c_star(cx);
+                None
+            }
+            "org-toggle-heading" => {
+                let ed = self.focused_editor();
+                ed.update(cx, |e, ecx| e.toggle_heading_at_caret(ecx));
                 None
             }
             "org-open-at-point" => {
@@ -5702,8 +5822,14 @@ impl WorkspaceView {
         let ed = self.focused_editor();
         let (sel_a, sel_b) = ed.read(cx).buffer.selection_range();
         let has_sel = sel_a < sel_b;
-        let in_table = ed.update(cx, |e, _| e.table_at_caret()).is_some();
-        let in_heading = !in_table && ed.update(cx, |e, _| e.heading_line_at_caret()).is_some();
+        let table_ctx = ed.update(cx, |e, _| e.table_context_at_caret());
+        let in_table = matches!(
+            table_ctx,
+            Some(TableContext::Cell { .. } | TableContext::GridRow { .. })
+        );
+        let on_formula_line = matches!(table_ctx, Some(TableContext::FormulaLine { .. }));
+        let in_heading =
+            !in_table && ed.update(cx, |e, _| e.heading_line_at_caret()).is_some();
         let link = if in_table || has_sel || in_heading {
             None
         } else {
@@ -5750,6 +5876,13 @@ impl WorkspaceView {
                 EditorMenuAction::TableInsertColumn,
             ));
             items.push(act("Delete column", EditorMenuAction::TableDeleteColumn));
+            items.push(EditorMenuItem::Separator);
+            items.push(act("Recalculate row", EditorMenuAction::TableRecalcRow));
+            items.push(act("Recalculate table", EditorMenuAction::TableRecalc));
+        } else if on_formula_line {
+            // Caret on a #+TBLFM: line: apply formulas only.
+            items.push(act("Apply formulas", EditorMenuAction::TableRecalcLine));
+            items.push(act("Recalculate table", EditorMenuAction::TableRecalc));
         } else if in_heading {
             items.push(act(
                 "Insert heading above",
@@ -5912,6 +6045,139 @@ impl WorkspaceView {
         };
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(addr));
         self.set_status("Link address copied", cx);
+    }
+
+    /// The focused editor's caret table context, if any.
+    fn caret_table_context(&mut self, cx: &mut Context<Self>) -> Option<TableContext> {
+        let ed = self.focused_editor();
+        ed.update(cx, |e, _| e.table_context_at_caret())
+    }
+
+    /// Contextual completions for `prefix` (which-key): the C-c
+    /// sequences the caret context actually offers right now.
+    fn contextual_completions(
+        &mut self,
+        prefix: &[Chord],
+        cx: &mut Context<Self>,
+    ) -> Vec<(Vec<Chord>, Cmd)> {
+        if prefix != [Chord::ctrl("c")] {
+            return Vec::new();
+        }
+        let ctx = self.caret_table_context(cx);
+        contextual_c_c_completions(ctx)
+    }
+
+    /// Run the one shared recalculation path and report its outcome
+    /// in the status line. Every entry point (button, C-c C-c / C-c *,
+    /// context menu, M-x) funnels here through the editor method.
+    fn apply_table_recalc(
+        &mut self,
+        table_start: usize,
+        scope: orgpaper_core::table::RecalcScope,
+        cx: &mut Context<Self>,
+    ) {
+        let ed = self.focused_editor();
+        match ed.update(cx, |e, ecx| e.recalc_table(table_start, scope, ecx)) {
+            Ok(out) => {
+                if !out.had_formulas {
+                    let msg = match scope {
+                        orgpaper_core::table::RecalcScope::Row(_) => {
+                            "No formulas for this row"
+                        }
+                        orgpaper_core::table::RecalcScope::FormulaLine(_) => {
+                            "No formulas in this line"
+                        }
+                        orgpaper_core::table::RecalcScope::Table => {
+                            "No formulas in this table"
+                        }
+                    };
+                    self.set_status(msg, cx);
+                } else if !out.warnings.is_empty() {
+                    let msg = out.warnings.join("; ");
+                    self.set_status(msg, cx);
+                }
+            }
+            Err(e) => self.set_status(e, cx),
+        }
+    }
+
+    /// Whole-table recalculation for the table at the caret.
+    fn recalc_table_from_context(&mut self, cx: &mut Context<Self>) {
+        use orgpaper_core::table::RecalcScope;
+        match self.caret_table_context(cx) {
+            Some(ctx) => {
+                let ts = ctx.table_start();
+                self.apply_table_recalc(ts, RecalcScope::Table, cx);
+            }
+            None => self.set_status("No table at point", cx),
+        }
+    }
+
+    /// Current-row recalculation (a formula line applies its own line).
+    fn recalc_row_from_context(&mut self, cx: &mut Context<Self>) {
+        use orgpaper_core::table::RecalcScope;
+        match self.caret_table_context(cx) {
+            Some(TableContext::FormulaLine {
+                table_start,
+                line_start,
+            }) => self.apply_table_recalc(
+                table_start,
+                RecalcScope::FormulaLine(line_start),
+                cx,
+            ),
+            Some(ctx) => {
+                let ts = ctx.table_start();
+                let row = ctx.addr_row().unwrap_or(0);
+                self.apply_table_recalc(ts, RecalcScope::Row(row), cx);
+            }
+            None => self.set_status("No table at point", cx),
+        }
+    }
+
+    /// Apply the `#+TBLFM:` line at the caret (Emacs
+    /// `org-table-calc-current-TBLFM`).
+    fn recalc_line_from_context(&mut self, cx: &mut Context<Self>) {
+        use orgpaper_core::table::RecalcScope;
+        match self.caret_table_context(cx) {
+            Some(TableContext::FormulaLine {
+                table_start,
+                line_start,
+            }) => self.apply_table_recalc(
+                table_start,
+                RecalcScope::FormulaLine(line_start),
+                cx,
+            ),
+            _ => self.set_status("No #+TBLFM at point", cx),
+        }
+    }
+
+    /// Emacs `org-ctrl-c-ctrl-c` (C-c C-c), the branches implemented
+    /// here: on a `#+TBLFM:` line, apply that line. Inside a table
+    /// the branch is deliberately not implemented (see
+    /// orgpaper-core/docs/table.org) and does nothing; elsewhere
+    /// there is nothing useful to do.
+    pub fn org_ctrl_c_ctrl_c(&mut self, cx: &mut Context<Self>) {
+        match self.caret_table_context(cx) {
+            Some(TableContext::FormulaLine { .. }) => self.recalc_line_from_context(cx),
+            Some(_) => {}
+            None => self.set_status("C-c C-c can do nothing useful here", cx),
+        }
+        cx.notify();
+    }
+
+    /// Emacs `org-ctrl-c-star` (C-c *): in a table, recalculate the
+    /// current row (on a formula line, that line); anywhere else,
+    /// toggle the current line's heading status.
+    pub fn org_ctrl_c_star(&mut self, cx: &mut Context<Self>) {
+        match self.caret_table_context(cx) {
+            Some(TableContext::FormulaLine { .. }) => self.recalc_line_from_context(cx),
+            Some(_) => self.recalc_row_from_context(cx),
+            None => {
+                let ed = self.focused_editor();
+                ed.update(cx, |e, ecx| e.toggle_heading_at_caret(ecx));
+            }
+        }
+        cx.notify();
     }
 
     /// Execute an editor-menu/M-x action without menu bookkeeping.
@@ -6159,8 +6425,10 @@ impl WorkspaceView {
             EditorMenuAction::FoldToggle => {
                 ed.update(cx, |e, ecx| e.toggle_fold_at_caret(ecx));
             }
-            EditorMenuAction::TableRecalc
-            | EditorMenuAction::TableInsertRow
+            EditorMenuAction::TableRecalc => self.recalc_table_from_context(cx),
+            EditorMenuAction::TableRecalcRow => self.recalc_row_from_context(cx),
+            EditorMenuAction::TableRecalcLine => self.recalc_line_from_context(cx),
+            EditorMenuAction::TableInsertRow
             | EditorMenuAction::TableInsertRowAbove
             | EditorMenuAction::TableDeleteRow
             | EditorMenuAction::TableInsertColumn
@@ -6204,17 +6472,11 @@ impl WorkspaceView {
                             };
                             r.map(|e| e.text).map_err(|e| e.to_string())
                         }
-                        EditorMenuAction::TableRecalc => {
-                            match orgpaper_core::table::recalc_table(&text, &cfg, table_start) {
-                                Ok(out) => {
-                                    if !out.warnings.is_empty() {
-                                        self.status = Some(out.warnings.join("; "));
-                                    }
-                                    Ok(out.edited.text)
-                                }
-                                Err(e) => Err(e.to_string()),
-                            }
-                        }
+                        // Recalculation variants are handled above,
+                        // before this structural-operations block.
+                        EditorMenuAction::TableRecalc
+                        | EditorMenuAction::TableRecalcRow
+                        | EditorMenuAction::TableRecalcLine => unreachable!(),
                         EditorMenuAction::TableInsertRow
                         | EditorMenuAction::TableInsertRowAbove => {
                             let cols = ed.update(cx, |e, _| {
@@ -6497,7 +6759,9 @@ impl WorkspaceView {
             let raw = crate::keymap::raw_chord(ks);
             if self.which_wait {
                 if !raw.ctrl && !raw.alt && (raw.key == "n" || raw.key == "p") {
-                    let total = self.keymap.completions(&self.keymap.pending_chords()).len();
+                    let prefix = self.keymap.pending_chords();
+                    let total = self.keymap.completions(&prefix).len()
+                        + self.contextual_completions(&prefix, cx).len();
                     let pages = total.div_ceil(12).max(1);
                     if raw.key == "n" {
                         self.which_page = (self.which_page + 1).min(pages - 1);
@@ -6813,6 +7077,43 @@ impl WorkspaceView {
             // Esc does not leave focus mode — the modeline Focus
             // button (or C-c C-f) toggles it.
             return;
+        }
+
+        // Contextual C-c sequences (Emacs org-ctrl-c-ctrl-c /
+        // org-ctrl-c-star): intercepted before the global trie, like
+        // the TAB/RET table keys above, because their meaning
+        // depends on the caret — they are not global bindings.
+        if self.keymap.pending_len() == 1
+            && self.keymap.pending_chords() == vec![Chord::ctrl("c")]
+        {
+            let raw = crate::keymap::raw_chord(ks);
+            // C-c *'s second chord is the bare `*` key (the prefix
+            // Ctrl is already released); accept a held Ctrl too,
+            // and a Shift+8 that GPUI reports as `8` with a missing
+            // shift flag (key_char still says `*`).
+            let is_star = crate::keymap::is_star_chord(&raw)
+                || (raw.key == "8" && ks.key_char.as_deref() == Some("*"));
+            let contextual = if raw == Chord::ctrl("c") {
+                Some(true)
+            } else if is_star {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(is_ctrl_c_ctrl_c) = contextual {
+                self.keymap.reset();
+                self.clear_which_state();
+                self.repeat_mode = false;
+                self.repeat_cmd = None;
+                if is_ctrl_c_ctrl_c {
+                    self.org_ctrl_c_ctrl_c(cx);
+                } else {
+                    self.org_ctrl_c_star(cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
 
         // When a prefix chord is pending (C-x …, C-c …), the next key
@@ -9300,7 +9601,7 @@ impl WorkspaceView {
         panel.into_any_element()
     }
 
-    fn render_which_key(&self) -> gpui::AnyElement {
+    fn render_which_key(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
         if self.keymap.pending_len() == 0 {
             return div().into_any_element();
@@ -9312,12 +9613,23 @@ impl WorkspaceView {
             return div().into_any_element();
         }
         let prefix = self.keymap.pending_chords();
-        let comps = self.keymap.completions(&prefix);
+        // Trie bindings plus the contextual C-c sequences the
+        // current caret context offers.
+        let mut comps = self.keymap.completions(&prefix);
+        comps.extend(self.contextual_completions(&prefix, cx));
+        comps.sort_by_key(|(seq, _)| {
+            seq.iter()
+                .map(crate::keymap::chord_display)
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
         if comps.is_empty() {
             return div().into_any_element();
         }
-        // One row per distinct next chord; deeper sequences show a
-        // "+prefix" entry like Emacs which-key.
+        // One row per distinct next chord: the key, plus the name
+        // of the command it runs (for contextual sequences, the
+        // command resolved for this caret context). Deeper
+        // sequences show "+prefix" like Emacs which-key.
         let mut rows: Vec<(String, String)> = Vec::new();
         for (seq, cmd) in &comps {
             let next = &seq[prefix.len()];
@@ -9456,7 +9768,7 @@ impl WorkspaceView {
             .text_size(px(12.0))
             .child(btn(
                 "Capture".into(),
-                "Capture (C-c c)",
+                "Capture",
                 true,
                 this.clone(),
                 |ws, window, cx| {
@@ -11654,7 +11966,7 @@ impl Render for WorkspaceView {
             })
             .child(self.render_echo_area(cx))
             .child(self.minibuffer.clone())
-            .child(self.render_which_key())
+            .child(self.render_which_key(cx))
             .child(self.render_confirm_help())
             .children(if cfg!(target_os = "linux") {
                 use gpui::CursorStyle as CS;

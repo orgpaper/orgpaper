@@ -57,6 +57,12 @@ pub enum WidgetKind {
     TodoBadge { entry_start: usize },
     /// Clicking cycles priority for the entry starting here.
     Priority { entry_start: usize },
+    /// Clicking recalculates with the single `#+TBLFM:` line starting
+    /// at `line_start` (the button at that line's right edge).
+    TableRecalc {
+        table_start: usize,
+        line_start: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +201,7 @@ pub struct DecoStore {
     heading_by_line: HashMap<usize, Task>,
     planning_by_line: HashMap<usize, usize>, // line start -> entry start
     table_line_start: HashMap<usize, usize>, // line start -> table start
+    tblfm_lines: HashMap<usize, usize>,      // #+TBLFM: line start -> table start
     // Collected once per build, sorted by range start: per-line segment
     // builders binary-search these instead of re-walking the whole
     // syntax tree (`doc.objects()` / `doc.map::<Item>()`) for every line.
@@ -209,6 +216,11 @@ pub struct DecoStore {
 }
 
 impl DecoStore {
+    /// Table start when `line_start` is one of its `#+TBLFM:` lines.
+    pub fn tblfm_table_start(&self, line_start: usize) -> Option<usize> {
+        self.tblfm_lines.get(&line_start).copied()
+    }
+
     /// Objects fully inside `[start, end]`. The vec is sorted by range
     /// start, so candidates are the slice whose starts fall in range.
     fn objects_within(&self, start: usize, end: usize) -> &[Object] {
@@ -291,6 +303,7 @@ pub fn build_with_doc(
         }
     }
     let mut table_line_start: HashMap<usize, usize> = HashMap::new();
+    let mut tblfm_lines: HashMap<usize, usize> = HashMap::new();
     for table in doc.tables() {
         let tstart = table
             .rows()
@@ -305,6 +318,9 @@ pub fn build_with_doc(
             if row_ranges.iter().any(|(rs, re)| *ls >= *rs && *ls < *re) {
                 table_line_start.insert(*ls, tstart);
             }
+        }
+        for kw in table.formulas() {
+            tblfm_lines.insert(sz(kw.range()).0, tstart);
         }
     }
 
@@ -438,6 +454,7 @@ pub fn build_with_doc(
         heading_by_line,
         planning_by_line,
         table_line_start,
+        tblfm_lines,
         objects,
         timestamps,
         item_by_line,
@@ -524,6 +541,9 @@ fn classify_line(
             vec![Seg::plain(ls, le, line_text, RunStyle::Body)],
         )
     } else if store.keyword_lines.contains(&ls) {
+        // A `#+TBLFM:` line gets its Recalculate button painted at
+        // the right edge of the line by the editor (keyed off
+        // `store.tblfm_lines`), so the line's own text is untouched.
         (
             BlockClass::Keyword,
             vec![Seg::plain(ls, le, line_text, RunStyle::Muted)],
@@ -1210,6 +1230,32 @@ mod tests {
         assert!(disp.contains("desc"), "{disp}");
         assert!(!disp.contains("[[file"), "{disp}");
         let _ = Buffer::new_scratch(1);
+    }
+
+    #[test]
+    fn tblfm_line_is_classified_for_recalc_button() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 15).unwrap();
+        let src = "| Item | Total |\n|---+---|\n| a | |\n#+TBLFM: $2=$1*2\n#+TITLE: not a formula\n";
+        let doc = orgcst::parse_with(src, &cfg.parse_config());
+        let (dec, store) = build_with_doc(&doc, 0, (0, 0), today, false);
+        let line_start = src.find("#+TBLFM:").unwrap();
+        // The store maps the formula line to its table; the editor
+        // paints the button from this (the line text itself carries
+        // no extra segment, so nothing shifts or wraps differently).
+        assert_eq!(store.tblfm_table_start(line_start), Some(0));
+        let line = dec
+            .lines
+            .iter()
+            .find(|l| l.src_start == line_start)
+            .expect("tblfm line");
+        assert_eq!(line.block, BlockClass::Keyword);
+        let disp: String = line.segs.iter().map(|s| s.display.as_str()).collect();
+        assert_eq!(disp, "#+TBLFM: $2=$1*2");
+        assert!(line.segs.iter().all(|s| s.widget.is_none()), "{:?}", line.segs);
+        // A keyword that is not a table formula is not mapped.
+        let title_start = src.find("#+TITLE:").unwrap();
+        assert_eq!(store.tblfm_table_start(title_start), None);
     }
 
     #[test]

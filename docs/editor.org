@@ -1,0 +1,173 @@
+#+title: Editor rendering: what's decorated, what's raw
+#+language: en
+#+options: toc:nil num:nil
+
+* Editor rendering map
+
+What the GPUI editor (=crates/orgpaper-app/src/decorations.rs= +
+=editor.rs=) actually shows for each Org construct, as of
+2026-12-19. The parser (orgcst) recognizes everything in
+=org-syntax.html=; this file is the gap list between *parsed* and
+*presented* - kept so progress is visible without holding it in
+our heads.
+
+Legend for the "visual state" column:
+
+- *Full* - styled *and* functional (clickable widget, fold, chip
+  that acts).
+- *Visual only* - styled/transformed on screen, but clicking or
+  activating it does nothing extra.
+- *Raw* - shown as ordinary body text, byte for byte.
+
+** Reveal rule (applies to most of the below)
+
+Markers are hidden Typora-style and revealed when the caret or
+selection touches the element itself: heading stars are the
+exception (always drawn, raw glyphs). A TODO badge shows as a
+padded chip (" TODO ") off-element and as raw text ("TODO") with
+the badge background on-element; tags likewise (" work " vs
+":work:"). Timestamps humanize to chips off-element (" Dec 20 ·
+today +1w -2d ") and show raw source on-element. Moving the caret
+recomputes only affected lines (=rebuild_affected=).
+
+** Line classification (=BlockClass=, decorations.rs:94)
+
+| BlockClass                    | Lines                                                              | Visual                                      |
+| ----------------------------- | ------------------------------------------------------------------ | ------------------------------------------- |
+| =Heading {level}=             | TODO, priority, comment and tags become chips; title markup styled | Full for badges (below)                     |
+| =Planning=                    | =SCHEDULED:/DEADLINE:/CLOSED:= timestamps become humanized chips   | Visual only (no click-to-edit)              |
+| =SrcHeader=                   | =#+BEGIN_SRC/EXAMPLE= and matching =#+END_= lines                  | muted header style                          |
+| =SrcBody=                     | src/example interiors                                              | naive syntax highlight (below)              |
+| =DrawerHeader= / =DrawerBody= | =:NAME:= / =:END:= lines muted; body muted mono                    | Full (fold)                                 |
+| =Table=                       | table lines handed to the table widget                             | Full (widget, below)                        |
+| =HorizontalRule=              | 5+ dashes only (text test, not CST)                                | faint empty line (hidden unless reveal-all) |
+| =Keyword=                     | every =#+KEY:= line                                                | muted                                       |
+| =Body=                        | *everything else*                                                  | see raw list below                          |
+
+Drawer bodies are muted mono text; timestamps inside
+drawer bodies are humanized to chips.
+
+Drawer bodies are muted mono text; timestamps inside
+drawer bodies are humanized to chips.
+
+There is no BlockClass for: quote/center/special blocks (incl. all
+=#+begin_note/warning/tip/...= admonitions), verse/comment/export
+blocks, fixed-width areas, comment lines, clock lines, LaTeX
+environments, footnote definitions, dynamic blocks. Their lines
+classify as =Body=, so any markup/links/timestamps *inside* them
+still get body styling, but the block itself has no look: begin/end
+lines are visible raw text, no indent bar, no shading, no label.
+
+** Inline objects (=object_segs_in= / =body_segs=)
+
+Only four object kinds get segments; the match ends in `_ => {}`:
+
+| Object            | Visual state | Display                                                                                                 |
+| ----------------- | ------------ | ------------------------------------------------------------------------------------------------------- |
+| Markup            | Styled       | markers hidden until reveal; bold/italic/underline/strike/code; also inside table cells                 |
+| Link              | Visual only  | description shown underlined, path hidden until reveal                                                  |
+| Timestamp         | Visual only  | humanized chip " Mon 15 · in 3d 10:00 +1w -2d "; range ends never shown in the chip                     |
+| Statistics cookie | Visual only  | chip with raw =[2/5]= text; it updates only when a checkbox/todo operation recomputes cookies, not live |
+
+Raw (parsed by orgcst, shown byte-for-byte, no segment at all):
+entities (=\alpha= stays =\alpha=), sub/superscript (=x_{2}=,
+=x^{2}=), LaTeX fragments (=\(...\)=, =\[...\]=, =$...$=, =\name{}=),
+export snippets (=@@html:...@@=), footnote references (=[fn:1]=),
+citations (=[cite:@key]=), inline babel (=call_fn()=) and inline
+src (=src_R{1+1}=), macros (={{{title}}}=), targets (=<<anchor>>=,
+=<<<radio>>>=), line breaks (=\\=), descriptive list tags (=term ::=
+shows the whole "term ::" as body text), ordered-list numbers
+(=1.= shows as typed), diary sexps, property-drawer contents
+beyond muting (values are plain muted text, keys not distinguished).
+
+Desired target shapes for the raw group (examples):
+
+#+begin_example
+;; today:            x_{2} and \alpha and \\(line break)
+;; desired:          x₂ and α and an actual forced break
+
+;; today:            see note[fn:1] text
+;; desired:          see note¹ text        (superscript ref, click/RET jumps)
+
+;; today:            {{{longtext}}}
+;; desired:          this very very long text   (macro expanded on screen;
+;;                                                source revealed on caret)
+#+end_example
+
+** Widgets (click actions)
+
+| Widget                                                  | Click                                                           | Notes                                                                                                 |
+| ------------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| TODO badge                                              | cycle state (incl. repeater flip via core ops)                  | Full                                                                                                  |
+| Priority chip                                           | cycles A -> B -> C -> none (hardcoded)                          | ignores =#+PRIORITIES:= ranges and numeric cookies; never writes the =#B= default                     |
+| Checkbox                                                | binary toggle [ ] <-> [X] (parents -> [-]); Shift+click partial | Full, via core ops                                                                                    |
+| Tag chip / planning chip / timestamp chip / cookie chip | -                                                               | widgets are =None=; visual only                                                                       |
+| Fold indicators (heading/drawer/src)                    | fold / unfold                                                   | Full - drawers start folded by default (config); =:VISIBILITY:= honored at load; =#+STARTUP:= ignored |
+| Table row/column icons                                  | insert/delete row or column                                     | Full (core structural ops)                                                                            |
+| #+TBLFM: right-edge Recalculate button                  | apply that formula line only                                    | Full; hidden in source mode and on lines reaching the right edge                                    |
+
+** Tables in the editor
+
+- Rendered as a widget from the core grid: header row left-aligned,
+  other columns by cookie (=<l>/<c>/<r>=, optional width =<r10>=)
+  else numeric-majority right alignment.
+- Cell contents: *markup and link descriptions are styled*
+  (same segment logic as body - a cell link shows only its
+  description); *images never preview inside cells* (link-styled
+  text instead, DEFERRED.org). Cookie tokens are lifted out of cell
+  text and rendered as separate tokens.
+- Editing is Word-like (cell navigation, no align-on-exit: the
+  widget paints aligned widths over compact source). Source mode
+  shows the raw table as plain text. Recalculation entry points
+  (all one action in the editor): the quiet =Recalculate= button
+  at the right edge of each =#+TBLFM:= line (click applies that
+  line only; hidden in source mode, and on lines whose text
+  reaches the right edge), =C-c C-c= on a formula line,
+  =C-c *= for the current row, table context-menu items
+  ("Recalculate row" / "Recalculate table"; on a formula line
+  "Apply formulas"), and =M-x org-table-recalculate= /
+  =org-table-calc-current-TBLFM=. Pausing after =C-c= opens
+  which-key, which lists the contextual sequences for the caret's
+  context (=C-c *= everywhere it applies, =C-c C-c= only on a
+  formula line) with the command each will run there. A table
+  with no formulas in the requested scope is left untouched and
+  says so in the status line. See =docs/table.org= in the core
+  repo for scopes and
+  what is deliberately not implemented (in-table =C-c C-c=,
+  =C-u= forms).
+
+** Images
+
+Inline preview only for: bare =file:= link, no description,
+image extension (png/jpg/jpeg/gif/webp/svg/bmp/ico), file exists,
+*and the link is the whole trimmed line*. A mid-paragraph image
+link, a captioned image, or =[[url][file:img.png]]= all render as
+link text. A missing/unloadable standalone image falls back to raw
+link text - no grey placeholder box.
+
+** Source-block highlighting
+
+Hand-rolled, language-agnostic: quoted strings ('...' and "..."),
+comments (# or // to end of line), numbers, and a hardcoded generic
+keyword list (fn/let/pub/def/class/...) get colors. No per-language
+grammar, no tree-sitter: a Rust raw string, a shell =#= inside a URL,
+or a keyword from an unlisted language will be colored wrong. The
+=#+BEGIN_SRC= header arguments (=:exports=, =:results=, =-n= switches...)
+are not interpreted visually at all.
+
+** Folding
+
+Subtree, drawer, and src/example folds exist as =FoldRange=s and
+toggle at the caret (TAB = =org-cycle=). Everything else that could
+fold in Emacs does not: greater blocks (quote/center/special),
+comment blocks, verse, footnote definitions - folding them needs a
+BlockClass-adjacent range source, which decorations.rs does not
+currently collect for those kinds.
+
+** Spelling
+
+Misspellings are underlined from the core tokenizer (exclusions:
+src/example/comment interiors, links, timestamps, clocks,
+=#+KEY:= lines, drawers). Suggestions/add-to-dictionary from the
+editor are not implemented (DEFERRED.org); the modeline shows
+languages + error count only.
