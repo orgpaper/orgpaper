@@ -1040,6 +1040,13 @@ fn classify_line(
             },
             vec![Seg::plain(ls, le, line_text, RunStyle::Body)],
         )
+    } else if store.image_caption_lines.contains(&ls) && !reveal.all {
+        (
+            BlockClass::Keyword,
+            vec![Seg::plain(ls, le, "", RunStyle::Faint)],
+        )
+    } else if store.babel_by_line.contains_key(&ls) {
+        (BlockClass::Keyword, babel_call_segs(store, doc, ls, le))
     } else if store.keyword_lines.contains(&ls) {
         // A `#+TBLFM:` line gets its Recalculate button painted at
         // the right edge of the line by the editor (keyed off

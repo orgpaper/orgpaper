@@ -1108,6 +1108,16 @@ fn wrap_cell_ranges(text: &str, max_chars: usize) -> Vec<(usize, usize)> {
     lines
 }
 
+/// A standalone image-link line: resolved path plus the caption to
+/// show under the image (link description, else affiliated
+/// `#+CAPTION:`). Missing files keep their path so the layout can
+/// paint a placeholder instead of raw link text.
+#[derive(Clone)]
+struct ImageLineInfo {
+    path: PathBuf,
+    caption: Option<String>,
+}
+
 enum LayoutEntry {
     Text(TextVisual),
     Table(TableVisual),
@@ -1118,6 +1128,8 @@ enum LayoutEntry {
         disp_w: f32,
         disp_h: f32,
         path: PathBuf,
+        caption: Option<String>,
+        missing: bool,
     },
 }
 
@@ -1224,7 +1236,7 @@ pub struct EditorView {
     deco_store: Option<Rc<DecoStore>>,
     /// Standalone image-link lines (line start -> path) for the
     /// current text, recomputed on text change.
-    image_lines: HashMap<usize, PathBuf>,
+    image_lines: HashMap<usize, ImageLineInfo>,
     /// Loaded image display sizes by path (full-document layout
     /// heights without re-reading headers every frame).
     image_size_cache: HashMap<PathBuf, (f32, f32)>,
@@ -1603,15 +1615,37 @@ impl EditorView {
     }
 
     /// Standalone image-link lines for the current document: line
-    /// start -> preview path, computed once per text change instead
-    /// of walking every link for every line on every frame.
-    fn compute_image_lines(&self, doc: &Document, dec: &Decorations) -> HashMap<usize, PathBuf> {
+    /// start -> image info, computed once per text change instead
+    /// of walking every link for every line on every frame. Only the
+    /// whole-line case previews (mid-paragraph and in-table images
+    /// stay link text in v1). A description becomes the caption;
+    /// otherwise an affiliated `#+CAPTION:` supplies it. Missing
+    /// files are included so layout paints a placeholder.
+    fn compute_image_lines(
+        &self,
+        doc: &Document,
+        dec: &Decorations,
+    ) -> HashMap<usize, ImageLineInfo> {
+        use orgcst::ElementView as _;
         let mut out = HashMap::new();
         let source = self
             .buffer
             .path
             .clone()
             .unwrap_or_else(|| PathBuf::from("scratch.org"));
+        // Element range -> affiliated caption text (first caption).
+        let captions: Vec<(usize, usize, String)> = doc
+            .elements()
+            .filter_map(|el| {
+                let cap = el.affiliated()?.captions().into_iter().next()?;
+                let (es, ee) = (
+                    u32::from(el.range().start()) as usize,
+                    u32::from(el.range().end()) as usize,
+                );
+                let text = doc.slice(cap.value().content_range()).trim().to_string();
+                Some((es, ee, text))
+            })
+            .collect();
         for link in doc.links() {
             let r = link.range();
             let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
@@ -1625,11 +1659,28 @@ impl EditorView {
                 continue;
             }
             let line_text = &self.buffer.text[line.src_start..line.src_end];
-            if line_text.trim() == &self.buffer.text[s..e] {
-                if let Some(path) = orgpaper_core::link::image_preview_path(&source, &link) {
-                    out.insert(line.src_start, path);
-                }
+            if line_text.trim() != &self.buffer.text[s..e] {
+                continue;
             }
+            let c = link.classified();
+            match &c.target {
+                orgcst::LinkTarget::File { path, .. }
+                    if orgpaper_core::link::is_image_path(path) => {}
+                _ => continue,
+            }
+            let path = match orgpaper_core::link::resolve(&source, &c) {
+                orgpaper_core::link::Resolution::File { path, .. } => path,
+                _ => continue,
+            };
+            let caption = match link.description() {
+                Some(d) => Some(doc.slice(d.range()).to_string()),
+                None => captions
+                    .iter()
+                    .find(|(es, ee, _)| s >= *es && e <= *ee)
+                    .map(|(_, _, t)| t.clone())
+                    .filter(|t| !t.is_empty()),
+            };
+            out.insert(line.src_start, ImageLineInfo { path, caption });
         }
         out
     }
@@ -5862,7 +5913,7 @@ impl EditorView {
         visual
     }
 
-    fn image_line_path(&self, line: &LineDeco) -> Option<PathBuf> {
+    fn image_line_info(&self, line: &LineDeco) -> Option<ImageLineInfo> {
         // Precomputed per text change in `compute_image_lines`
         // (was: walk every link for every line on every frame).
         self.image_lines.get(&line.src_start).cloned()
@@ -6969,7 +7020,7 @@ fn build_layout(
         src_end: usize,
         height: f32,
         shape_key: Option<(u64, u64, u32)>,
-        image_path: Option<PathBuf>,
+        image: Option<ImageLineInfo>,
     }
 
     let caret = view.buffer.cursor();
@@ -7008,7 +7059,7 @@ fn build_layout(
                     src_end: table_end,
                     height,
                     shape_key: None,
-                    image_path: None,
+                    image: None,
                 });
                 idx = end_idx;
                 continue;
@@ -7016,17 +7067,18 @@ fn build_layout(
         }
         // Standalone image line. When the caret/selection touches
         // the line, fall through to the raw text line so the Org
-        // link stays editable (13.3). Unloadable images likewise
-        // render as the plain link text — no grey placeholder (13.2).
+        // link stays editable (13.3). Missing files still get an
+        // Image entry — Phase B paints them as a placeholder box.
         if matches!(line.block, BlockClass::Body) && !view.source_mode {
             let touched = (caret >= line.src_start && caret <= line.src_end)
                 || (sel_b > line.src_start && sel_a < line.src_end);
             if !touched {
-                if let Some(path) = view.image_line_path(line) {
+                if let Some(info) = view.image_line_info(line) {
+                    let caption_h = if info.caption.is_some() { 20.0 } else { 0.0 };
                     let height = view
-                        .image_disp_size(&path, content_w)
-                        .map(|(_, h)| h + 12.0)
-                        .unwrap_or(260.0);
+                        .image_disp_size(&info.path, content_w)
+                        .map(|(_, h)| h + 12.0 + caption_h)
+                        .unwrap_or(96.0 + 12.0 + caption_h);
                     phases.push(PhaseEntry {
                         kind: PhaseKind::Image,
                         line_idx: idx,
@@ -7036,7 +7088,7 @@ fn build_layout(
                         src_end: line.src_end,
                         height,
                         shape_key: None,
-                        image_path: Some(path),
+                        image: Some(info),
                     });
                     idx += 1;
                     continue;
@@ -7056,7 +7108,7 @@ fn build_layout(
             src_end: line.src_end,
             height,
             shape_key: Some(key),
-            image_path: None,
+            image: None,
         });
         idx += 1;
     }
@@ -7161,29 +7213,40 @@ fn build_layout(
                 }));
             }
             PhaseKind::Image => {
-                let path = ph.image_path.clone().unwrap();
-                match view.image_disp_size(&path, content_w) {
+                let info = ph.image.clone().unwrap();
+                let caption_h = if info.caption.is_some() { 20.0 } else { 0.0 };
+                match view.image_disp_size(&info.path, content_w) {
                     Some((disp_w, disp_h)) => {
-                        heights.push(disp_h + 12.0);
+                        heights.push(disp_h + 12.0 + caption_h);
                         entries.push(LayoutEntry::Image {
                             src_line_start: ph.src_start,
                             src_line_end: ph.src_end,
-                            bounds_h: disp_h,
+                            bounds_h: disp_h + caption_h,
                             disp_w,
                             disp_h,
-                            path,
+                            path: info.path,
+                            caption: info.caption,
+                            missing: false,
                         });
                         hit_sources.push(None);
                     }
                     None => {
-                        // Unloadable: raw link text line (13.2).
-                        let line = &dec.lines[ph.line_idx];
-                        let visual = view.build_text_visual(ph.line_idx, line, window, content_w);
-                        heights.push(visual.height);
-                        entries.push(LayoutEntry::Text((*visual).clone()));
-                        hit_sources.push(Some(HitSource::Text {
-                            line_idx: ph.line_idx,
-                        }));
+                        // Missing/unloadable: grey placeholder box
+                        // (never raw link text) at a fixed height.
+                        let disp_h = 96.0;
+                        let disp_w = content_w.min(480.0).max(160.0);
+                        heights.push(disp_h + 12.0 + caption_h);
+                        entries.push(LayoutEntry::Image {
+                            src_line_start: ph.src_start,
+                            src_line_end: ph.src_end,
+                            bounds_h: disp_h + caption_h,
+                            disp_w,
+                            disp_h,
+                            path: info.path,
+                            caption: info.caption,
+                            missing: true,
+                        });
+                        hit_sources.push(None);
                     }
                 }
             }
@@ -8133,6 +8196,8 @@ fn paint_layout(
                 disp_h,
                 src_line_start,
                 src_line_end,
+                caption,
+                missing,
                 ..
             } => {
                 if focused
@@ -8145,14 +8210,85 @@ fn paint_layout(
                         theme.accent,
                     ));
                 }
-                // Aspect-preserving paint at the layout size; when the
-                // asset fails here, paint nothing (no grey box).
-                let resource = gpui::Resource::Path(Arc::from(path.as_path()));
-                if let Some(Ok(image)) = window.use_asset::<gpui::ImgResourceLoader>(&resource, cx)
-                {
+                // Aspect-preserving paint at the layout size. A
+                // missing/unloadable file gets a grey placeholder box
+                // naming the file (never raw link text, never nothing).
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let mut placeholder: Option<String> = None;
+                if *missing {
+                    placeholder = Some(format!("{file_name} - image not found"));
+                } else {
+                    let resource = gpui::Resource::Path(Arc::from(path.as_path()));
+                    if let Some(Ok(image)) =
+                        window.use_asset::<gpui::ImgResourceLoader>(&resource, cx)
+                    {
+                        let rect = Bounds::new(entry_origin, size(px(*disp_w), px(*disp_h)));
+                        let _ = window.paint_image(
+                            rect,
+                            rect,
+                            gpui::Corners::default(),
+                            image,
+                            0,
+                            false,
+                        );
+                    } else {
+                        placeholder = Some(format!("{file_name} - could not load image"));
+                    }
+                }
+                if let Some(label) = placeholder {
                     let rect = Bounds::new(entry_origin, size(px(*disp_w), px(*disp_h)));
-                    let _ =
-                        window.paint_image(rect, rect, gpui::Corners::default(), image, 0, false);
+                    window.paint_quad(fill(rect, theme.table_alt));
+                    let run = TextRun {
+                        len: label.len(),
+                        font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+                        color: theme.muted,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped = window.text_system().shape_line(
+                        SharedString::from(label),
+                        px(13.0),
+                        &[run],
+                        None,
+                    );
+                    let _ = shaped.paint(
+                        point(entry_origin.x + px(8.0), entry_origin.y + px(8.0)),
+                        px(16.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                if let Some(cap) = caption {
+                    if !cap.is_empty() {
+                        let run = TextRun {
+                            len: cap.len(),
+                            font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+                            color: theme.muted,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(cap.clone()),
+                            px(13.0),
+                            &[run],
+                            None,
+                        );
+                        let _ = shaped.paint(
+                            point(entry_origin.x, entry_origin.y + px(*disp_h + 4.0)),
+                            px(16.0),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
                 }
             }
         }
