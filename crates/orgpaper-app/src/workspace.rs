@@ -220,8 +220,8 @@ pub enum EditorMenuAction {
     SourceToggle,
 }
 
-/// One row of the editor context menu. `ClipRow` is the single
-/// Cut | Copy | Paste segmented row (disabled segments are inert).
+/// One row of the editor context menu. `ClipRow` renders as three
+/// separate Cut / Copy / Paste rows (disabled rows are inert).
 #[derive(Debug, Clone)]
 enum EditorMenuItem {
     Action {
@@ -289,14 +289,17 @@ enum PopupModel {
 }
 
 fn popup_base_height(model: &PopupModel) -> f32 {
-    let mut h = 24.0f32;
+    // Exact content height: a 13px text row is py 6+6 + 21px line
+    // (GPUI default line height is font_size * phi ≈ 21px) = 33px;
+    // separator 9 (margins 4+4 + 1px rule); root padding+border 10.
+    let mut h = 10.0f32;
     match model {
         PopupModel::Editor(items) => {
             for it in items {
                 h += match it {
                     EditorMenuItem::Action { .. } | EditorMenuItem::Submenu { .. } => 33.0,
-                    EditorMenuItem::Separator => 11.0,
-                    EditorMenuItem::ClipRow { .. } => 38.0,
+                    EditorMenuItem::Separator => 9.0,
+                    EditorMenuItem::ClipRow { .. } => 99.0,
                 };
             }
         }
@@ -304,12 +307,18 @@ fn popup_base_height(model: &PopupModel) -> f32 {
             for it in items {
                 h += match it {
                     FilesMenuItem::Action { .. } => 33.0,
-                    FilesMenuItem::ClipRow { .. } => 40.0,
+                    FilesMenuItem::ClipRow { .. } => 99.0,
                 };
             }
         }
     }
     h
+}
+
+/// Height of a drilled-in submenu page: header row (36: py 12 +
+/// 24px back button) + child rows.
+fn popup_submenu_height(child_count: usize) -> f32 {
+    10.0 + 36.0 + child_count as f32 * 33.0
 }
 
 fn popup_model_width(model: &PopupModel) -> f32 {
@@ -426,147 +435,186 @@ impl Render for ContextPopupView {
         >| {
             let ws2 = ws.clone();
             let mut d = div()
+                .id(format!("popup-row-{label}"))
                 .px(px(space(3.0)))
                 .py(px(space(1.5)))
                 .text_size(px(13.0))
                 .text_color(if enabled { t.ink } else { t.faint });
             if enabled {
-                d = d.cursor_pointer().hover(|s| s.bg(t.chip_bg)).on_mouse_down(
-                    MouseButton::Left,
-                    move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
-                        let exec2 = exec.clone();
-                        ContextPopupView::exec(ws2.clone(), window, cx, move |w, win, c| {
-                            exec2(w, win, c)
-                        });
-                    },
-                );
+                d = d
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.selection))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                            let exec2 = exec.clone();
+                            ContextPopupView::exec(ws2.clone(), window, cx, move |w, win, c| {
+                                exec2(w, win, c)
+                            });
+                        },
+                    );
             }
             d.child(label)
         };
         match model {
             PopupModel::Editor(items) => {
-                for (idx, item) in items.into_iter().enumerate() {
-                    match item {
-                        EditorMenuItem::Separator => {
-                            root = root.child(
-                                div()
-                                    .h(px(1.0))
-                                    .w_full()
-                                    .bg(t.border)
-                                    .mx(px(space(2.0)))
-                                    .my(px(space(1.0))),
-                            );
+                // Drilled-in submenu page (GNOME/Nautilus style):
+                // the submenu replaces the menu content, with a
+                // back header; clicking a submenu row swaps pages.
+                let drilled = open_sub
+                    .and_then(|idx| items.get(idx))
+                    .and_then(|it| match it {
+                        EditorMenuItem::Submenu { label, items } => {
+                            Some((label.clone(), items.clone()))
                         }
-                        EditorMenuItem::ClipRow { cut, copy, paste } => {
-                            let seg =
-                                |label: &'static str, enabled: bool, action: EditorMenuAction| {
-                                    row(
-                                        label.to_string(),
-                                        enabled,
-                                        ws.clone(),
-                                        std::sync::Arc::new(move |w, win, c| {
-                                            w.exec_editor_menu_action(action, win, c)
-                                        }),
-                                    )
-                                };
-                            root = root.child(
+                        _ => None,
+                    });
+                if let Some((sub_label, sub_items)) = drilled {
+                    let ent = this.clone();
+                    root = root.child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px(px(space(3.0)))
+                            .py(px(space(1.5)))
+                            .child(
                                 div()
+                                    .id("popup-submenu-back")
+                                    .absolute()
+                                    .left(px(space(2.0)))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
                                     .flex()
-                                    .flex_row()
                                     .items_center()
-                                    .px(px(space(1.0)))
-                                    .py(px(2.0))
-                                    .child(seg("Cut", cut, EditorMenuAction::Cut))
-                                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
-                                    .child(seg("Copy", copy, EditorMenuAction::Copy))
-                                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
-                                    .child(seg("Paste", paste, EditorMenuAction::Paste)),
-                            );
-                        }
-                        EditorMenuItem::Action { label, action } => {
-                            if open_sub.is_some() && open_sub != Some(idx) {
-                                // keep rows interactive; submenu toggle handled below
-                            }
-                            let ent = this.clone();
-                            root = root.child(
-                                div()
-                                    .on_mouse_move({
-                                        let ent2 = ent.clone();
-                                        move |_ev: &MouseMoveEvent,
-                                              window: &mut Window,
-                                              cx: &mut App| {
-                                            ent2.update(cx, |v, _cx| {
-                                                if v.open_submenu.is_some() {
-                                                    v.open_submenu = None;
-                                                    let h = popup_base_height(&v.model);
-                                                    window.resize(size(
-                                                        px(popup_model_width(&v.model)),
-                                                        px(h),
-                                                    ));
-                                                }
-                                            });
-                                        }
-                                    })
-                                    .child(row(
-                                        label,
-                                        true,
-                                        ws.clone(),
-                                        std::sync::Arc::new(move |w, win, c| {
-                                            w.exec_editor_menu_action(action, win, c)
-                                        }),
-                                    )),
-                            );
-                        }
-                        EditorMenuItem::Submenu {
-                            label,
-                            items: sub_items,
-                        } => {
-                            let ent = this.clone();
-                            let is_open = open_sub == Some(idx);
-                            let mut col = div().flex().flex_col().child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(space(3.0)))
-                                    .py(px(space(1.5)))
+                                    .justify_center()
                                     .rounded_sm()
-                                    .text_size(px(13.0))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(t.chip_bg))
-                                    .on_mouse_move({
-                                        let ent2 = ent.clone();
-                                        let extra = sub_items.len() as f32 * 33.0;
-                                        move |_ev: &MouseMoveEvent,
+                                    .text_size(px(16.0))
+                                    .text_color(t.muted)
+                                    .hover(|s| s.bg(t.selection))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_ev: &MouseDownEvent,
                                               window: &mut Window,
                                               cx: &mut App| {
+                                            let ent2 = ent.clone();
                                             ent2.update(cx, |v, _cx| {
-                                                v.open_submenu = Some(idx);
-                                                let base = popup_base_height(&v.model);
+                                                v.open_submenu = None;
+                                                let h = popup_base_height(&v.model);
                                                 window.resize(size(
                                                     px(popup_model_width(&v.model)),
-                                                    px(base + extra),
+                                                    px(h),
                                                 ));
                                             });
-                                        }
-                                    })
-                                    .child(label)
-                                    .child(div().text_color(t.faint).child("›")),
-                            );
-                            if is_open {
-                                for (slabel, sact) in sub_items {
-                                    col = col.child(div().pl(px(space(6.0))).child(row(
-                                        slabel,
-                                        true,
-                                        ws.clone(),
-                                        std::sync::Arc::new(move |w, win, c| {
-                                            w.exec_editor_menu_action(sact, win, c)
-                                        }),
-                                    )));
-                                }
+                                            cx.stop_propagation();
+                                        },
+                                    )
+                                    .child("‹"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(t.ink)
+                                    .child(sub_label),
+                            ),
+                    );
+                    for (slabel, sact) in sub_items {
+                        root = root.child(row(
+                            slabel,
+                            true,
+                            ws.clone(),
+                            std::sync::Arc::new(move |w, win, c| {
+                                w.exec_editor_menu_action(sact, win, c)
+                            }),
+                        ));
+                    }
+                } else {
+                    for (idx, item) in items.into_iter().enumerate() {
+                        match item {
+                            EditorMenuItem::Separator => {
+                                root = root.child(
+                                    div()
+                                        .h(px(1.0))
+                                        .w_full()
+                                        .bg(t.border)
+                                        .mx(px(space(2.0)))
+                                        .my(px(space(1.0))),
+                                );
                             }
-                            root = root.child(col);
+                            EditorMenuItem::ClipRow { cut, copy, paste } => {
+                                // Three full rows, like every other menu
+                                // item (and like macOS/Nautilus menus).
+                                let seg =
+                                    |label: &'static str,
+                                     enabled: bool,
+                                     action: EditorMenuAction| {
+                                        row(
+                                            label.to_string(),
+                                            enabled,
+                                            ws.clone(),
+                                            std::sync::Arc::new(move |w, win, c| {
+                                                w.exec_editor_menu_action(action, win, c)
+                                            }),
+                                        )
+                                    };
+                                root = root
+                                    .child(seg("Cut", cut, EditorMenuAction::Cut))
+                                    .child(seg("Copy", copy, EditorMenuAction::Copy))
+                                    .child(seg("Paste", paste, EditorMenuAction::Paste));
+                            }
+                            EditorMenuItem::Action { label, action } => {
+                                root = root.child(row(
+                                    label,
+                                    true,
+                                    ws.clone(),
+                                    std::sync::Arc::new(move |w, win, c| {
+                                        w.exec_editor_menu_action(action, win, c)
+                                    }),
+                                ));
+                            }
+                            EditorMenuItem::Submenu {
+                                label,
+                                items: sub_items,
+                            } => {
+                                // Click drills in: the submenu replaces the
+                                // menu content (see the drilled branch above).
+                                let ent = this.clone();
+                                let n = sub_items.len();
+                                root = root.child(
+                                    div()
+                                        .id("popup-submenu-row")
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(space(3.0)))
+                                        .py(px(space(1.5)))
+                                        .rounded_sm()
+                                        .text_size(px(13.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.selection))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            move |_ev: &MouseDownEvent,
+                                                  window: &mut Window,
+                                                  cx: &mut App| {
+                                                let ent2 = ent.clone();
+                                                ent2.update(cx, |v, _cx| {
+                                                    v.open_submenu = Some(idx);
+                                                    window.resize(size(
+                                                        px(popup_model_width(&v.model)),
+                                                        px(popup_submenu_height(n)),
+                                                    ));
+                                                });
+                                                cx.stop_propagation();
+                                            },
+                                        )
+                                        .child(label)
+                                        .child(div().text_color(t.faint).child("›")),
+                                );
+                            }
                         }
                     }
                 }
@@ -596,61 +644,33 @@ impl Render for ContextPopupView {
                         } => {
                             let p_cut = path.clone();
                             let p_mid = path.clone();
-                            let seg = |label: &'static str,
-                                       enabled: bool,
-                                       f: std::sync::Arc<
-                                dyn Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>)
-                                    + Send
-                                    + Sync,
-                            >| {
-                                div().flex_1().flex().justify_center().child(row(
-                                    label.to_string(),
-                                    enabled,
+                            root = root
+                                .child(row(
+                                    "Cut".into(),
+                                    true,
                                     ws.clone(),
-                                    f,
+                                    std::sync::Arc::new(move |w, _win, c| w.files_cut(&p_cut, c)),
                                 ))
-                            };
-                            root = root.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .px(px(space(1.0)))
-                                    .py(px(2.0))
-                                    .child(seg(
-                                        "Cut",
-                                        true,
-                                        std::sync::Arc::new(move |w, _win, c| {
-                                            w.files_cut(&p_cut, c)
-                                        }),
-                                    ))
-                                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
-                                    .child(if duplicate {
-                                        seg(
-                                            "Duplicate",
-                                            true,
-                                            std::sync::Arc::new(move |w, _win, c| {
-                                                w.files_duplicate(&p_mid, c)
-                                            }),
-                                        )
-                                    } else {
-                                        seg(
-                                            "Copy",
-                                            true,
-                                            std::sync::Arc::new(move |w, _win, c| {
-                                                w.files_copy(&p_mid, c)
-                                            }),
-                                        )
-                                    })
-                                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
-                                    .child(seg(
-                                        "Paste",
-                                        paste_enabled,
-                                        std::sync::Arc::new(move |w, _win, c| {
-                                            w.file_clipboard_paste(&paste_dest, c)
-                                        }),
-                                    )),
-                            );
+                                .child(row(
+                                    if duplicate { "Duplicate" } else { "Copy" }.into(),
+                                    true,
+                                    ws.clone(),
+                                    std::sync::Arc::new(move |w, _win, c| {
+                                        if duplicate {
+                                            w.files_duplicate(&p_mid, c)
+                                        } else {
+                                            w.files_copy(&p_mid, c)
+                                        }
+                                    }),
+                                ))
+                                .child(row(
+                                    "Paste".into(),
+                                    paste_enabled,
+                                    ws.clone(),
+                                    std::sync::Arc::new(move |w, _win, c| {
+                                        w.file_clipboard_paste(&paste_dest, c)
+                                    }),
+                                ));
                         }
                     }
                 }
@@ -1083,6 +1103,9 @@ pub struct WorkspaceView {
     /// Open/Open-externally and Copy/Duplicate variants).
     context_menu_shift: bool,
     editor_menu: Option<(Point<Pixels>, Vec<EditorMenuItem>)>,
+    /// Drilled-in submenu page of the in-window fallback editor
+    /// menu (item index); reset when the fallback menu opens.
+    editor_menu_submenu: Option<usize>,
     last_window_title: String,
     /// Shift currently held (drives the titlebar Undo -> Redo swap;
     /// refreshed on every root mouse move and shift keydown).
@@ -1267,6 +1290,7 @@ impl WorkspaceView {
             context_menu: None,
             context_menu_shift: false,
             editor_menu: None,
+            editor_menu_submenu: None,
             last_window_title: "Org Paper".to_string(),
             titlebar_shift: false,
             drag: None,
@@ -5382,6 +5406,7 @@ impl WorkspaceView {
         match model {
             PopupModel::Editor(items) => {
                 if let Some((pos, _)) = self.editor_menu_ctx {
+                    self.editor_menu_submenu = None;
                     self.editor_menu = Some((pos, items));
                 }
             }
@@ -5429,6 +5454,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let Some(parent) = self.main_window_handle else {
+            eprintln!("orgpaper: context popup: no parent window handle, using in-window fallback");
             self.popup_fallback(model);
             return;
         };
@@ -5478,7 +5504,13 @@ impl WorkspaceView {
                     | gpui::popup::PopupConstraintAdjustment::RESIZE_X
                     | gpui::popup::PopupConstraintAdjustment::RESIZE_Y,
                 offset: gpui::point(px(0.0), px(0.0)),
-                grab: false,
+                // Menus grab: GPUI requires a grabbing popup to be
+                // opened from the triggering press (its serial is
+                // still the most recent press when the deferred
+                // spawn runs), and compositors dismiss non-grab
+                // popups created after the press instead of keeping
+                // them as menus.
+                grab: true,
             }),
             ..Default::default()
         };
@@ -5519,7 +5551,10 @@ impl WorkspaceView {
                             });
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        eprintln!(
+                            "orgpaper: context popup AnchoredPopup failed ({e:#}); trying PopUp"
+                        );
                         let ws2 = ws_weak.clone();
                         let second = cx.open_window(popup_opts, move |_window, cx| {
                             let v =
@@ -5539,7 +5574,10 @@ impl WorkspaceView {
                                     });
                                 }
                             }
-                            Err(_) => {
+                            Err(e) => {
+                                eprintln!(
+                                    "orgpaper: context popup PopUp failed ({e:#}); using in-window fallback"
+                                );
                                 let _ = ws_weak.update(cx, |ws, _cx| {
                                     ws.popup_fallback(model);
                                 });
@@ -6973,6 +7011,7 @@ impl WorkspaceView {
                 t,
                 "pinned",
                 pin_icon(t, false),
+                menu_open,
                 {
                     let this = this.clone();
                     move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
@@ -7000,7 +7039,7 @@ impl WorkspaceView {
                         .w_full()
                         .min_w(px(0.0))
                         .px(px(space(2.0)))
-                        .py(px(space(1.5)))
+                        .py(px(3.0))
                         .rounded_sm()
                         .text_size(px(13.0))
                         .cursor_pointer()
@@ -7050,6 +7089,7 @@ impl WorkspaceView {
             t,
             "buffers",
             buffers_icon(t),
+            menu_open,
             {
                 let this = this.clone();
                 move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
@@ -7156,15 +7196,6 @@ impl WorkspaceView {
                                         .text_size(px(13.0))
                                         .truncate()
                                         .child(name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(10.0))
-                                        // Unsaved dot in the heading-star
-                                        // (faint) color.
-                                        .text_color(t.faint)
-                                        .child(if dirty { "●" } else { "" }),
                                 ),
                         )
                         .child(
@@ -7196,13 +7227,19 @@ impl WorkspaceView {
                                         .child(save_icon(t))
                                 })
                                 .child({
-                                    // Close: always visible on the
-                                    // active buffer, hover-only otherwise.
+                                    // Close slot: fixed 20px box shared by
+                                    // the unsaved dot and the close ×, so
+                                    // hovering swaps dot↔× in place with no
+                                    // layout shift. The dot is purely
+                                    // visual (no handler; clicks land on
+                                    // the row): shown at rest when dirty,
+                                    // replaced by × on row hover. The ×
+                                    // itself shows on hover only, for
+                                    // every buffer; clean slots rest empty.
                                     let this5 = this2;
-                                    let mut close_btn = div()
+                                    let close_btn = div()
                                         .text_size(px(13.0))
                                         .text_color(t.muted)
-                                        .px(px(space(1.0)))
                                         .cursor_pointer()
                                         .id(format!("buffer-close-{i}"))
                                         .tooltip(tip("Close buffer", t))
@@ -7212,13 +7249,40 @@ impl WorkspaceView {
                                             });
                                             cx.stop_propagation();
                                         })
+                                        .invisible()
+                                        .group_hover(group.clone(), |s| s.visible())
                                         .child("×");
-                                    if !is_focused {
-                                        close_btn = close_btn
-                                            .invisible()
-                                            .group_hover(group.clone(), |s| s.visible());
+                                    let mut slot = div()
+                                        .relative()
+                                        .flex_none()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(close_btn);
+                                    if dirty {
+                                        // Unsaved dot in the heading-star
+                                        // (faint) color, centered over the
+                                        // slot; hidden while hovered (the
+                                        // × shows instead).
+                                        slot = slot.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(0.0))
+                                                .left(px(0.0))
+                                                .w_full()
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.0))
+                                                .text_color(t.faint)
+                                                .group_hover(group.clone(), |s| s.invisible())
+                                                .child("●"),
+                                        );
                                     }
-                                    close_btn
+                                    slot
                                 }),
                         ),
                 );
@@ -7368,11 +7432,13 @@ impl WorkspaceView {
 
             // Shortened current-root path + navigation buttons. The
             // shortening budget follows the live sidebar width and
-            // always reserves room for the two icon buttons.
+            // always reserves room for the three nav buttons, which
+            // are full hover-sized boxes (the `..` one doubles as
+            // the future drag-onto-parent target, see TODO.org).
             let root = self.files_root();
             let home = dirs_home();
             let full_display = crate::nav::display_home_path(&root, &home);
-            let max_chars = ((self.sidebar_width - 96.0) / 6.0).clamp(10.0, 60.0) as usize;
+            let max_chars = ((self.sidebar_width - 134.0) / 6.0).clamp(10.0, 60.0) as usize;
             let short_display = crate::nav::shorten_path_for_width(&full_display, max_chars);
             let this_up = this.clone();
             let this_eq = this.clone();
@@ -7401,10 +7467,15 @@ impl WorkspaceView {
                     .child(
                         div()
                             .flex_none()
-                            .px(px(space(1.0)))
+                            .w(px(28.0))
+                            .h(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .rounded_sm()
                             .cursor_pointer()
-                            .text_size(px(12.0))
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.muted)
                             .id("files-nav-up")
                             .tooltip(tip("Go to parent folder (..)", t))
@@ -7427,10 +7498,15 @@ impl WorkspaceView {
                     .child(
                         div()
                             .flex_none()
-                            .px(px(space(1.0)))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .rounded_sm()
                             .cursor_pointer()
-                            .text_size(px(13.0))
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.muted)
                             .id("files-nav-eq")
                             .tooltip(tip("Go to active buffer's folder", t))
@@ -7447,10 +7523,11 @@ impl WorkspaceView {
                     .child(
                         div()
                             .flex_none()
+                            .w(px(28.0))
+                            .h(px(24.0))
                             .flex()
                             .items_center()
-                            .px(px(space(1.0)))
-                            .py(px(2.0))
+                            .justify_center()
                             .rounded_sm()
                             .cursor_pointer()
                             .text_size(px(13.0))
@@ -7476,7 +7553,7 @@ impl WorkspaceView {
                                     cx.stop_propagation();
                                 },
                             )
-                            .child("\u{2302}"),
+                            .child(root_icon(t)),
                     ),
             );
             if let Some(target) = &self.drag_target {
@@ -7656,7 +7733,7 @@ impl WorkspaceView {
                                     // (Pin-style hover reveal; always
                                     // visible while expanded).
                                     let mut tri = div()
-                                        .w(px(12.0))
+                                        .w(px(16.0))
                                         .h(px(18.0))
                                         .flex_none()
                                         .flex()
@@ -7879,7 +7956,10 @@ impl WorkspaceView {
                                         .flex_none()
                                         .bg(gpui::Hsla::transparent_black()),
                                 )
-                                .child(div().w(px(12.0)).flex_none())
+                                // Same width as the directory triangle
+                                // button, so folder and document icons
+                                // share one column.
+                                .child(div().w(px(16.0)).flex_none())
                                 .child(
                                     div()
                                         .flex_none()
@@ -7971,7 +8051,7 @@ impl WorkspaceView {
                 .py(px(space(1.5)))
                 .text_size(px(11.0))
                 .text_color(t.faint)
-                .child("BROWSE"),
+                .child("Browse"),
         );
 
         // Tags
@@ -7981,6 +8061,7 @@ impl WorkspaceView {
             t,
             "tags",
             tag_icon(t),
+            menu_open,
             {
                 let this = this.clone();
                 move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
@@ -8010,8 +8091,10 @@ impl WorkspaceView {
                         .justify_between()
                         .px(px(space(2.0)))
                         .py(px(3.0))
+                        .rounded_sm()
                         .text_size(px(13.0))
                         .cursor_pointer()
+                        .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
                         .on_mouse_down(
                             MouseButton::Left,
                             move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
@@ -8037,6 +8120,7 @@ impl WorkspaceView {
             t,
             "recent",
             clock_icon(t),
+            menu_open,
             {
                 let this = this.clone();
                 move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
@@ -8811,6 +8895,7 @@ impl WorkspaceView {
             .h(px(26.0))
             .px(px(space(3.0)))
             .bg(t.sidebar_bg)
+            .rounded_b(px(crate::minibuffer::corner_radius(cx)))
             .border_t_1()
             .border_color(t.border)
             .text_size(px(12.0));
@@ -9442,9 +9527,30 @@ impl WorkspaceView {
         };
         let t = self.theme;
         let this = cx.entity();
-        let est_h = (items.len() as f32 * 33.0 + 28.0).min(440.0);
+        // Drilled-in submenu page, if any (click swaps menu content).
+        let drilled = self
+            .editor_menu_submenu
+            .and_then(|idx| items.get(idx))
+            .and_then(|it| match it {
+                EditorMenuItem::Submenu { label, items } => Some((label.clone(), items.clone())),
+                _ => None,
+            });
+        let est_h = if let Some((_, sub)) = &drilled {
+            (33.0 * sub.len() as f32 + 46.0).min(440.0)
+        } else {
+            (items
+                .iter()
+                .map(|it| match it {
+                    EditorMenuItem::Separator => 9.0,
+                    EditorMenuItem::ClipRow { .. } => 99.0,
+                    _ => 33.0,
+                })
+                .sum::<f32>()
+                + 10.0)
+                .min(440.0)
+        };
         let (menu_x, menu_y) = adjusted_menu_pos(pos, 260.0, est_h, viewport);
-        // One menu row (label -> action). Submenu rows expand on hover.
+        // One menu row (label -> action). Submenu rows drill in on click.
         fn action_row(
             t: Theme,
             label: String,
@@ -9457,7 +9563,7 @@ impl WorkspaceView {
                 .rounded_sm()
                 .text_size(px(13.0))
                 .cursor_pointer()
-                .hover(|s| s.bg(t.chip_bg))
+                .hover(|s| s.bg(t.selection))
                 .on_mouse_down(
                     MouseButton::Left,
                     move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
@@ -9485,6 +9591,49 @@ impl WorkspaceView {
             .id("editor-menu")
             .track_scroll(&self.editor_menu_scroll)
             .overflow_y_scroll();
+        if let Some((sub_label, sub_items)) = drilled {
+            let ent = this.clone();
+            menu = menu.child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(space(3.0)))
+                    .py(px(space(1.0)))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(space(1.0)))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(16.0))
+                            .text_color(t.muted)
+                            .hover(|s| s.bg(t.selection))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
+                                    ent.update(cx, |ws, cx| {
+                                        ws.editor_menu_submenu = None;
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            )
+                            .child("‹"),
+                    )
+                    .child(div().text_size(px(13.0)).text_color(t.ink).child(sub_label)),
+            );
+            for (slabel, sact) in sub_items {
+                menu = menu.child(action_row(t, slabel, sact, this.clone()));
+            }
+            return menu.into_any_element();
+        }
         for (idx, item) in items.into_iter().enumerate() {
             match item {
                 EditorMenuItem::Separator => {
@@ -9503,10 +9652,7 @@ impl WorkspaceView {
                                action: EditorMenuAction,
                                ws: Entity<WorkspaceView>| {
                         let mut d = div()
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .px(px(space(2.0)))
+                            .px(px(space(3.0)))
                             .py(px(space(1.0)))
                             .rounded_sm()
                             .text_size(px(13.0))
@@ -9524,46 +9670,18 @@ impl WorkspaceView {
                         }
                         d.child(label)
                     };
-                    menu = menu.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .px(px(space(1.0)))
-                            .py(px(2.0))
-                            .child(seg("Cut", cut, EditorMenuAction::Cut, this.clone()))
-                            .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
-                            .child(seg("Copy", copy, EditorMenuAction::Copy, this.clone()))
-                            .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
-                            .child(seg("Paste", paste, EditorMenuAction::Paste, this.clone())),
-                    );
+                    menu = menu
+                        .child(seg("Cut", cut, EditorMenuAction::Cut, this.clone()))
+                        .child(seg("Copy", copy, EditorMenuAction::Copy, this.clone()))
+                        .child(seg("Paste", paste, EditorMenuAction::Paste, this.clone()));
                 }
                 EditorMenuItem::Action { label, action } => {
                     menu = menu.child(action_row(t, label, action, this.clone()));
                 }
-                EditorMenuItem::Submenu { label, items: sub } => {
-                    let group = format!("editor-submenu-{idx}");
-                    let mut panel = div()
-                        .absolute()
-                        .left_full()
-                        .top(px(-4.0))
-                        .flex()
-                        .flex_col()
-                        .min_w(px(180.0))
-                        .bg(t.panel_bg)
-                        .border_1()
-                        .border_color(t.border)
-                        .rounded_md()
-                        .p(px(space(1.0)))
-                        .invisible()
-                        .group_hover(group.clone(), |s| s.visible());
-                    for (slabel, sact) in sub {
-                        panel = panel.child(action_row(t, slabel, sact, this.clone()));
-                    }
+                EditorMenuItem::Submenu { label, items: _sub } => {
+                    let ent = this.clone();
                     menu = menu.child(
                         div()
-                            .relative()
-                            .group(group)
                             .flex()
                             .flex_row()
                             .items_center()
@@ -9573,10 +9691,19 @@ impl WorkspaceView {
                             .rounded_sm()
                             .text_size(px(13.0))
                             .cursor_pointer()
-                            .hover(|s| s.bg(t.chip_bg))
+                            .hover(|s| s.bg(t.selection))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
+                                    ent.update(cx, |ws, cx| {
+                                        ws.editor_menu_submenu = Some(idx);
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            )
                             .child(label)
-                            .child(div().text_color(t.faint).child("›"))
-                            .child(panel),
+                            .child(div().text_color(t.faint).child("›")),
                     );
                 }
             }
@@ -9594,7 +9721,7 @@ impl WorkspaceView {
         };
         let is_dir = path.is_dir();
         // Flip near edges so the menu never opens half off-window.
-        let est_h = if is_dir { 280.0 } else { 360.0 };
+        let est_h = if is_dir { 274.0 } else { 373.0 };
         let (menu_x, menu_y) = adjusted_menu_pos(pos, 240.0, est_h, viewport);
         let shift = self.context_menu_shift;
         let t = self.theme;
@@ -9626,7 +9753,7 @@ impl WorkspaceView {
                 }
                 d.child(label)
             };
-        // Cut | Copy | Paste as one segmented row. With Shift held,
+        // Cut / Copy / Paste as three full rows. With Shift held,
         // Copy becomes Duplicate. Paste is inert without a clipboard
         // entry; its destination is `paste_dest`.
         let clip_row = |paste_dest: PathBuf, this: Entity<WorkspaceView>| {
@@ -9636,10 +9763,7 @@ impl WorkspaceView {
                  this: Entity<WorkspaceView>,
                  f: Box<dyn Fn(&mut WorkspaceView, &mut Context<Self>)>| {
                     let mut d = div()
-                        .flex_1()
-                        .flex()
-                        .justify_center()
-                        .px(px(space(2.0)))
+                        .px(px(space(3.0)))
                         .py(px(space(1.5)))
                         .rounded_sm()
                         .text_size(px(13.0))
@@ -9661,13 +9785,8 @@ impl WorkspaceView {
             let path_c = path.clone();
             let dest_c = paste_dest.clone();
             let paste_enabled = self.file_clipboard.is_some();
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .px(px(space(1.0)))
-                .py(px(2.0))
-                .child(seg(
+            vec![
+                seg(
                     "Cut",
                     true,
                     this.clone(),
@@ -9675,9 +9794,8 @@ impl WorkspaceView {
                         let pc = path_c.clone();
                         move |ws: &mut WorkspaceView, cx: &mut Context<Self>| ws.files_cut(&pc, cx)
                     }),
-                ))
-                .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
-                .child(if shift {
+                ),
+                if shift {
                     seg(
                         "Duplicate",
                         true,
@@ -9701,9 +9819,8 @@ impl WorkspaceView {
                             }
                         }),
                     )
-                })
-                .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
-                .child(seg(
+                },
+                seg(
                     "Paste",
                     paste_enabled,
                     this,
@@ -9712,7 +9829,8 @@ impl WorkspaceView {
                             ws.file_clipboard_paste(&dest_c, cx)
                         }
                     }),
-                ))
+                ),
+            ]
         };
         let parent_of = |p: &Path| {
             p.parent()
@@ -9764,7 +9882,7 @@ impl WorkspaceView {
                     this.clone(),
                     |ws, p, window, cx| ws.prompt_rename(p, window, cx),
                 ))
-                .child(clip_row(path.clone(), this.clone()))
+                .children(clip_row(path.clone(), this.clone()))
                 .child(item(
                     "Copy path".into(),
                     true,
@@ -9848,7 +9966,7 @@ impl WorkspaceView {
                     this.clone(),
                     |ws, p, window, cx| ws.prompt_rename(p, window, cx),
                 ))
-                .child(clip_row(parent_of(&path), this.clone()))
+                .children(clip_row(parent_of(&path), this.clone()))
                 .child(item(
                     "Copy path".into(),
                     true,
@@ -10169,7 +10287,8 @@ where
         .w_full()
         .min_w(px(0.0))
         .px(px(space(2.0)))
-        .py(px(space(1.5)))
+        // Same row height as the buffer/file/tag rows.
+        .py(px(3.0))
         .rounded_sm()
         .text_size(px(13.0))
         // Long names shrink with an ellipsis instead of overflowing.
@@ -10262,7 +10381,9 @@ fn titlebar_button(
         .h(px(26.0))
         .px(px(space(2.0)))
         .rounded_sm()
-        .text_size(px(12.0))
+        // Icon-only boxes (fixed width: search, undo/redo) carry a
+        // larger glyph than the 12px text labels (Focus/Unfocus).
+        .text_size(px(if fixed_w.is_some() { 14.0 } else { 12.0 }))
         .text_color(if enabled { t.ink } else { t.faint })
         .id(format!("titlebar-{label}"))
         .tooltip(tip(tip_text, t));
@@ -10394,10 +10515,12 @@ fn traffic_light(
         )
 }
 
-/// Linux/GNOME headerbar window button (Adwaita-style: flat circular
+/// Linux headerbar window button (Adwaita-style: flat circular
 /// button, symbolic icon drawn from divs so it does not depend on
-/// font glyphs). Sits at the end (right in LTR) of the headerbar:
-/// minimize, zoom/restore, close — the canonical GNOME order.
+/// font glyphs). Sits at the end (right in LTR) of the headerbar.
+/// Which buttons appear is the caller's DE call: GNOME shows close
+/// only (minimize/maximize are not headerbar buttons there); KDE
+/// and other environments show minimize, zoom/restore, close.
 /// Clicks are direct handlers, as with the macOS traffic lights.
 fn header_window_button(
     t: Theme,
@@ -10408,7 +10531,7 @@ fn header_window_button(
 ) -> gpui::Div {
     let icon: gpui::Div = match kind {
         TrafficKind::Minimize => div()
-            .w(px(10.0))
+            .w(px(12.0))
             .h(px(2.0))
             .rounded_full()
             .bg(t.muted)
@@ -10442,14 +10565,14 @@ fn header_window_button(
                     .group_hover(group, |s| s.border_color(t.ink)),
             ),
         TrafficKind::Zoom => div()
-            .w(px(9.0))
-            .h(px(9.0))
+            .w(px(11.0))
+            .h(px(11.0))
             .border_1()
             .border_color(t.muted)
             .rounded(px(2.0))
             .group_hover(group, |s| s.border_color(t.ink)),
         TrafficKind::Close => div()
-            .text_size(px(15.0))
+            .text_size(px(16.0))
             .text_color(t.muted)
             .group_hover(group, |s| s.text_color(t.bg))
             .child("×"),
@@ -10735,6 +10858,37 @@ fn document_icon(t: Theme) -> gpui::Div {
         )
 }
 
+/// Jump-to-root icon for the Files nav row: an up arrow into a
+/// top bar — the root of the tree, as opposed to `..` (one level
+/// up). Deliberately just three open strokes at text-glyph weight,
+/// so it sits quietly next to the plain `..` and `=` glyphs
+/// instead of reading as a dense little drawing. 16px box.
+fn root_icon(t: Theme) -> gpui::Canvas<()> {
+    let color = t.muted;
+    gpui::canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds, (), window, _cx| {
+            let o = bounds.origin;
+            let mut pb = gpui::PathBuilder::stroke(px(1.1));
+            // Root bar at the top.
+            pb.move_to(gpui::point(o.x + px(3.0), o.y + px(2.5)));
+            pb.line_to(gpui::point(o.x + px(13.0), o.y + px(2.5)));
+            // Arrowhead pointing up at the bar.
+            pb.move_to(gpui::point(o.x + px(4.0), o.y + px(9.0)));
+            pb.line_to(gpui::point(o.x + px(8.0), o.y + px(4.5)));
+            pb.line_to(gpui::point(o.x + px(12.0), o.y + px(9.0)));
+            // Shaft.
+            pb.move_to(gpui::point(o.x + px(8.0), o.y + px(4.5)));
+            pb.line_to(gpui::point(o.x + px(8.0), o.y + px(14.0)));
+            if let Ok(path) = pb.build() {
+                let _ = window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+}
+
 /// Trash-can icon (lid + bin + slats).
 fn trash_icon(t: Theme) -> gpui::Div {
     div()
@@ -10798,6 +10952,7 @@ fn section_header<F>(
     t: Theme,
     _id: &str,
     icon: gpui::Div,
+    menu_open: bool,
     on_click: F,
 ) -> gpui::Div
 where
@@ -10810,7 +10965,9 @@ where
         .gap(px(space(1.0)))
         .px(px(space(2.0)))
         .py(px(space(1.5)))
+        .rounded_sm()
         .cursor_pointer()
+        .hover(|s| if menu_open { s } else { s.bg(t.chip_bg) })
         .on_mouse_down(MouseButton::Left, on_click)
         .child(div().flex_none().flex().items_center().child(icon))
         .child(
@@ -10856,6 +11013,23 @@ impl Render for WorkspaceView {
         // The leading box matches the trailing width so the title
         // stays truly centered on Linux.
         let on_linux = cfg!(target_os = "linux");
+        // Window corner radius by Linux DE convention (GNOME 15px,
+        // KDE 5px, others square), square when maximized/fullscreen.
+        // Published to platform effects and to the minibuffer (the
+        // bottom-most bar while open) every frame; the root, header
+        // and echo/minibuffer backgrounds round with the same value
+        // so no square bar pokes out of a rounded corner.
+        let de = orgpaper_platform::desktop_environment();
+        let maximized = window.is_maximized();
+        let corner_radius = if on_linux {
+            orgpaper_platform::window_corner_radius_px(de, maximized || window.is_fullscreen())
+        } else {
+            0.0
+        };
+        if on_linux {
+            window.set_client_corner_radii(gpui::Corners::all(px(corner_radius)));
+        }
+        cx.set_global(crate::minibuffer::WindowCornerRadius(corner_radius));
         // Focus / Search / Undo-Redo live in the title bar. Their side
         // follows the OS window-control position: right on macOS,
         // left on Linux. Both header side boxes share one width so
@@ -10872,7 +11046,7 @@ impl Render for WorkspaceView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(space(1.0)))
                 .child(titlebar_button(
                     t,
                     if self.focus_mode {
@@ -10957,37 +11131,43 @@ impl Render for WorkspaceView {
                 ))
         };
         let header_trailing: gpui::Div = if on_linux {
-            let maximized = window.is_maximized();
-            div()
+            // GNOME headerbars carry no minimize/maximize buttons
+            // (close only, at the end); KDE and other environments
+            // show all three. The fixed trailing box keeps the
+            // centered title centered either way.
+            let mut trailing = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_end()
-                .gap(px(6.0))
-                .pr(px(8.0))
+                .gap(px(space(1.0)))
+                .pr(px(space(2.0)))
                 .w(px(150.0))
-                .flex_none()
-                .child(header_window_button(
-                    t,
-                    TrafficKind::Minimize,
-                    maximized,
-                    "win-min",
-                    traffic_ws.clone(),
-                ))
-                .child(header_window_button(
-                    t,
-                    TrafficKind::Zoom,
-                    maximized,
-                    "win-zoom",
-                    traffic_ws.clone(),
-                ))
-                .child(header_window_button(
-                    t,
-                    TrafficKind::Close,
-                    maximized,
-                    "win-close",
-                    traffic_ws.clone(),
-                ))
+                .flex_none();
+            if de != orgpaper_platform::DesktopEnvironment::Gnome {
+                trailing = trailing
+                    .child(header_window_button(
+                        t,
+                        TrafficKind::Minimize,
+                        maximized,
+                        "win-min",
+                        traffic_ws.clone(),
+                    ))
+                    .child(header_window_button(
+                        t,
+                        TrafficKind::Zoom,
+                        maximized,
+                        "win-zoom",
+                        traffic_ws.clone(),
+                    ));
+            }
+            trailing.child(header_window_button(
+                t,
+                TrafficKind::Close,
+                maximized,
+                "win-close",
+                traffic_ws.clone(),
+            ))
         } else {
             div()
                 .flex()
@@ -11129,6 +11309,7 @@ impl Render for WorkspaceView {
             .size_full()
             .relative()
             .bg(t.bg)
+            .rounded(px(corner_radius))
             .text_color(t.ink)
             .font_family(crate::theme::UI_FONT)
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
@@ -11152,6 +11333,7 @@ impl Render for WorkspaceView {
                     .items_center()
                     .h(px(if on_linux { 44.0 } else { 38.0 }))
                     .bg(t.sidebar_bg)
+                    .rounded_t(px(corner_radius))
                     .border_b_1()
                     .border_color(t.border)
                     .window_control_area(gpui::WindowControlArea::Drag)

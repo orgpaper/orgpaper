@@ -21,6 +21,22 @@ actions!(
     [MbBackspace, MbDelete, MbLeft, MbRight, MbHome, MbEnd,]
 );
 
+/// Window corner radius for the bottom corners, published by the
+/// workspace every frame (Linux DE convention; 0 when square,
+/// maximized or fullscreen). The minibuffer is the bottom-most bar
+/// while open, so its background rounds with the window.
+#[derive(Clone, Copy)]
+pub struct WindowCornerRadius(pub f32);
+
+impl gpui::Global for WindowCornerRadius {}
+
+/// Current published window corner radius (0 before first publish).
+pub fn corner_radius(cx: &App) -> f32 {
+    cx.try_global::<WindowCornerRadius>()
+        .map(|g| g.0)
+        .unwrap_or(0.0)
+}
+
 pub fn bind_minibuffer_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", MbBackspace, Some("Minibuffer")),
@@ -702,7 +718,9 @@ impl Render for MinibufferView {
             .collect();
         // Position counter only makes sense for list modes
         // (find-file, palette, buffers...); confirm/text prompts
-        // have no candidate position to show.
+        // have no candidate position to show. It precedes the prompt
+        // (Vertico-style: `*/9  Find file: <path>`), as its own flex
+        // item; the row gap separates it from the prompt.
         let counter_label = if matches!(
             self.state.mode,
             MiniMode::FindFile
@@ -713,16 +731,19 @@ impl Render for MinibufferView {
                 | MiniMode::Capture
         ) {
             if total == 0 {
-                "*/0 ".to_string()
+                "*/0".to_string()
             } else if self.state.input_selected {
-                format!("*/{total} ")
+                format!("*/{total}")
             } else {
-                format!("{}/{} ", self.state.selected + 1, total)
+                format!("{}/{}", self.state.selected + 1, total)
             }
         } else {
             String::new()
         };
-        let input_row = div()
+        // The prompt takes only its natural width and the input the
+        // remaining space, so the typed text starts right after the
+        // prompt — not at a proportional (e.g. 2fr:1fr) column.
+        let mut input_row = div()
             .flex()
             .flex_row()
             .items_center()
@@ -733,19 +754,22 @@ impl Render for MinibufferView {
                 t.selection
             } else {
                 t.panel_bg
-            })
+            });
+        if !counter_label.is_empty() {
+            input_row = input_row.child(div().flex_none().text_color(t.muted).child(counter_label));
+        }
+        let input_row = input_row
             .child(
                 div()
-                    .flex_grow(2.0)
-                    .flex_basis(px(0.0))
+                    .flex_shrink(1.0)
                     .min_w(px(0.0))
+                    .truncate()
                     .text_color(t.muted)
-                    .child(format!("{prompt}{counter_label}")),
+                    .child(prompt.trim_end().to_string()),
             )
             .child(
                 div()
-                    .flex_grow(1.0)
-                    .flex_basis(px(0.0))
+                    .flex_1()
                     .min_w(px(0.0))
                     .child(MbInputElement { view: cx.entity() }),
             );
@@ -765,6 +789,7 @@ impl Render for MinibufferView {
             .on_action(cx.listener(Self::on_end))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .bg(t.panel_bg)
+            .rounded_b(px(corner_radius(cx)))
             .border_t_1()
             .border_color(t.border)
             .px(px(crate::theme::space(3.0)))

@@ -67,11 +67,28 @@ fn main() {
             }),
             None,
         );
+        // Linux CSD corners are painted rounded by the app (see
+        // WorkspaceView render); the surface must be transparent
+        // outside the arcs or the corners stay square. Square
+        // environments (and other OSes) keep the opaque default.
+        #[cfg(target_os = "linux")]
+        let window_background = if orgpaper_platform::window_corner_radius_px(
+            orgpaper_platform::desktop_environment(),
+            false,
+        ) > 0.0
+        {
+            gpui::WindowBackgroundAppearance::Transparent
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        };
+        #[cfg(not(target_os = "linux"))]
+        let window_background = gpui::WindowBackgroundAppearance::Opaque;
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar,
                 window_decorations,
+                window_background,
                 ..Default::default()
             },
             move |window, cx| {

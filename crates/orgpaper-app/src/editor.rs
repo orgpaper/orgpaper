@@ -93,9 +93,14 @@ pub fn bind_editor_keys(cx: &mut App) {
 const PAGE_PAD_X: f32 = 20.0;
 const PAGE_PAD_TOP: f32 = 28.0;
 const PAGE_MAX_WIDTH: f32 = 780.0;
-/// Fringe width reserved left of the text column for fold
-/// indicators. Always reserved, so toggling never shifts text.
-const FRINGE_W: f32 = 18.0;
+/// Fold chevron glyph width in the gutter left of the text column.
+/// The chevron column is always reserved, so toggling folds never
+/// shifts text.
+const CHEVRON_W: f32 = 8.0;
+/// Equal gap between adjacent gutter columns — fold chevron,
+/// line numbers, text — so the three read as one marginalia group
+/// whether line numbers are shown or not.
+const GUTTER_GAP: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableMode {
@@ -551,12 +556,14 @@ struct LayoutCache {
     bounds: Bounds<Pixels>,
     content_x: f32,
     content_w: f32,
-    /// Width reserved left of the text column for line numbers
-    /// (0 when line numbers are off).
+    /// Width reserved left of the text column for the gutter:
+    /// `[chevron][gap]` plus, when line numbers are on, the numbers
+    /// column. The chevron glyph's left edge sits at `-gutter_w`.
     gutter_w: f32,
-    /// Line-number strip width inside `gutter_w` (0 when off);
-    /// the remainder of the gutter is the always-on fringe strip
-    /// that sits BEFORE the numbers.
+    /// Line-number column width inside `gutter_w` (0 when off):
+    /// the widest number's glyphs plus the gap to the text column.
+    /// The remainder of the gutter is the chevron column that sits
+    /// BEFORE the numbers.
     numbers_w: f32,
     entries: Vec<LayoutEntry>,
     y_tops: Vec<f32>,
@@ -5016,15 +5023,33 @@ fn build_layout(
     let dec = view.decorations.clone().expect("decorations ensured");
     let bw = f32::from(bounds.right() - bounds.left());
     let bh = f32::from(bounds.bottom() - bounds.top());
-    // Line-number gutter: width grows with the digit count; the
+    // Gutter columns packed with one equal gap between neighbours:
+    // `[chevron][gap][numbers][gap][text]` (numbers column dropped
+    // when off: `[chevron][gap][text]`). The numbers column is sized
+    // by the widest number actually shaped, so the chevron keeps the
+    // same distance to the numbers column at any file length; the
     // text column shifts right (and narrows) to make room.
     let numbers_w = if view.line_numbers {
-        let digits = dec.lines.len().max(1).to_string().len() as f32;
-        digits * 8.0 + 20.0
+        let max_num = dec.lines.len().max(1).to_string();
+        let run = TextRun {
+            len: max_num.len(),
+            font: window.text_style().font(),
+            color: view.theme.faint,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(
+            SharedString::from(max_num.clone()),
+            px(12.0),
+            &[run],
+            None,
+        );
+        f32::from(shaped.x_for_index(max_num.len())) + GUTTER_GAP
     } else {
         0.0
     };
-    let gutter_w = FRINGE_W + numbers_w;
+    let gutter_w = numbers_w + GUTTER_GAP + CHEVRON_W;
     let content_w = (bw - PAGE_PAD_X * 2.0 - gutter_w)
         .min(PAGE_MAX_WIDTH)
         .max(120.0);
@@ -5150,12 +5175,13 @@ fn build_layout(
         // ideal; v1 shapes all and relies on the text-system cache).
         let visual = view.build_text_visual(idx, line, window, content_w);
         y_tops.push(y);
-        // Fringe fold indicator hitbox for foldable header lines.
+        // Fold indicator hitbox for foldable header lines: the
+        // chevron glyph plus the gap toward the numbers/text column.
         if dec.folds.iter().any(|f| f.key == line.src_start) {
             fold_hits.push(FoldHit {
                 x: -gutter_w,
                 y,
-                w: FRINGE_W,
+                w: CHEVRON_W + GUTTER_GAP,
                 h: visual.line_height,
                 key: line.src_start,
             });
@@ -5484,7 +5510,7 @@ fn paint_layout(
                     None,
                 );
                 let nw = f32::from(shaped.x_for_index(num_str.len()));
-                let gx = entry_origin.x - px(nw) - px(8.0);
+                let gx = entry_origin.x - px(nw) - px(GUTTER_GAP);
                 let _ = shaped.paint(
                     point(gx, entry_origin.y),
                     px(h.min(30.0)),
@@ -5495,12 +5521,14 @@ fn paint_layout(
                 );
             }
         }
-        // Fringe fold/unfold indicator: a thin chevron icon drawn
-        // centered in the fringe strip (before line numbers).
+        // Fold/unfold indicator: a thin chevron icon in the gutter's
+        // chevron column (before line numbers), one equal gap away
+        // from the numbers column — or from the text when numbers
+        // are off.
         if let LayoutEntry::Text(t) = entry {
             if dec_has_fold(view, t.src_start) {
                 let folded = view.folds.contains(&t.src_start);
-                let cxp = entry_origin.x - px(cache.gutter_w) + px(FRINGE_W / 2.0);
+                let cxp = entry_origin.x - px(cache.gutter_w) + px(CHEVRON_W / 2.0);
                 let cyp = entry_origin.y + px(t.line_height / 2.0);
                 let mut pb = gpui::PathBuilder::stroke(px(1.3));
                 if folded {
