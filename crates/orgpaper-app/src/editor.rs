@@ -545,7 +545,11 @@ fn table_markup_spans(doc: &Document, full_text: &str) -> Vec<MarkupSpan> {
             continue;
         };
         let marker = m.kind().marker();
-        let dlen = raw.chars().take_while(|c| *c == marker).count();
+        let dlen = raw
+            .chars()
+            .take_while(|c| *c == marker)
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
         if dlen == 0 || dlen * 2 >= raw.len() {
             continue;
         }
@@ -5368,13 +5372,38 @@ impl EditorView {
             // expanded to a byte-indexed table after the loop. Indexing
             // by char ordinal instead shifts the caret right on
             // multi-byte (e.g. Ukrainian) text.
-            for (di, _ch) in expanded.char_indices() {
-                let frac = if expanded.len() == 0 {
-                    0
-                } else {
-                    di * (seg.src_end - seg.src_start) / expanded.len().max(1)
-                };
-                disp_points.push((seg_disp_start + di, seg.src_start + frac));
+            // Plain segments (display == source slice) map exactly by
+            // lockstep; transformed segments (chips, humanized
+            // timestamps) have no char correspondence and keep the
+            // proportional approximation — their endpoints still come
+            // from breakpoints, and spell runs never split them (see
+            // the spell branch below).
+            let plain = seg.display == self.buffer.text[seg.src_start..seg.src_end];
+            if plain {
+                let mut dp = seg_disp_start;
+                let mut sp = seg.src_start;
+                for ch in seg.display.chars() {
+                    if ch == '\t' {
+                        // The four expansion spaces all belong to the tab.
+                        for k in 0..4 {
+                            disp_points.push((dp + k, sp));
+                        }
+                        dp += 4;
+                    } else {
+                        disp_points.push((dp, sp));
+                        dp += ch.len_utf8();
+                    }
+                    sp += ch.len_utf8();
+                }
+            } else {
+                for (di, _ch) in expanded.char_indices() {
+                    let frac = if expanded.len() == 0 {
+                        0
+                    } else {
+                        di * (seg.src_end - seg.src_start) / expanded.len().max(1)
+                    };
+                    disp_points.push((seg_disp_start + di, seg.src_start + frac));
+                }
             }
             display.push_str(&expanded);
             if expanded.is_empty() {
@@ -5422,10 +5451,30 @@ impl EditorView {
                     if b_src <= a_src {
                         continue;
                     }
-                    let a_disp =
-                        seg_disp_start + (a_src - seg.src_start) * expanded.len() / seg_src_len;
-                    let b_disp =
-                        seg_disp_start + (b_src - seg.src_start) * expanded.len() / seg_src_len;
+                    // Source byte offset -> display byte offset within
+                    // this segment. Plain segments map exactly
+                    // (tabs!); transformed ones fall back to
+                    // proportional + boundary clamp. Proportional
+                    // alone can land mid-char and panics GPUI shaping
+                    // (crash_1.log) — never emit that.
+                    let map_rel = |src_off: usize| -> usize {
+                        if plain {
+                            if let Some(d) = disp_offset_for_src(&seg.display, &expanded, src_off) {
+                                return d;
+                            }
+                        }
+                        crate::buffer::clamp_boundary(
+                            &expanded,
+                            src_off * expanded.len() / seg_src_len,
+                        )
+                    };
+                    let a_rel = map_rel(a_src - seg.src_start);
+                    let b_rel = map_rel(b_src - seg.src_start);
+                    if b_rel <= a_rel {
+                        continue;
+                    }
+                    let a_disp = seg_disp_start + a_rel;
+                    let b_disp = seg_disp_start + b_rel;
                     runs.push(TextRun {
                         len: b_disp.saturating_sub(a_disp),
                         font: font.clone(),
@@ -5468,6 +5517,27 @@ impl EditorView {
             if let Some(&(_, last_src)) = disp_points.last() {
                 disp_to_src[display.len()] = last_src;
             }
+        }
+        // Defense in depth: GPUI slices `display` at cumulative run
+        // ends and panics on a mid-char boundary (crash_1.log). Snap
+        // every boundary to a char boundary and drop empty pieces.
+        {
+            let lens: Vec<usize> = runs.iter().map(|r| r.len).collect();
+            let fixed = sanitize_run_lens(&display, &lens);
+            if fixed != lens {
+                let mut it = fixed.into_iter();
+                let mut kept: Vec<TextRun> = Vec::with_capacity(runs.len());
+                for mut r in runs {
+                    if let Some(l) = it.next() {
+                        r.len = l;
+                        kept.push(r);
+                    }
+                }
+                runs = kept;
+            }
+            debug_assert!(
+                runs.iter().map(|r| r.len).sum::<usize>() == display.len() || display.is_empty()
+            );
         }
         // Marked (IME) range underline is applied by splitting runs after
         // the fact is complex; the marked text is painted with underline
@@ -5904,6 +5974,67 @@ fn expand_tabs(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Exact byte offset in `expanded` (= `expand_tabs(display)`) for the
+/// byte offset `off` into `display`. Valid only when `off` is a char
+/// boundary of `display`: a tab advances 4 bytes in the expansion,
+/// every other char its own UTF-8 length. Returns None when `off` is
+/// not reachable (mid-char). This replaces proportional rescaling,
+/// which lands inside multi-byte chars whenever a tab (or any other
+/// length-changing step) makes the two lengths differ — the crash in
+/// crash_1.log (`в` at display bytes 11..13, mapped end 12).
+fn disp_offset_for_src(display: &str, expanded: &str, off: usize) -> Option<usize> {
+    let mut src_pos = 0usize;
+    let mut disp_pos = 0usize;
+    for ch in display.chars() {
+        if src_pos == off {
+            return Some(disp_pos);
+        }
+        src_pos += ch.len_utf8();
+        disp_pos += if ch == '\t' { 4 } else { ch.len_utf8() };
+    }
+    if src_pos == off && disp_pos == expanded.len() {
+        return Some(disp_pos);
+    }
+    None
+}
+
+/// Run lengths for `display` with every cumulative boundary snapped
+/// down to a char boundary (and zero-length pieces dropped). The
+/// final boundary always lands on `display.len()` so the lengths sum
+/// to the shaped text. Defense in depth before `shape_line`: GPUI
+/// slices the text at cumulative run ends and panics on mid-char cuts.
+fn sanitize_run_lens(display: &str, lens: &[usize]) -> Vec<usize> {
+    if display.is_empty() {
+        return Vec::new();
+    }
+    let mut bounds: Vec<usize> = Vec::with_capacity(lens.len());
+    let mut cum = 0usize;
+    for &l in lens {
+        cum = (cum + l).min(display.len());
+        bounds.push(if cum < display.len() {
+            crate::buffer::clamp_boundary(display, cum)
+        } else {
+            cum
+        });
+    }
+    match bounds.last_mut() {
+        Some(last) => *last = display.len(),
+        None => return vec![display.len()],
+    }
+    let mut out = Vec::with_capacity(bounds.len());
+    let mut prev = 0usize;
+    for b in bounds {
+        if b > prev {
+            out.push(b - prev);
+            prev = b;
+        }
+    }
+    if out.is_empty() {
+        out.push(display.len());
+    }
+    out
 }
 
 /// How long after the last edit the word under the caret stays
@@ -8995,6 +9126,33 @@ mod tests {
         assert_eq!(neighbor_in_rows(&rows, 3, 0, false), Some((2, 1)));
         assert_eq!(neighbor_in_rows(&rows, 0, 0, false), None); // first cell
         assert_eq!(neighbor_in_rows(&rows, 9, 0, true), None); // unknown row
+    }
+
+    #[test]
+    fn spell_runs_on_tab_expanded_cyrillic_are_char_boundary_aligned() {
+        // Regression for crash_1.log: source "\t абгв x" is 12 bytes,
+        // the tab expands to 4 spaces (15 display bytes). Proportional
+        // mapping of a misspelling ending at source byte 10 gave
+        // display byte 12 — inside 'в' (11..13) — and GPUI panicked
+        // slicing the run. The exact lockstep map gives 13.
+        let display = "\t абгв x";
+        let expanded = expand_tabs(display);
+        assert_eq!(expanded.len(), 15);
+        assert_eq!(disp_offset_for_src(display, &expanded, 0), Some(0));
+        assert_eq!(disp_offset_for_src(display, &expanded, 2), Some(5));
+        assert_eq!(disp_offset_for_src(display, &expanded, 10), Some(13));
+        assert_eq!(disp_offset_for_src(display, &expanded, 12), Some(15));
+        // Mid-char source offsets are unreachable, never guessed.
+        assert_eq!(disp_offset_for_src(display, &expanded, 3), None);
+        for b in [0usize, 5, 13, 15] {
+            assert!(expanded.is_char_boundary(b), "boundary {b}");
+        }
+        // The sanitizer snaps the old proportional lengths [5, 7, 3]
+        // (cumulative 5, 12, 15) down to char boundaries: 12 -> 11.
+        assert_eq!(sanitize_run_lens(&expanded, &[5, 7, 3]), vec![5, 6, 4]);
+        assert_eq!(sanitize_run_lens(&expanded, &[15]), vec![15]);
+        assert_eq!(sanitize_run_lens("", &[3]), Vec::<usize>::new());
+        assert_eq!(sanitize_run_lens(&expanded, &[]), vec![15]);
     }
 
     #[test]
