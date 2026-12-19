@@ -9252,6 +9252,33 @@ mod tests {
     }
 
     #[test]
+    fn spell_runs_on_tab_expanded_cyrillic_are_char_boundary_aligned() {
+        // Regression for crash_1.log: source "\t абгв x" is 12 bytes,
+        // the tab expands to 4 spaces (15 display bytes). Proportional
+        // mapping of a misspelling ending at source byte 10 gave
+        // display byte 12 — inside 'в' (11..13) — and GPUI panicked
+        // slicing the run. The exact lockstep map gives 13.
+        let display = "\t абгв x";
+        let expanded = expand_tabs(display);
+        assert_eq!(expanded.len(), 15);
+        assert_eq!(disp_offset_for_src(display, &expanded, 0), Some(0));
+        assert_eq!(disp_offset_for_src(display, &expanded, 2), Some(5));
+        assert_eq!(disp_offset_for_src(display, &expanded, 10), Some(13));
+        assert_eq!(disp_offset_for_src(display, &expanded, 12), Some(15));
+        // Mid-char source offsets are unreachable, never guessed.
+        assert_eq!(disp_offset_for_src(display, &expanded, 3), None);
+        for b in [0usize, 5, 13, 15] {
+            assert!(expanded.is_char_boundary(b), "boundary {b}");
+        }
+        // The sanitizer snaps the old proportional lengths [5, 7, 3]
+        // (cumulative 5, 12, 15) down to char boundaries: 12 -> 11.
+        assert_eq!(sanitize_run_lens(&expanded, &[5, 7, 3]), vec![5, 6, 4]);
+        assert_eq!(sanitize_run_lens(&expanded, &[15]), vec![15]);
+        assert_eq!(sanitize_run_lens("", &[3]), Vec::<usize>::new());
+        assert_eq!(sanitize_run_lens(&expanded, &[]), vec![15]);
+    }
+
+    #[test]
     fn word_range_spaces_and_punct_do_not_recurse() {
         assert_eq!(word_range_at("a  b", 2), (2, 2));
         assert_eq!(word_range_at("a = b", 2), (2, 2));
@@ -9466,33 +9493,6 @@ mod tests {
         assert_eq!(neighbor_in_rows(&rows, 3, 0, false), Some((2, 1)));
         assert_eq!(neighbor_in_rows(&rows, 0, 0, false), None); // first cell
         assert_eq!(neighbor_in_rows(&rows, 9, 0, true), None); // unknown row
-    }
-
-    #[test]
-    fn spell_runs_on_tab_expanded_cyrillic_are_char_boundary_aligned() {
-        // Regression for crash_1.log: source "\t абгв x" is 12 bytes,
-        // the tab expands to 4 spaces (15 display bytes). Proportional
-        // mapping of a misspelling ending at source byte 10 gave
-        // display byte 12 — inside 'в' (11..13) — and GPUI panicked
-        // slicing the run. The exact lockstep map gives 13.
-        let display = "\t абгв x";
-        let expanded = expand_tabs(display);
-        assert_eq!(expanded.len(), 15);
-        assert_eq!(disp_offset_for_src(display, &expanded, 0), Some(0));
-        assert_eq!(disp_offset_for_src(display, &expanded, 2), Some(5));
-        assert_eq!(disp_offset_for_src(display, &expanded, 10), Some(13));
-        assert_eq!(disp_offset_for_src(display, &expanded, 12), Some(15));
-        // Mid-char source offsets are unreachable, never guessed.
-        assert_eq!(disp_offset_for_src(display, &expanded, 3), None);
-        for b in [0usize, 5, 13, 15] {
-            assert!(expanded.is_char_boundary(b), "boundary {b}");
-        }
-        // The sanitizer snaps the old proportional lengths [5, 7, 3]
-        // (cumulative 5, 12, 15) down to char boundaries: 12 -> 11.
-        assert_eq!(sanitize_run_lens(&expanded, &[5, 7, 3]), vec![5, 6, 4]);
-        assert_eq!(sanitize_run_lens(&expanded, &[15]), vec![15]);
-        assert_eq!(sanitize_run_lens("", &[3]), Vec::<usize>::new());
-        assert_eq!(sanitize_run_lens(&expanded, &[]), vec![15]);
     }
 
     #[test]
