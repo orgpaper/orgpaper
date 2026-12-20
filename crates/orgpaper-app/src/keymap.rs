@@ -575,12 +575,6 @@ impl Keymap {
         Keymap::build(emacs_bindings())
     }
 
-    /// Emacs bindings with the agenda toggle rebound to the
-    /// configured sequence (falls back to C-c a).
-    pub fn new_with_agenda_key(agenda_seq: Option<Vec<Chord>>) -> Keymap {
-        Self::new_with_keys(agenda_seq, None, None)
-    }
-
     /// As above, plus sidebar/inspector toggle sequences from
     /// config (defaults C-c s / C-c i).
     pub fn new_with_keys(

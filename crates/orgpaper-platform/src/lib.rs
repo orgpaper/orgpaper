@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 mod darwin;
+#[allow(dead_code)] // constructed only on platforms without a v1 backend
 mod fallback;
 #[cfg(target_os = "linux")]
 mod linux;

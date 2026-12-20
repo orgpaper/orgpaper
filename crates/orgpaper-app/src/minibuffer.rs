@@ -57,7 +57,6 @@ pub enum Payload {
     CaptureKey(String),
     SearchEntry(PathBuf, usize),
     TextInput,
-    Confirm(String),
 }
 
 #[derive(Debug, Clone)]
