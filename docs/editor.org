@@ -40,7 +40,7 @@ recomputes only affected lines (=rebuild_affected=).
 | =Table=                     | table lines handed to the table widget                             | Full (widget, below)                        |
 | =HorizontalRule=            | 5+ dashes only (text test, not CST)                                | faint empty line (hidden unless reveal-all) |
 | =Keyword=                   | every =#+KEY:= line                                                  | key muted, value mono muted; `#+RESULTS:` gets a chip |
-| =GreaterBlock= / =CenterBlock= | quote/center/special/verse block lines                            | left bar + 12px indent; begin line is a label chip (` Note `, warning/tip colored), end line hidden; center lines centered; foldable |
+| =GreaterBlock= / =CenterBlock= | quote/center/special/verse block lines                            | left bar + 12px indent; begin line is a label chip (` Note `, warning/tip colored) only while the caret is outside the block (raw `#+begin_…` inside), end line faint raw text; center lines centered in live mode only; foldable |
 | =CommentBlock=              | =#+BEGIN_COMMENT= … =#+END_COMMENT=                                 | header like src; body muted mono            |
 | =ExportBlock=               | =#+BEGIN_EXPORT= … =#+END_EXPORT=                                   | header like src; body highlighted like src (raw, never exported) |
 | =DynamicHeader=             | =#+BEGIN:= / =#+END:= lines of dynamic blocks                      | header like src; interior is ordinary body (nothing is generated) |
@@ -71,18 +71,19 @@ Only four object kinds get segments; the match ends in `_ => {}`:
 | Footnote reference | Full        | superscript label (or muted chip for unmappable labels); click/RET/Ctrl+click jumps to the definition   |
 | Macro             | Visual only  | `{{{name}}}` chip plus the `#+MACRO:`-defined expansion (or the raw arguments for undefined macros, e.g. `results`); body markup not re-parsed |
 | Citation          | Visual only  | muted `@key` chips; style/prefix/suffix muted text. No citation processor or bibliography resolution     |
-| Inline src        | Visual only  | language chip + body with the naive src highlighter (no execution)                                      |
-| Inline babel call | Visual only  | callee chip + `(args)` as a code span, no highlighting, no execution                                    |
-| Target / radio target | Visual only | name chip; radio occurrences in prose are muted text (via the orgcst query). No follow action in v1     |
-| Export snippet    | Visual only  | `@@backend` chip + raw muted content (never rendered to that backend)                                   |
+| Inline src        | Visual only  | muted language word + plain space + body with the naive src highlighter (no execution)                    |
+| Inline babel call | Visual only  | muted callee word + plain space + `(args)` as a code span, no highlighting, no execution                  |
+| Target / radio target | Visual only | chip label keeps the brackets (`<<anchor>>` / `<<<radio>>>`); radio occurrences in prose are link-styled and follow to the definition via org-open-at-point/Ctrl+click (definition jumps to first occurrence) |
+| Export snippet    | Visual only  | one continuous code span including `@@backend:` and the closing `@@` (never rendered to that backend)     |
 | LaTeX fragment    | Visual only  | raw text muted (no preview in v1)                                                                       |
 | Line break        | Visual only  | `\\` drawn faint; a real forced break is export semantics, not live layout                              |
-| Ordered number    | Visual only  | computed counter (`[@20]` start honored) as a chip; source number revealed on caret                     |
+| Ordered number    | Visual only  | computed counter (`[@20]` start honored) as plain text (no chip); source number revealed on caret         |
 | Descriptive term  | Styled       | term bold (markup pieces keep their styles), ` ::` hidden until reveal                                  |
 
-All chips share one grammar: a single padding space inside each
-side of the chip background, with an adjacent source space
-swallowed into the chip range so nothing doubles or sticks.
+Chips carry one padding space inside each side of the chip
+background, purely visually: source spaces around an element are
+never consumed into a chip range (they stay ordinary text), so
+caret mapping around chips stays exact.
 
 Still raw (parsed, shown byte-for-byte): diary sexps,
 property-drawer contents beyond muting (values are plain muted
@@ -147,7 +148,7 @@ extension png/jpg/jpeg/gif/webp/svg/bmp/ico/avif — the extension is
 the mimetype proxy; dimensions are sniffed from the bytes). A
 =description= (= [[file:img.png][My workspace]]=) or an affiliated
 =#+CAPTION:= (whose keyword line then hides) shows as a muted
-caption under the image. A missing/unloadable file paints a grey
+caption above the image (inside the same clickable entry). A missing/unloadable file paints a grey
 placeholder box naming the file. Still link text: image links
 mid-paragraph and inside table cells (v1 scope limit).
 
