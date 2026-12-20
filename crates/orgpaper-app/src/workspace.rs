@@ -2370,6 +2370,7 @@ impl WorkspaceView {
         }
         if let Some(off) = target {
             self.focused_editor().update(cx, |e, ecx| {
+                e.reveal_offset(off);
                 e.buffer.collapse(off);
                 ecx.notify();
             });
@@ -6123,8 +6124,10 @@ impl WorkspaceView {
                     None => {
                         // Emacs also searches the agenda files; fall
                         // back to the index with an exact normalized
-                        // title match (unsaved buffers invisible, same
-                        // limitation as `id:` links).
+                        // title match, then to any open buffer (live
+                        // text, unsaved content counts). Files outside
+                        // org_dir that were never opened are invisible
+                        // to both fallbacks, like `id:` links.
                         let want =
                             orgpaper_core::link::normalize_title(heading.trim_start_matches('*'));
                         let mut hits: Vec<_> = self
@@ -6137,7 +6140,39 @@ impl WorkspaceView {
                             })
                             .collect();
                         if hits.is_empty() {
-                            self.set_status(format!("No heading {heading:?}"), cx);
+                            let mut buffer_hit: Option<(PathBuf, usize)> = None;
+                            for cand in &self.editors {
+                                let (btext, bpath) = {
+                                    let b = &cand.read(cx).buffer;
+                                    (b.text.clone(), b.path.clone())
+                                };
+                                let Some(bpath) = bpath else { continue };
+                                let bdoc = orgcst::parse_with(
+                                    &btext,
+                                    &self.service.config().core.parse_config(),
+                                );
+                                if let Some(off) =
+                                    orgpaper_core::link::find_heading(&bdoc, &heading)
+                                {
+                                    buffer_hit = Some((bpath, off));
+                                    break;
+                                }
+                            }
+                            match buffer_hit {
+                                Some((p, off)) => {
+                                    self.open_file(&p, None, cx);
+                                    let ed2 = self.focused_editor();
+                                    ed2.update(cx, |e, ecx| {
+                                        e.reveal_offset(off);
+                                        e.buffer.collapse(off.min(e.buffer.text.len()));
+                                        ecx.notify();
+                                    });
+                                    if let Some(w) = window.as_deref_mut() {
+                                        self.focus_editor_view(w, cx);
+                                    }
+                                }
+                                None => self.set_status(format!("No heading {heading:?}"), cx),
+                            }
                         } else {
                             let first = hits.remove(0);
                             let ambiguous = !hits.is_empty();

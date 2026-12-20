@@ -211,13 +211,17 @@ struct TextVisual {
     height: f32,
     block: BlockClass,
     caret_style: Option<RunStyle>,
+    /// First-row x offset (block indent + list continuation shift),
+    /// used for the caret on empty lines whose trimmed segments
+    /// produce no rows at all.
+    base_x_offset: f32,
 }
 
 impl TextVisual {
     /// (row_idx, x, y_local) for a display byte index.
     fn position_for_disp(&self, disp: usize) -> (usize, f32, f32) {
         if self.rows.is_empty() {
-            return (0, 0.0, 0.0);
+            return (0, self.base_x_offset, 0.0);
         }
         for (i, row) in self.rows.iter().enumerate() {
             if disp < row.disp_end {
@@ -310,9 +314,9 @@ fn follow_modifiers(m: &gpui::Modifiers) -> bool {
 /// this far right. On the 4px grid.
 fn indent_for_block(block: BlockClass) -> f32 {
     match block {
-        BlockClass::GreaterBlock { .. }
-        | BlockClass::CenterBlock { .. }
-        | BlockClass::FootnoteDef { .. } => 12.0,
+        // Center blocks get no indent and no bar: the text is
+        // centered in the full column instead.
+        BlockClass::GreaterBlock { .. } | BlockClass::FootnoteDef { .. } => 12.0,
         _ => 0.0,
     }
 }
@@ -360,6 +364,7 @@ fn adjust_visual(
         height: template.height,
         block: line.block,
         caret_style,
+        base_x_offset: template.base_x_offset,
     })
 }
 
@@ -3534,7 +3539,27 @@ impl EditorView {
     }
 
     /// Set a search selection (anchor at one end, point at the other).
+    /// Unfold every folded range covering `offset` (search jumps
+    /// and link follows must land on a visible line, not inside a
+    /// folded subtree/drawer/block).
+    pub fn reveal_offset(&mut self, offset: usize) {
+        self.ensure_decorations();
+        let Some(dec) = self.decorations.clone() else {
+            return;
+        };
+        let mut changed = false;
+        for f in &dec.folds {
+            if offset >= f.start && offset < f.end && self.folds.remove(&f.key) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.shape_cache.clear();
+        }
+    }
+
     pub fn set_search_selection(&mut self, a: usize, b: usize, point_at_end: bool) {
+        self.reveal_offset(a);
         let (anchor, head) = if point_at_end { (a, b) } else { (b, a) };
         self.buffer.set_selection(anchor, head);
         self.mark_mode = false;
@@ -4834,26 +4859,16 @@ impl EditorView {
         }
     }
 
-    /// Ctrl/Cmd press without moving the mouse must flip the cursor
-    /// immediately, not on the next move event.
-    fn on_key_down_mod(
+    /// Ctrl/Cmd press or release without moving the mouse must flip
+    /// the cursor immediately (GPUI modifiers-changed event, the
+    /// same mechanism the Shift-alternate context menu uses).
+    fn on_modifiers_changed(
         &mut self,
-        ev: &gpui::KeyDownEvent,
+        ev: &gpui::ModifiersChangedEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if follow_modifiers(&ev.keystroke.modifiers) {
-            self.refresh_hover_pointer(true, window, cx);
-        }
-    }
-
-    fn on_key_up_mod(
-        &mut self,
-        ev: &gpui::KeyUpEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.refresh_hover_pointer(follow_modifiers(&ev.keystroke.modifiers), window, cx);
+        self.refresh_hover_pointer(follow_modifiers(&ev.modifiers), window, cx);
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -5854,7 +5869,7 @@ impl EditorView {
             if idx + 1 < breakpoints.len() {
                 let (s1, d1) = breakpoints[idx + 1];
                 if s1 > s0 && d1 >= d0 {
-                    return d0 + (hs - s0) * (d1 - d0) / (s1 - s0);
+                    return d0 + hs.saturating_sub(s0) * (d1 - d0) / (s1 - s0);
                 }
             }
             d0 + hs.saturating_sub(s0)
@@ -5972,6 +5987,7 @@ impl EditorView {
             height,
             block: line.block,
             caret_style,
+            base_x_offset: indent_px + cont_px,
         });
         self.shape_cache.insert(
             cache_key,
@@ -6399,6 +6415,12 @@ fn src_to_disp(t: &TextVisual, offset: usize) -> usize {
         }
     }
     let (s0, d0) = bp[idx];
+    // Offset before the first breakpoint (list continuation lines
+    // have their leading spaces trimmed, so the first segment can
+    // start after the line start): clamp instead of underflowing.
+    if offset < s0 {
+        return d0;
+    }
     if idx + 1 >= bp.len() {
         return d0 + (offset - s0).min(t.disp_to_src.len());
     }
@@ -7134,7 +7156,9 @@ fn build_layout(
                 || (sel_b > line.src_start && sel_a < line.src_end);
             if !touched {
                 if let Some(info) = view.image_line_info(line) {
-                    let caption_h = if info.caption.is_some() { 20.0 } else { 0.0 };
+                    // The caption lives on its own #+CAPTION: line above the
+                    // image; the image entry itself carries no text.
+                    let caption_h = 0.0;
                     let height = view
                         .image_disp_size(&info.path, content_w)
                         .map(|(_, h)| h + 12.0 + caption_h)
@@ -7283,7 +7307,9 @@ fn build_layout(
             }
             PhaseKind::Image => {
                 let info = ph.image.clone().unwrap();
-                let caption_h = if info.caption.is_some() { 20.0 } else { 0.0 };
+                // The caption lives on its own #+CAPTION: line above the
+                // image; the image entry itself carries no text.
+                let caption_h = 0.0;
                 match view.image_disp_size(&info.path, content_w) {
                     Some((disp_w, disp_h)) => {
                         heights.push(disp_h + 12.0 + caption_h);
@@ -7294,7 +7320,7 @@ fn build_layout(
                             disp_w,
                             disp_h,
                             path: info.path,
-                            caption: info.caption,
+                            caption: None,
                             missing: false,
                         });
                         hit_sources.push(None);
@@ -7312,7 +7338,7 @@ fn build_layout(
                             disp_w,
                             disp_h,
                             path: info.path,
-                            caption: info.caption,
+                            caption: None,
                             missing: true,
                         });
                         hit_sources.push(None);
@@ -7517,6 +7543,7 @@ fn placeholder_text_visual(
         height,
         block: line.block,
         caret_style: None,
+        base_x_offset: 0.0,
     }
 }
 
@@ -7969,7 +7996,10 @@ fn paint_layout(
             LayoutEntry::Text(t) => {
                 // Src bodies get one solid block background across the
                 // whole text column (not per-glyph strips).
-                if matches!(t.block, BlockClass::SrcBody | BlockClass::FixedWidth) {
+                if matches!(
+                    t.block,
+                    BlockClass::SrcBody | BlockClass::FixedWidth | BlockClass::ExportBlock
+                ) {
                     window.paint_quad(fill(
                         Bounds::new(entry_origin, size(px(cache.content_w), px(t.height))),
                         theme.code_bg,
@@ -7992,11 +8022,7 @@ fn paint_layout(
                 // Greater blocks (quote/center/special/verse) get a
                 // quiet left bar; the text itself is indented by the
                 // row x-offsets baked at build time.
-                if matches!(
-                    t.block,
-                    BlockClass::GreaterBlock { .. } | BlockClass::CenterBlock { .. }
-                ) && !view.source_mode
-                {
+                if matches!(t.block, BlockClass::GreaterBlock { .. }) && !view.source_mode {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(entry_origin.x + px(2.0), entry_origin.y),
@@ -9008,8 +9034,7 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down_right))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_key_down(cx.listener(Self::on_key_down_mod))
-            .on_key_up(cx.listener(Self::on_key_up_mod))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_drag_move(cx.listener(Self::on_external_drag_move))
             .on_drop(cx.listener(Self::on_external_drop))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
