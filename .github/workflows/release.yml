@@ -1,0 +1,129 @@
+name: Release
+
+# Build and publish release artifacts whenever a v* tag is pushed.
+#
+# Every architecture builds on a native runner (ubuntu-24.04-arm for arm64,
+# macos-14 for Apple silicon), so there is no cross-compilation anywhere in
+# the pipeline. The final job collects all artifacts and creates a draft
+# GitHub release, which is published manually after review.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libgl-dev \
+            libudev-dev \
+            libssl-dev \
+            squashfs-tools
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Package (AppImage, .deb, tarball)
+        run: |
+          scripts/package-appimage.sh
+          scripts/package-deb.sh
+          scripts/package-tarball.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macos-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-14
+          - arch: x86_64
+            runner: macos-13
+          # Universal is produced on Apple silicon: Apple's toolchain
+          # cross-targets x86_64-apple-darwin natively, no extra tooling.
+          - arch: universal
+            runner: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Package (app, zip, dmg)
+        run: scripts/package-macos.sh --arch ${{ matrix.arch }} --format all
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish draft release
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the Cargo version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/orgpaper-app/Cargo.toml | head -n 1)"
+          if [ "$tag" != "$version" ]; then
+            echo "tag v$tag does not match crates/orgpaper-app/Cargo.toml version $version" >&2
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --draft \
+            --generate-notes \
+            --title "OrgPaper ${{ github.ref_name }}" \
+            dist/*
