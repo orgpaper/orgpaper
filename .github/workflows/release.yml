@@ -91,6 +91,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: "Install Rust targets"
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
       - name: Package (app, zip, dmg)
         run: scripts/package-macos.sh --arch ${{ matrix.arch }} --format all
 
