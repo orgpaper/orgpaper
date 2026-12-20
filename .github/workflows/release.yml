@@ -27,9 +27,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-26.04
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -67,18 +67,20 @@ jobs:
   macos:
     name: macos-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
-            runner: macos-14
+            runner: macos-26
           - arch: x86_64
-            runner: macos-13
+            runner: macos-26-intel
           # Universal is produced on Apple silicon: Apple's toolchain
           # cross-targets x86_64-apple-darwin natively, no extra tooling.
           - arch: universal
-            runner: macos-14
+            runner: macos-26
     steps:
       - uses: actions/checkout@v4
 
