@@ -1167,6 +1167,8 @@ pub struct WorkspaceView {
     sidebar_width: f32,
     inspector_open: bool,
     inspector_width: f32,
+    /// Priority dropdown expanded in the inspector (wide ranges).
+    inspector_priority_open: bool,
     agenda_open: bool,
     agenda_height: f32,
     agenda_tab: AgendaTab,
@@ -1372,6 +1374,7 @@ impl WorkspaceView {
             sidebar_width: 264.0,
             inspector_open: false,
             inspector_width: 288.0,
+            inspector_priority_open: false,
             agenda_open: false,
             agenda_height: 260.0,
             agenda_tab: AgendaTab::Agenda,
@@ -6028,13 +6031,6 @@ impl WorkspaceView {
         self.open_link_at_caret_inner(Some(window), cx);
     }
 
-    /// Deferred variant for ctrl+click from the editor: GPUI defer
-    /// callbacks have no `Window`, so editor refocusing is skipped
-    /// (the mouse-down already focused the editor).
-    pub(crate) fn open_link_at_caret_no_window(&mut self, cx: &mut Context<Self>) {
-        self.open_link_at_caret_inner(None, cx);
-    }
-
     fn open_link_at_caret_inner(
         &mut self,
         mut window: Option<&mut Window>,
@@ -6044,6 +6040,18 @@ impl WorkspaceView {
         let Some(link_ctx) = ed.update(cx, |e, _| e.link_context_at_caret()) else {
             // Caret on a footnote reference/definition jumps between them.
             if let Some(target) = ed.update(cx, |e, _| e.footnote_target_at_caret()) {
+                ed.update(cx, |e, ecx| {
+                    e.buffer.collapse(target.min(e.buffer.text.len()));
+                    ecx.notify();
+                });
+                if let Some(w) = window.as_deref_mut() {
+                    self.focus_editor_view(w, cx);
+                }
+                return;
+            }
+            // Radio target: occurrence -> definition, definition ->
+            // first occurrence (Emacs org-open-at-point semantics).
+            if let Some(target) = ed.update(cx, |e, _| e.radio_target_at_caret()) {
                 ed.update(cx, |e, ecx| {
                     e.buffer.collapse(target.min(e.buffer.text.len()));
                     ecx.notify();
@@ -8990,8 +8998,14 @@ impl WorkspaceView {
             let mut options: Vec<(String, Option<Priority>)> =
                 values.iter().map(|v| (v.label(), Some(*v))).collect();
             options.push(("—".to_string(), None));
-            for (label, val) in options {
-                let active = entry.priority == val;
+            if options.len() > 6 {
+                // Wide ranges (e.g. numeric 1..9) do not fit as
+                // inline chips: one button showing the current
+                // value, expanding to a vertical list on click.
+                let cur = entry
+                    .priority
+                    .map(|p| p.label())
+                    .unwrap_or_else(|| "—".to_string());
                 let this3 = this2.clone();
                 row = row.child(
                     div()
@@ -9000,32 +9014,107 @@ impl WorkspaceView {
                         .rounded_sm()
                         .text_size(px(12.0))
                         .cursor_pointer()
-                        .bg(if active { t.accent } else { t.chip_bg })
-                        .text_color(if active { t.accent_contrast } else { t.ink })
+                        .bg(t.chip_bg)
+                        .text_color(t.ink)
                         .on_mouse_down(
                             MouseButton::Left,
                             move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                                 this3.update(cx, |ws, cx| {
-                                    let ed = ws.focused_editor();
-                                    let text_now = ed.read(cx).buffer.text.clone();
-                                    if let Ok(e) = orgpaper_core::ops::set_priority(
-                                        text_now.as_str(),
-                                        &ws.service.core_config(),
-                                        start,
-                                        val,
-                                    ) {
-                                        ed.update(cx, |e2, ecx| {
-                                            e2.buffer.apply_edited(&e, crate::buffer::Group::New);
-                                            ecx.notify();
-                                        });
-                                    }
+                                    ws.inspector_priority_open = !ws.inspector_priority_open;
+                                    cx.notify();
                                 });
                             },
                         )
-                        .child(label.to_string()),
+                        .child(format!("{cur} ▾")),
                 );
+                col = col.child(row);
+                if self.inspector_priority_open {
+                    let mut list = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space(1.0)))
+                        .mt(px(space(1.0)));
+                    for (label, val) in options {
+                        let active = entry.priority == val;
+                        let this3 = this2.clone();
+                        list = list.child(
+                            div()
+                                .px(px(space(2.0)))
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .text_size(px(12.0))
+                                .cursor_pointer()
+                                .bg(if active { t.accent } else { t.chip_bg })
+                                .text_color(if active { t.accent_contrast } else { t.ink })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                        this3.update(cx, |ws, cx| {
+                                            let ed = ws.focused_editor();
+                                            let text_now = ed.read(cx).buffer.text.clone();
+                                            if let Ok(e) = orgpaper_core::ops::set_priority(
+                                                text_now.as_str(),
+                                                &ws.service.core_config(),
+                                                start,
+                                                val,
+                                            ) {
+                                                ed.update(cx, |e2, ecx| {
+                                                    e2.buffer.apply_edited(
+                                                        &e,
+                                                        crate::buffer::Group::New,
+                                                    );
+                                                    ecx.notify();
+                                                });
+                                            }
+                                            ws.inspector_priority_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                )
+                                .child(label),
+                        );
+                    }
+                    col = col.child(list);
+                }
+            } else {
+                for (label, val) in options {
+                    let active = entry.priority == val;
+                    let this3 = this2.clone();
+                    row = row.child(
+                        div()
+                            .px(px(space(2.0)))
+                            .py(px(2.0))
+                            .rounded_sm()
+                            .text_size(px(12.0))
+                            .cursor_pointer()
+                            .bg(if active { t.accent } else { t.chip_bg })
+                            .text_color(if active { t.accent_contrast } else { t.ink })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                    this3.update(cx, |ws, cx| {
+                                        let ed = ws.focused_editor();
+                                        let text_now = ed.read(cx).buffer.text.clone();
+                                        if let Ok(e) = orgpaper_core::ops::set_priority(
+                                            text_now.as_str(),
+                                            &ws.service.core_config(),
+                                            start,
+                                            val,
+                                        ) {
+                                            ed.update(cx, |e2, ecx| {
+                                                e2.buffer
+                                                    .apply_edited(&e, crate::buffer::Group::New);
+                                                ecx.notify();
+                                            });
+                                        }
+                                    });
+                                },
+                            )
+                            .child(label.to_string()),
+                    );
+                }
+                col = col.child(row);
             }
-            col = col.child(row);
         }
 
         // Planning rows

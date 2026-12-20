@@ -300,6 +300,11 @@ fn block_rel_key(block: BlockClass, line_start: usize) -> (u8, u8, i64) {
     }
 }
 
+/// The follow-link modifier: Ctrl (Cmd on macOS), as in browsers.
+fn follow_modifiers(m: &gpui::Modifiers) -> bool {
+    m.control || m.platform
+}
+
 /// Left inset for block-indented lines (greater blocks, footnote
 /// definitions): the bar paints at the text column edge, text starts
 /// this far right. On the 4px grid.
@@ -1281,6 +1286,9 @@ pub struct EditorView {
     /// render shows the pointing-hand cursor (browser-style
     /// ctrl+click affordance; plain click still places the caret).
     hover_pointer: bool,
+    /// Last pointer position seen, for recomputing the pointer
+    /// cursor the moment Ctrl is pressed/released (no move needed).
+    last_mouse_pos: Option<Point<Pixels>>,
     core_cfg: CoreConfig,
     pub source_mode: bool,
     last_deco_source: Option<bool>,
@@ -1342,6 +1350,7 @@ impl EditorView {
             table_nav: None,
             hover_table: None,
             hover_pointer: false,
+            last_mouse_pos: None,
             core_cfg: CoreConfig::default(),
             source_mode: false,
             last_deco_source: None,
@@ -2305,8 +2314,12 @@ impl EditorView {
             }
         }
         for d in doc.footnote_definitions() {
-            let dr = d.range();
-            let (s, e) = (u32::from(dr.start()) as usize, u32::from(dr.end()) as usize);
+            // Only the [fn:label] header itself jumps back — RET
+            // anywhere else in the definition body keeps editing.
+            let Some(lr) = d.part_range(orgcst::FootnotePart::Label) else {
+                continue;
+            };
+            let (s, e) = (u32::from(lr.start()) as usize, u32::from(lr.end()) as usize);
             if offset >= s && offset <= e {
                 let label = d
                     .part_content_range(orgcst::FootnotePart::Label)
@@ -2315,6 +2328,39 @@ impl EditorView {
                 let first = foot.references().first()?;
                 let rr = first.range();
                 return Some(u32::from(rr.start()) as usize);
+            }
+        }
+        None
+    }
+
+    /// Radio-link jump target at the caret: on an occurrence, its
+    /// `<<<target>>>` definition; on the definition, its first
+    /// occurrence. This is what Emacs `org-open-at-point` does.
+    pub fn radio_target_at_caret(&mut self) -> Option<usize> {
+        let caret = self.buffer.cursor();
+        self.radio_target_at_offset(caret)
+    }
+
+    pub fn radio_target_at_offset(&mut self, offset: usize) -> Option<usize> {
+        self.ensure_decorations();
+        let doc = self.document.as_ref()?;
+        for occ in doc.radio_links() {
+            let r = occ.range();
+            let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
+            if offset >= s && offset <= e {
+                let dr = occ.target().range();
+                return Some(u32::from(dr.start()) as usize);
+            }
+        }
+        for def in doc.radio_targets() {
+            let dr = def.range();
+            let (s, e) = (u32::from(dr.start()) as usize, u32::from(dr.end()) as usize);
+            if offset >= s && offset <= e {
+                return doc
+                    .radio_links()
+                    .iter()
+                    .find(|o| o.target().key_range() == def.key_range())
+                    .map(|o| u32::from(o.range().start()) as usize);
             }
         }
         None
@@ -4645,14 +4691,18 @@ impl EditorView {
         // Footnote widgets above already jump on any click. Caret
         // is collapsed onto the link first, then the workspace
         // opens it deferred (we are inside our own update).
-        if ev.modifiers.control && !self.source_mode {
+        if follow_modifiers(&ev.modifiers) && !self.source_mode {
             if let Some(off) = self.offset_for_point(ev.position, window) {
-                if self.link_at_offset(off).is_some() {
+                if self.link_at_offset(off).is_some() || self.radio_target_at_offset(off).is_some()
+                {
                     self.buffer.collapse(off);
                     if let Some(target) = self.context_menu_target.clone() {
-                        cx.defer(move |cx| {
+                        // Window-scoped defer keeps the Window, so
+                        // the workspace can focus the editor after a
+                        // jump (caret must be visible, not just set).
+                        window.defer(cx, move |window, cx| {
                             let _ = target.update(cx, |ws, cx| {
-                                ws.open_link_at_caret_no_window(cx);
+                                ws.open_link_at_caret(window, cx);
                             });
                         });
                     }
@@ -4763,7 +4813,51 @@ impl EditorView {
         cx.notify();
     }
 
+    fn clickable_at(&mut self, pos: Point<Pixels>, window: &mut Window) -> bool {
+        !self.source_mode
+            && (self.widget_at(pos).is_some()
+                || self.offset_for_point(pos, window).is_some_and(|off| {
+                    self.link_at_offset(off).is_some()
+                        || self.radio_target_at_offset(off).is_some()
+                        || self.footnote_target_at_offset(off).is_some()
+                }))
+    }
+
+    fn refresh_hover_pointer(&mut self, follow: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ptr = follow
+            && self
+                .last_mouse_pos
+                .is_some_and(|pos| self.clickable_at(pos, window));
+        if ptr != self.hover_pointer {
+            self.hover_pointer = ptr;
+            cx.notify();
+        }
+    }
+
+    /// Ctrl/Cmd press without moving the mouse must flip the cursor
+    /// immediately, not on the next move event.
+    fn on_key_down_mod(
+        &mut self,
+        ev: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if follow_modifiers(&ev.keystroke.modifiers) {
+            self.refresh_hover_pointer(true, window, cx);
+        }
+    }
+
+    fn on_key_up_mod(
+        &mut self,
+        ev: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_hover_pointer(follow_modifiers(&ev.keystroke.modifiers), window, cx);
+    }
+
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_mouse_pos = Some(ev.position);
         if !self.selecting {
             // Track table edge hover (insert affordances).
             let hover = self.table_hover_at(ev.position);
@@ -4773,19 +4867,7 @@ impl EditorView {
             }
             // Pointing-hand cursor while Ctrl is held over a
             // clickable (link / footnote / widget).
-            let ptr = ev.modifiers.control
-                && !self.source_mode
-                && (self.widget_at(ev.position).is_some()
-                    || self
-                        .offset_for_point(ev.position, window)
-                        .is_some_and(|off| {
-                            self.link_at_offset(off).is_some()
-                                || self.footnote_target_at_offset(off).is_some()
-                        }));
-            if ptr != self.hover_pointer {
-                self.hover_pointer = ptr;
-                cx.notify();
-            }
+            self.refresh_hover_pointer(follow_modifiers(&ev.modifiers), window, cx);
             return;
         }
         if let Some(off) = self.offset_for_point(ev.position, window) {
@@ -5719,8 +5801,44 @@ impl EditorView {
         // Marked (IME) range underline is applied by splitting runs after
         // the fact is complex; the marked text is painted with underline
         // via a quad in paint instead (see EditorElement::paint).
-        let indent_px = indent_for_block(line.block);
-        let centered = matches!(line.block, BlockClass::CenterBlock { .. });
+        // Block indent/centering are live-mode presentation only:
+        // source mode lays every line out at the left margin.
+        let indent_px = if self.source_mode {
+            0.0
+        } else {
+            indent_for_block(line.block)
+        };
+        let centered = matches!(line.block, BlockClass::CenterBlock { .. }) && !self.source_mode;
+        // List-item continuation: shift the whole line by the shaped
+        // width of the parent item's prefix (`1. `, `- [ ] `, …) so
+        // its text aligns strictly under the item text.
+        let cont_px = if self.source_mode {
+            0.0
+        } else if let Some((pls, pts)) = line.cont_indent {
+            if pts > pls && pts <= self.buffer.text.len() {
+                let slice = self.buffer.text[pls..pts].to_string();
+                let (font, _, _, _, _) = self.run_style(RunStyle::Body, BlockClass::Body);
+                let run = TextRun {
+                    len: slice.len(),
+                    font,
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(slice.clone()),
+                    px(font_size),
+                    &[run],
+                    None,
+                );
+                f32::from(shaped.x_for_index(slice.len()))
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         // Hanging-indent anchor (list item text column), interpolated
         // over the segment breakpoints built above.
         let hang_disp: Option<usize> = line.hang_src.map(|hs| {
@@ -5757,7 +5875,7 @@ impl EditorView {
             let x_at = |b: usize| f32::from(full.x_for_index(b));
             let total_w = x_at(len);
             let hang_x = hang_disp.map(|hd| x_at(hd.min(len)).min(total_w));
-            let effective_w = (content_w - indent_px - hang_x.unwrap_or(0.0)).max(1.0);
+            let effective_w = (content_w - indent_px - cont_px - hang_x.unwrap_or(0.0)).max(1.0);
             let mut specs: Vec<(usize, usize)> = Vec::new();
             let mut row_start = 0usize;
             while row_start < len {
@@ -5812,7 +5930,7 @@ impl EditorView {
                 }
                 let (frag, r) = cur.split_at(re - consumed);
                 let width = f32::from(frag.width());
-                let mut x_offset = indent_px;
+                let mut x_offset = indent_px + cont_px;
                 if ri > 0 {
                     x_offset += hang_x.unwrap_or(0.0);
                 }
@@ -8165,6 +8283,15 @@ fn paint_layout(
                 // Aspect-preserving paint at the layout size. A
                 // missing/unloadable file gets a grey placeholder box
                 // naming the file (never raw link text, never nothing).
+                // The caption sits *above* the image (like the
+                // #+CAPTION: line it came from) and inside the same
+                // clickable entry, so clicking it lands on the
+                // image link line as if clicking the CAPTION line.
+                let caption_off = match caption {
+                    Some(cap) if !cap.is_empty() => 20.0,
+                    _ => 0.0,
+                };
+                let img_origin = point(entry_origin.x, entry_origin.y + px(caption_off));
                 let file_name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -8177,7 +8304,7 @@ fn paint_layout(
                     if let Some(Ok(image)) =
                         window.use_asset::<gpui::ImgResourceLoader>(&resource, cx)
                     {
-                        let rect = Bounds::new(entry_origin, size(px(*disp_w), px(*disp_h)));
+                        let rect = Bounds::new(img_origin, size(px(*disp_w), px(*disp_h)));
                         let _ = window.paint_image(
                             rect,
                             rect,
@@ -8191,7 +8318,7 @@ fn paint_layout(
                     }
                 }
                 if let Some(label) = placeholder {
-                    let rect = Bounds::new(entry_origin, size(px(*disp_w), px(*disp_h)));
+                    let rect = Bounds::new(img_origin, size(px(*disp_w), px(*disp_h)));
                     window.paint_quad(fill(rect, theme.table_alt));
                     let run = TextRun {
                         len: label.len(),
@@ -8208,7 +8335,7 @@ fn paint_layout(
                         None,
                     );
                     let _ = shaped.paint(
-                        point(entry_origin.x + px(8.0), entry_origin.y + px(8.0)),
+                        point(img_origin.x + px(8.0), img_origin.y + px(8.0)),
                         px(16.0),
                         TextAlign::Left,
                         None,
@@ -8233,7 +8360,7 @@ fn paint_layout(
                             None,
                         );
                         let _ = shaped.paint(
-                            point(entry_origin.x, entry_origin.y + px(*disp_h + 4.0)),
+                            point(entry_origin.x, entry_origin.y + px(2.0)),
                             px(16.0),
                             TextAlign::Left,
                             None,
@@ -8881,6 +9008,8 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down_right))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_key_down(cx.listener(Self::on_key_down_mod))
+            .on_key_up(cx.listener(Self::on_key_up_mod))
             .on_drag_move(cx.listener(Self::on_external_drag_move))
             .on_drop(cx.listener(Self::on_external_drop))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
