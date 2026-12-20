@@ -78,22 +78,27 @@ build_binary() {
   BUILD_OUTPUT="$output"
 }
 
-# Generate an .icns from assets/OrgPaper-1024.png; a no-op if the icon or
-# the macOS tools are missing (the bundle simply ships without an icon).
 make_icns() {
-  local png="$ASSETS_DIR/OrgPaper-1024.png"
-  [ -f "$png" ] || return 1
-  command -v sips >/dev/null 2>&1 || return 1
-  command -v iconutil >/dev/null 2>&1 || return 1
+  local svg="$ASSETS_DIR/org.orgpaper.orgpaper.svg"
+  [ -f "$svg" ] || die "missing macOS app icon: $svg"
+  command -v rsvg-convert >/dev/null 2>&1 \
+    || die "rsvg-convert is required to generate the macOS app icon"
+  command -v sips >/dev/null 2>&1 || die "sips is required"
+  command -v iconutil >/dev/null 2>&1 || die "iconutil is required"
+
+  local png="$WORK_DIR/OrgPaper-1024.png"
+  rsvg-convert -w 1024 -h 1024 "$svg" -o "$png"
 
   local iconset="$WORK_DIR/OrgPaper.iconset"
   mkdir -p "$iconset"
+
   local size doubled
   for size in 16 32 128 256 512; do
     sips -z "$size" "$size" "$png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
     doubled=$((size * 2))
     sips -z "$doubled" "$doubled" "$png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
   done
+
   iconutil -c icns "$iconset" -o "$WORK_DIR/OrgPaper.icns" >/dev/null
 }
 
@@ -113,7 +118,7 @@ make_bundle() {
         <string>OrgPaper</string>
 '
   else
-    warn "no .icns available (assets/OrgPaper-1024.png missing); bundling without an icon"
+      die "missing macOS app icon: $png"
   fi
 
   cat >"$app/Contents/Info.plist" <<PLIST

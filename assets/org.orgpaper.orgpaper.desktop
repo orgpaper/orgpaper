@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Version=1.0
+Version=1.5
 Name=Org Paper
-Comment=Typora-style WYSIWYG editor for plain .org files
+Comment=A WYSIWYG editor for plain .org files with an integrated agenda
 Exec=orgpaper %F
 Icon=org.orgpaper.orgpaper
 Terminal=false

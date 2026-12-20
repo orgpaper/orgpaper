@@ -30,23 +30,43 @@ write_control() {
   local control="$1"
   local installed_size
   installed_size="$(du -sk "$PKGROOT" | awk '{print $1}')"
+
   cat >"$control" <<EOF
 Package: ${APP_BIN}
 Version: ${VERSION}
 Architecture: ${DEB_ARCH}
-Maintainer: Org Paper <dev@orgpaper.local>
+Maintainer: Org Paper contributors <judaew@outlook.com>
 Installed-Size: ${installed_size}
 Depends: libc6, libgcc-s1, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6, libgl1, libvulkan1, xdg-utils
-Recommends: hunspell-en-us, hunspell-uk
 Section: editors
+Suggests: hunspell-en-us | myspell-en-us
 Priority: optional
 Homepage: ${APP_REPO}
-Description: Typora-style WYSIWYG editor for plain .org files
- Org Paper is a WYSIWYG editor for Org-mode files with a quiet,
- Things-like agenda. Files on disk are the source of truth and the
- SQLite index is only a cache; concurrent Emacs editing is supported.
+Description: A WYSIWYG editor for plain .org files
+ with an integrated agenda for tasks and events.
 EOF
   chmod 0644 "$control"
+}
+
+write_copyright() {
+  local copyright="$1"
+
+  cat >"$copyright" <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Org Paper
+Source: https://github.com/orgpaper/orgpaper
+
+Files: *
+Copyright: 2026 Org Paper contributors
+License: Apache-2.0
+ Licensed under the Apache License, Version 2.0.
+ You may obtain a copy of the License at
+ https://www.apache.org/licenses/LICENSE-2.0
+ .
+ On Debian systems, the complete text of the Apache License
+ Version 2.0 can be found in /usr/share/common-licenses/Apache-2.0.
+EOF
+  chmod 0644 "$copyright"
 }
 
 # Write DEBIAN/md5sums for everything outside DEBIAN/ itself.
@@ -117,6 +137,7 @@ DEBIAN="$PKGROOT/DEBIAN"
 mkdir -p "$DEBIAN"
 stage_linux_tree "$PKGROOT" "$BIN"
 install_docs "$PKGROOT/usr/share/doc/$APP_BIN"
+write_copyright "$PKGROOT/usr/share/doc/$APP_BIN/copyright"
 
 cat >"$WORK_DIR/changelog" <<EOF
 orgpaper (${VERSION}) unstable; urgency=medium

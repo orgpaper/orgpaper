@@ -87,9 +87,12 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
+          target: x86_64-apple-darwin,aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Install icon tools
+        run: brew install librsvg
 
       - name: Package (app, zip, dmg)
         run: scripts/package-macos.sh --arch ${{ matrix.arch }} --format all
