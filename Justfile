@@ -8,6 +8,7 @@ default:
 
 # --- Development -----------------------------------------------------------
 
+# Build the app for the current machine.
 build profile="debug":
     cargo build -p orgpaper-app --profile "{{ profile }}"
 
@@ -26,80 +27,44 @@ clippy:
 clean:
     rm -rf "{{ dist_dir }}" target/package
 
-# --- macOS -----------------------------------------------------------------
+# --- Linux -----------------------------------------------------------------
+# Local packaging always targets the machine it runs on. Other
+# architectures are built natively by the release CI (see
+# .github/workflows/release.yml).
 
+# AppImage for the current architecture.
+package-appimage profile="release":
+    DIST_DIR="{{ dist_dir }}" scripts/package-appimage.sh --profile "{{ profile }}"
+
+# Debian package for the current architecture.
+package-deb profile="release":
+    DIST_DIR="{{ dist_dir }}" scripts/package-deb.sh --profile "{{ profile }}"
+
+# Portable tarball for the current architecture.
+package-tarball profile="release":
+    DIST_DIR="{{ dist_dir }}" scripts/package-tarball.sh --profile "{{ profile }}"
+
+# All Linux formats for the current architecture.
+package-linux profile="release":
+    just package-appimage "{{ profile }}"
+    just package-deb "{{ profile }}"
+    just package-tarball "{{ profile }}"
+
+# --- macOS -----------------------------------------------------------------
+# Apple's toolchain targets both macOS architectures from any Mac, so the
+# arch parameter only selects the Rust target — no external cross toolchain.
+
+# OrgPaper.app / dmg for a given architecture.
 package-macos arch="host" profile="release" format="dmg":
     DIST_DIR="{{ dist_dir }}" scripts/package-macos.sh --arch "{{ arch }}" --profile "{{ profile }}" --format "{{ format }}"
 
-package-macos-x86_64 profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-macos.sh --arch x86_64 --profile "{{ profile }}" --format dmg
+# Universal (x86_64 + arm64) build, merged with lipo.
+package-macos-universal profile="release" format="dmg":
+    just package-macos universal "{{ profile }}" "{{ format }}"
 
-package-macos-arm64 profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-macos.sh --arch arm64 --profile "{{ profile }}" --format dmg
-
-package-macos-universal profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-macos.sh --arch universal --profile "{{ profile }}" --format dmg
-
+# Everything macOS produces: a universal dmg covers both architectures.
 package-macos-all profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-macos.sh --arch x86_64 --profile "{{ profile }}" --format dmg
-    DIST_DIR="{{ dist_dir }}" scripts/package-macos.sh --arch arm64 --profile "{{ profile }}" --format dmg
-    DIST_DIR="{{ dist_dir }}" scripts/package-macos.sh --arch universal --profile "{{ profile }}" --format dmg
-
-# --- Linux -----------------------------------------------------------------
-
-package-appimage arch="host" profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-appimage.sh --arch "{{ arch }}" --profile "{{ profile }}"
-
-package-appimage-x86_64 profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-appimage.sh --arch x86_64 --profile "{{ profile }}"
-
-package-appimage-arm64 profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-appimage.sh --arch arm64 --profile "{{ profile }}"
-
-package-appimage-all profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-appimage.sh --arch x86_64 --profile "{{ profile }}"
-    DIST_DIR="{{ dist_dir }}" scripts/package-appimage.sh --arch arm64 --profile "{{ profile }}"
-
-package-deb arch="host" profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-deb.sh --arch "{{ arch }}" --profile "{{ profile }}"
-
-package-deb-x86_64 profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-deb.sh --arch x86_64 --profile "{{ profile }}"
-
-package-deb-arm64 profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-deb.sh --arch arm64 --profile "{{ profile }}"
-
-package-deb-all profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-deb.sh --arch x86_64 --profile "{{ profile }}"
-    DIST_DIR="{{ dist_dir }}" scripts/package-deb.sh --arch arm64 --profile "{{ profile }}"
-
-package-tarball arch="host" profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-tarball.sh --arch "{{ arch }}" --profile "{{ profile }}"
-
-package-tarball-x86_64 profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-tarball.sh --arch x86_64 --profile "{{ profile }}"
-
-package-tarball-arm64 profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-tarball.sh --arch arm64 --profile "{{ profile }}"
-
-package-tarball-all profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-tarball.sh --arch x86_64 --profile "{{ profile }}"
-    DIST_DIR="{{ dist_dir }}" scripts/package-tarball.sh --arch arm64 --profile "{{ profile }}"
-
-package-linux arch="host" profile="release":
-    DIST_DIR="{{ dist_dir }}" scripts/package-appimage.sh --arch "{{ arch }}" --profile "{{ profile }}"
-    DIST_DIR="{{ dist_dir }}" scripts/package-deb.sh --arch "{{ arch }}" --profile "{{ profile }}"
-    DIST_DIR="{{ dist_dir }}" scripts/package-tarball.sh --arch "{{ arch }}" --profile "{{ profile }}"
-
-package-linux-x86_64 profile="release":
-    just package-linux x86_64 "{{ profile }}"
-
-package-linux-arm64 profile="release":
-    just package-linux arm64 "{{ profile }}"
-
-package-linux-all profile="release":
-    just package-linux x86_64 "{{ profile }}"
-    just package-linux arm64 "{{ profile }}"
+    just package-macos-universal "{{ profile }}"
 
 # --- Nix -------------------------------------------------------------------
 
@@ -117,5 +82,6 @@ nix-check:
 
 # --- All -------------------------------------------------------------------
 
-package-all:
-    if [ "$(uname -s)" = "Darwin" ]; then just package-macos-all; elif [ "$(uname -s)" = "Linux" ]; then just package-linux-all; else echo "unsupported host OS: $(uname -s)" >&2; exit 1; fi
+# Package for the current OS; on macOS a universal dmg covers both arches.
+package-all profile="release":
+    if [ "$(uname -s)" = "Darwin" ]; then just package-macos-all "{{ profile }}"; elif [ "$(uname -s)" = "Linux" ]; then just package-linux "{{ profile }}"; else echo "unsupported host OS: $(uname -s)" >&2; exit 1; fi
