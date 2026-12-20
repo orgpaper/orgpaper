@@ -40,7 +40,7 @@ recomputes only affected lines (=rebuild_affected=).
 | =Table=                     | table lines handed to the table widget                             | Full (widget, below)                        |
 | =HorizontalRule=            | 5+ dashes only (text test, not CST)                                | faint empty line (hidden unless reveal-all) |
 | =Keyword=                   | every =#+KEY:= line                                                  | key muted, value mono muted; `#+RESULTS:` gets a chip |
-| =GreaterBlock= / =CenterBlock= | quote/center/special/verse block lines                            | left bar + 12px indent; begin line is a label chip (` Note `, warning/tip colored) only while the caret is outside the block (raw `#+begin_…` inside), end line faint raw text; center lines centered in live mode only; foldable |
+| =GreaterBlock= / =CenterBlock= | quote/center/special/verse block lines                            | left bar + 12px indent; begin line is a label chip (` Note `, warning/tip colored) only while the caret is outside the block (raw `#+begin_…` inside), end line mono raw text at meta size; center lines centered in live mode only (no bar); foldable |
 | =CommentBlock=              | =#+BEGIN_COMMENT= … =#+END_COMMENT=                                 | header like src; body muted mono            |
 | =ExportBlock=               | =#+BEGIN_EXPORT= … =#+END_EXPORT=                                   | header like src; body highlighted like src (raw, never exported) |
 | =DynamicHeader=             | =#+BEGIN:= / =#+END:= lines of dynamic blocks                      | header like src; interior is ordinary body (nothing is generated) |
@@ -71,7 +71,7 @@ Only four object kinds get segments; the match ends in `_ => {}`:
 | Footnote reference | Full        | superscript label (or muted chip for unmappable labels); click/RET/Ctrl+click jumps to the definition   |
 | Macro             | Visual only  | defined macros show only their `#+MACRO:` expansion (call hidden until reveal); undefined macros drawn exactly as written in verbatim style; `results` reads muted word + code result; body markup not re-parsed |
 | Citation          | Visual only  | muted `@key` chips; style/prefix/suffix muted text. No citation processor or bibliography resolution     |
-| Inline src        | Visual only  | only the body, highlighted like a verbatim span (language word hidden until reveal; no execution)           |
+| Inline src        | Visual only  | only the body with code-background padding spaces, highlighted like a verbatim span (language word hidden until reveal; no execution)           |
 | Inline babel call | Visual only  | muted callee word + plain space + `(args)` as a code span, no highlighting, no execution                  |
 | Target / radio target | Visual only | chip label keeps the brackets (`<<anchor>>` / `<<<radio>>>`); radio occurrences in prose are link-styled and follow to the definition via org-open-at-point/Ctrl+click (definition jumps to first occurrence) |
 | Export snippet    | Visual only  | one continuous code span including `@@backend:` and the closing `@@` (never rendered to that backend)     |
@@ -145,12 +145,14 @@ x₂ and α and see note¹ text        (click/RET on the ¹ jumps to [fn:1])
 
 Inline preview for a standalone-line =file:= image link (image
 extension png/jpg/jpeg/gif/webp/svg/bmp/ico/avif — the extension is
-the mimetype proxy; dimensions are sniffed from the bytes). A
-=description= (= [[file:img.png][My workspace]]=) or an affiliated
-=#+CAPTION:= (whose keyword line then hides) shows on its own
-keyword line above the image as a ` CAPTION ` chip plus the caption text (the image itself carries no text). A missing/unloadable file paints a grey
-placeholder box naming the file. Still link text: image links
-mid-paragraph and inside table cells (v1 scope limit).
+the mimetype proxy; dimensions are sniffed from the bytes). A link
+=description= (= [[file:img.png][My workspace]]=) only lets the
+preview happen; it is not shown. An affiliated =#+CAPTION:= stays
+visible on its own line above the image as a ` CAPTION ` chip plus
+the caption text (the image itself carries no text). A
+missing/unloadable file paints a grey placeholder box naming the
+file. Still link text: image links mid-paragraph and inside table
+cells (v1 scope limit).
 
 * Source-block highlighting
 
