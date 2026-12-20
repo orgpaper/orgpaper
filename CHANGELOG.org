@@ -11,6 +11,61 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+** [0.4.1] -- 2026-12-20
+
+*** Fixed
+
+- Chips no longer consume the source spaces around them (padding
+  is purely visual), which also fixes caret placement around
+  chips in sentences. Inline src shows only its highlighted body
+  with code-background padding spaces; babel calls and
+  ={{{results(…)}}}= read the same way; defined macros show only
+  their expansion and undefined ones render verbatim as written.
+  Export snippets are one continuous code span. Header language
+  tokens reveal raw (no chip padding) with the caret on the line.
+- Greater blocks: begin lines reveal raw while the caret is
+  anywhere inside the block, end lines stay visible as monospace
+  raw text at meta size with no code background (like comment
+  headers), center blocks have no bar or indent and stay left in
+  source mode, and only the actual end-marker line inherits
+  header treatment (block ranges trailing into blank lines no
+  longer extend bars/selection). Export blocks follow the src
+  model (solid body block, header like =#+BEGIN_SRC=).
+- A subtract-overflow crash in caret mapping after RET in a list
+  item (C-a on a continuation line) is clamped; empty
+  continuation lines paint the caret at the item text column,
+  and continuation alignment is measured by shaped prefix width
+  in the proportional font.
+- RET on a footnote definition jumps back only from its
+  =[fn:label]= header, not from the body. Radio targets follow
+  like links (org-open-at-point and Ctrl+click: occurrence ->
+  definition, definition -> first occurrence), occurrences are
+  link-styled, and target chips keep their =<<…>>= / =<<<…>>>=
+  brackets visible.
+- The Ctrl/Cmd pointer cursor now updates on modifiers-changed
+  (the moment the modifier is pressed, no mouse move needed),
+  like the Shift context-menu alternates. Ctrl+click jumps keep
+  editor focus so the caret is visible after cross-file follows.
+- Search (C-s/C-r) is always case-insensitive (Unicode-aware),
+  and search/file jumps unfold folded ranges covering the target
+  instead of landing invisibly inside them.
+- Description-less links display only the target text underlined
+  (brackets hidden until reveal) for bracket, plain, angle,
+  fuzzy, custom-id, coderef and =file::search= links. Standalone
+  coderef jumps skip the link's own =(label)= spelling. Fuzzy
+  misses also search live open buffers before reporting no
+  heading (Emacs searches the agenda files; here: org_dir index
+  plus open buffers).
+- Images: a link description becomes the caption below the image
+  again, composing with a visible = CAPTION = chip line above
+  (the image itself carries no text). Drawer =:END:= lines
+  classify by the marker line itself instead of inheriting
+  drawer-body styling from trailing range blanks.
+- The inspector priority row becomes a dropdown when the
+  declared range has more than six values (e.g. numeric 1..9).
+- Spellcheck exclusions and the coderef label fix are in
+  orgpaper-core 0.3.1.
+
 ** [0.4.0] -- 2026-12-20
 
 *** Added
