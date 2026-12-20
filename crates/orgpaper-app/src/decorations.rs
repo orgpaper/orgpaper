@@ -336,10 +336,6 @@ pub struct DecoStore {
     /// List item continuation lines: line start -> (item first line
     /// start, item text start on that line).
     cont_by_line: HashMap<usize, (usize, usize)>,
-    /// `#+CAPTION:` lines consumed as the caption of a standalone
-    /// image below them (hidden off source-mode, like the image
-    /// replaces its link line).
-    image_caption_lines: std::collections::HashSet<usize>,
 }
 
 impl DecoStore {
@@ -481,6 +477,22 @@ pub fn build_with_doc(
     for block in doc.map::<orgcst::Block>() {
         let (bs, be) = sz(block.range());
         let interior = sz(block.interior_range());
+        // The end-marker line is the first line at/after
+        // interior.1; the block range can trail into following
+        // blank lines, which must not inherit header treatment
+        // (or keep a greater-block bar alive below the block).
+        let end_line_ls = lines_spans
+            .iter()
+            .map(|(ls, _)| *ls)
+            .find(|ls| *ls >= interior.1 && *ls < be);
+        let end_line_end = end_line_ls
+            .and_then(|el| {
+                lines_spans
+                    .iter()
+                    .find(|(ls, _)| *ls == el)
+                    .map(|(_, le)| *le)
+            })
+            .unwrap_or(be);
         match block.kind() {
             BlockKind::Src | BlockKind::Example => {
                 src_header_lines.insert(bs, ());
@@ -489,7 +501,7 @@ pub fn build_with_doc(
                         src_body_lines.insert(*ls, ());
                     }
                     // The #+END_SRC line itself is a muted header too.
-                    if *ls >= interior.1 && *ls < be {
+                    if Some(*ls) == end_line_ls {
                         src_header_lines.insert(*ls, ());
                     }
                 }
@@ -511,7 +523,7 @@ pub fn build_with_doc(
                     if *ls >= interior.0 && *ls < interior.1 {
                         bodies.insert(*ls, ());
                     }
-                    if *ls >= interior.1 && *ls < be {
+                    if Some(*ls) == end_line_ls {
                         headers.insert(*ls, ());
                     }
                 }
@@ -519,7 +531,7 @@ pub fn build_with_doc(
                     key: bs,
                     kind: FoldKind::GreaterBlock,
                     start: interior.0,
-                    end: be,
+                    end: end_line_end,
                 });
             }
             BlockKind::Quote | BlockKind::Center | BlockKind::Special | BlockKind::Verse => {
@@ -550,7 +562,7 @@ pub fn build_with_doc(
                         Some(GreaterRole::Begin)
                     } else if *ls >= interior.0 && *ls < interior.1 {
                         Some(GreaterRole::Body)
-                    } else if *ls >= interior.1 && *ls < be {
+                    } else if Some(*ls) == end_line_ls {
                         Some(GreaterRole::End)
                     } else {
                         None
@@ -560,7 +572,7 @@ pub fn build_with_doc(
                             *ls,
                             GreaterLine {
                                 start: bs,
-                                end: be,
+                                end: end_line_end,
                                 label: label.clone(),
                                 chip,
                                 role,
@@ -572,13 +584,13 @@ pub fn build_with_doc(
                     key: bs,
                     kind: FoldKind::GreaterBlock,
                     start: interior.0,
-                    end: be,
+                    end: end_line_end,
                 });
             }
             BlockKind::Dynamic => {
                 dynamic_header_lines.insert(bs, ());
                 for (ls, _) in &lines_spans {
-                    if *ls >= interior.1 && *ls < be {
+                    if Some(*ls) == end_line_ls {
                         dynamic_header_lines.insert(*ls, ());
                     }
                 }
@@ -586,7 +598,7 @@ pub fn build_with_doc(
                     key: bs,
                     kind: FoldKind::GreaterBlock,
                     start: interior.0,
-                    end: be,
+                    end: end_line_end,
                 });
             }
         }
@@ -866,49 +878,6 @@ pub fn build_with_doc(
     for bc in doc.map::<orgcst::BabelCall>() {
         babel_by_line.insert(sz(bc.range()).0, bc);
     }
-    // CAPTION lines affiliated to an element holding a standalone
-    // image link: the editor shows the caption under the image, so
-    // the keyword line itself hides (revealed in source mode).
-    let mut image_caption_lines: std::collections::HashSet<usize> = Default::default();
-    {
-        use orgcst::ElementView as _;
-        for el in doc.elements() {
-            let Some(aff) = el.affiliated() else { continue };
-            let caps: Vec<_> = aff.captions().collect();
-            if caps.is_empty() {
-                continue;
-            }
-            let (es, ee) = sz(el.range());
-            let has_image = objects
-                .iter()
-                .filter_map(|o| match o {
-                    Object::Link(l) => Some(l),
-                    _ => None,
-                })
-                .any(|l| {
-                    let (ls2, le2) = sz(l.range());
-                    ls2 >= es && le2 <= ee && {
-                        let c = l.classified();
-                        matches!(&c.target, orgcst::LinkTarget::File { path, .. }
-                            if orgpaper_core::link::is_image_path(path))
-                    }
-                });
-            if has_image {
-                for cap in caps {
-                    let (cs, _) = sz(cap.range());
-                    if let Some(ls) = lines_spans
-                        .iter()
-                        .map(|(ls, _)| *ls)
-                        .filter(|ls| *ls <= cs)
-                        .last()
-                    {
-                        image_caption_lines.insert(ls);
-                    }
-                }
-            }
-        }
-    }
-
     let store = DecoStore {
         heading_by_line,
         planning_by_line,
@@ -944,7 +913,6 @@ pub fn build_with_doc(
         ordered_labels,
         hang_by_line,
         cont_by_line,
-        image_caption_lines,
     };
 
     let mut lines: Vec<LineDeco> = Vec::with_capacity(lines_spans.len());
@@ -1053,11 +1021,6 @@ fn classify_line(
                 table_start: *tstart,
             },
             vec![Seg::plain(ls, le, line_text, RunStyle::Body)],
-        )
-    } else if store.image_caption_lines.contains(&ls) && !reveal.all && !reveal.on_element(ls, le) {
-        (
-            BlockClass::Keyword,
-            vec![Seg::plain(ls, le, "", RunStyle::Faint)],
         )
     } else if store.babel_by_line.contains_key(&ls) {
         (BlockClass::Keyword, babel_call_segs(store, doc, ls, le))
@@ -1820,14 +1783,35 @@ fn one_object_segs(
                     }
                     return out;
                 }
+                // Defined macro: just the expansion, no chip —
+                // the macro call itself is hidden until the caret
+                // is on it (reveal arm above shows the raw source).
+                if let Some((_, body)) = store.macros.get(&name) {
+                    let expanded = expand_macro_body(body, &args);
+                    if !expanded.is_empty() {
+                        out.push(Seg::hidden(s, e));
+                        out.push(Seg {
+                            src_start: e,
+                            src_end: e,
+                            display: expanded,
+                            style: RunStyle::Muted,
+                            widget: None,
+                        });
+                        return out;
+                    }
+                }
+                // Undefined macro: drawn exactly as written, in
+                // verbatim (=…=) style, nothing substituted.
+                if !store.macros.contains_key(&name) {
+                    out.push(Seg::plain(s, e, &raw_of(m.range()), RunStyle::Code));
+                    return out;
+                }
                 out.push(chip_seg(
                     s,
                     e,
                     &["{{{", &name, "}}}"].concat(),
                     RunStyle::MetaChip,
                 ));
-                // Zero-width segment at the node end carries the
-                // expansion (defined macro body, or bare arguments).
                 if let Some((_, body)) = store.macros.get(&name) {
                     let expanded = expand_macro_body(body, &args);
                     if !expanded.is_empty() {
@@ -1956,18 +1940,13 @@ fn one_object_segs(
             let body = v.part_content_range(InlineSrcPart::Body).map(sz);
             match (lang, body) {
                 (Some((ls, le)), Some((bs, be))) if !reveal_el => {
-                    let lang_text = doc.source()[ls..le].to_string();
+                    // Just the highlighted body, like a ~verbatim~
+                    // span: the src_LANG{…} spelling (incl. the
+                    // language word) is hidden until the caret is on
+                    // it (reveal arm below shows the raw source).
+                    let _ = ls;
                     out.push(Seg::hidden(s, ls));
-                    // Quiet muted language word, then a plain space
-                    // (page background), then the highlighted body.
-                    out.push(Seg::plain(ls, le, &lang_text, RunStyle::Muted));
-                    out.push(Seg {
-                        src_start: le,
-                        src_end: le,
-                        display: " ".to_string(),
-                        style: base,
-                        widget: None,
-                    });
+                    out.push(Seg::hidden(ls, le));
                     if bs > le {
                         // Parameters (if any) plus the `{` itself
                         // (body content starts right after it).
@@ -2133,11 +2112,13 @@ fn header_line_segs(ls: usize, le: usize, text: &str) -> Vec<Seg> {
         .find(|c: char| c == ' ' || c == '\t' || c == '[' || c == '(')
         .map(|p| i + p)
         .unwrap_or(text.len());
-    segs.push(Seg::plain(
+    // The language token is a chip with visual padding spaces, so
+    // the gap after the marker reads clearly on both sides.
+    segs.push(chip_seg(
         ls + i,
         ls + tok_end,
         &text[i..tok_end],
-        RunStyle::MonoKeyword,
+        RunStyle::MetaChip,
     ));
     if tok_end < text.len() {
         segs.push(Seg::plain(
@@ -2163,27 +2144,35 @@ fn keyword_segs(
     let Some(ci) = text.find(':') else {
         return vec![Seg::plain(ls, le, text, RunStyle::Muted)];
     };
-    let is_results = store
-        .keyword_by_line
-        .get(&ls)
-        .is_some_and(|k| k.key_eq("results"));
+    let kw = store.keyword_by_line.get(&ls);
+    let chip_word = if kw.is_some_and(|k| k.key_eq("results")) {
+        Some("RESULTS")
+    } else if kw.is_some_and(|k| k.key_eq("caption")) {
+        Some("CAPTION")
+    } else {
+        None
+    };
     // Chip only while the caret is elsewhere; on the line (or in
-    // source mode) the raw `#+RESULTS: name` form shows.
-    if is_results && !reveal.all && !reveal.on_element(ls, le) {
-        let mut segs = vec![chip_seg(ls, ls + ci, "RESULTS", RunStyle::MetaChip)];
-        let name = text[ci + 1..].trim_start();
-        if !name.is_empty() {
-            // Display without the colon separator; the segment range
-            // still covers the raw rest for caret mapping.
-            segs.push(Seg {
-                src_start: ls + ci,
-                src_end: le,
-                display: format!(" {name}"),
-                style: RunStyle::MetaMono,
-                widget: None,
-            });
+    // source mode) the raw `#+KEY: value` form shows. CAPTION
+    // lines stay visible as chip + caption text (they are not
+    // hidden when the editor also shows the caption by an image).
+    if let Some(word) = chip_word {
+        if !reveal.all && !reveal.on_element(ls, le) {
+            let mut segs = vec![chip_seg(ls, ls + ci, word, RunStyle::MetaChip)];
+            let name = text[ci + 1..].trim_start();
+            if !name.is_empty() {
+                // Display without the colon separator; the segment range
+                // still covers the raw rest for caret mapping.
+                segs.push(Seg {
+                    src_start: ls + ci,
+                    src_end: le,
+                    display: format!(" {name}"),
+                    style: RunStyle::MetaMono,
+                    widget: None,
+                });
+            }
+            return segs;
         }
-        return segs;
     }
     let mut segs = vec![Seg::plain(
         ls,
@@ -2294,17 +2283,18 @@ fn greater_segs(
     match gl.role {
         GreaterRole::Begin => {
             // Caret anywhere inside the block reveals the raw
-            // begin line; otherwise the label chip stands.
+            // begin line; otherwise the label chip stands. Raw
+            // marker lines are monospace (only content is prose).
             if reveal.all || reveal.on_element(gl.start, gl.end) {
-                vec![Seg::plain(ls, le, text, RunStyle::Faint)]
+                vec![Seg::plain(ls, le, text, RunStyle::MonoMuted)]
             } else {
                 vec![chip_seg(ls, le, &gl.label, gl.chip)]
             }
         }
         GreaterRole::End => {
-            // The end line stays visible (faint raw text): hiding it
+            // The end line stays visible (mono raw text): hiding it
             // left a dangling bar segment and lost the block boundary.
-            vec![Seg::plain(ls, le, text, RunStyle::Faint)]
+            vec![Seg::plain(ls, le, text, RunStyle::MonoMuted)]
         }
         GreaterRole::Body => {
             let base = if gl.label == "Verse" {
@@ -2899,13 +2889,15 @@ mod tests {
         let line = &dec.lines[1];
         let disp = disp_of(line);
         assert!(disp.contains("Hello world"), "{disp}");
+        // Defined macros show only the expansion (no chip).
         assert!(
             line.segs
                 .iter()
-                .any(|s| s.style == RunStyle::MetaChip && s.display == " {{{greet}}} "),
+                .any(|s| s.style == RunStyle::Muted && s.display == "Hello world"),
             "{:?}",
             line.segs
         );
+        assert!(!disp.contains("{{{greet}}}"), "{disp}");
         assert!(
             line.segs
                 .iter()
@@ -2925,10 +2917,13 @@ mod tests {
         let disp = disp_of(line);
         assert!(!disp.contains("src_rust{"), "{disp}");
         assert!(!disp.contains("call_add"), "{disp}");
+        // The language word is hidden entirely; only the
+        // highlighted body shows (raw source on reveal).
+        assert!(!disp.contains("rust"), "{disp}");
         assert!(
             line.segs
                 .iter()
-                .any(|s| s.style == RunStyle::Muted && s.display == "rust"),
+                .any(|s| s.style == RunStyle::MonoString && s.display == "\"hi\""),
             "{:?}",
             line.segs
         );
