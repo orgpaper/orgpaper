@@ -1,5 +1,26 @@
 {
   "nodes": {
+    "fenix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "rust-analyzer-src": "rust-analyzer-src"
+      },
+      "locked": {
+        "lastModified": 1797768663,
+        "narHash": "sha256-5nsFIfTtv6JMJFBIEXNWG6CcFXVPQQ2MLP97Z/6BXGA=",
+        "owner": "nix-community",
+        "repo": "fenix",
+        "rev": "66700cdbbb2ce4ba0009665bcb008f4525d4aaf2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-community",
+        "repo": "fenix",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1797460341,
@@ -35,11 +56,11 @@
     "orgpaperCore": {
       "flake": false,
       "locked": {
-        "lastModified": 1797640867,
-        "narHash": "sha256-SnpPtKqRCia6Maz89A2h+iX6Tq89bvxJ31f9Rz2WC50=",
+        "lastModified": 1797765698,
+        "narHash": "sha256-4qxBNZsygMzpDFrd8pqNTHnunPvG64dw5lzOEpDRdt0=",
         "owner": "orgpaper",
         "repo": "orgpaper-core",
-        "rev": "89b12f4ce9e0d1aa7b254a9497351161cddb4c38",
+        "rev": "090d55518bf9421f7251557a318d35a2943b6d05",
         "type": "github"
       },
       "original": {
@@ -50,9 +71,27 @@
     },
     "root": {
       "inputs": {
+        "fenix": "fenix",
         "nixpkgs": "nixpkgs",
         "orgcst": "orgcst",
         "orgpaperCore": "orgpaperCore"
+      }
+    },
+    "rust-analyzer-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797702797,
+        "narHash": "sha256-y5nvSosIciUZ0auKbAM9yuIgNDrx2PDwAnYn6ZVQpv8=",
+        "owner": "rust-lang",
+        "repo": "rust-analyzer",
+        "rev": "642572e08c39b7108e9dba45edfad95cb8966a0c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "rust-lang",
+        "ref": "nightly",
+        "repo": "rust-analyzer",
+        "type": "github"
       }
     }
   },

@@ -1,19 +1,20 @@
+
 {
-  description = "Org Paper — Typora-style WYSIWYG editor for plain .org files (GPUI app)";
+  description = "A WYSIWYG editor for plain .org files with an integrated agenda for tasks and events.";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-    # Sibling sources (path dependencies in Cargo.toml). No `ref`/`rev`
-    # pin here: these follow the default branch HEAD of each repository
-    # as recorded in `flake.lock`. Refresh them to the latest commits
-    # with `nix flake update orgpaperCore orgcst`; plain `nix build`
-    # stays reproducible from the lock file. The pinned tagged
-    # releases (v0.2.0) remain the defaults in `package.nix`.
+    fenix = {
+      url = "github:nix-community/fenix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     orgpaperCore = {
       url = "github:orgpaper/orgpaper-core";
       flake = false;
     };
+
     orgcst = {
       url = "github:orgpaper/orgcst";
       flake = false;
@@ -24,27 +25,29 @@
     {
       self,
       nixpkgs,
+      fenix,
       orgpaperCore,
       orgcst,
       ...
     }:
     let
-      forAllSystems = nixpkgs.lib.genAttrs [
+      systems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
+
+      forAllSystems = nixpkgs.lib.genAttrs systems;
 
       perSystem =
         system:
         let
           pkgs = import nixpkgs { inherit system; };
 
-          inherit (pkgs.rustPackages_1_100)
-            cargo
-            clippy
-            rustc
-            rustfmt
-            ;
+          # Rust 1.100 with components and targets from rust-toolchain.toml.
+          rustToolchain = fenix.packages.${system}.fromToolchainFile {
+            file = ./rust-toolchain.toml;
+            sha256 = "sha256-MFHoWVcPZKjFrLnQnodCXbUsfZcofGfo9tV9fTTvklg=";
+          };
 
           # Native libraries GPUI (wayland feature) links/plugins against on
           # Linux: wayland-scanner + libwayland-client, libxkbcommon,
@@ -59,26 +62,24 @@
             libGL
           ];
 
-          # Build this checkout itself (`self`), not a tagged fetch, so a
-          # local build always uses the latest local commit and a remote
-          # `nix build github:orgpaper/orgpaper` uses the fetched HEAD.
-          # Siblings come from the flake inputs above (latest commits as
-          # locked); see `package.nix` for the pinned v0.2.0 defaults.
-          orgpaper = pkgs.callPackage ./package.nix {
-            orgpaperSrc = self;
-            orgpaperCoreSrc = orgpaperCore;
-            orgcstSrc = orgcst;
-          };
+          # pkg-config search path for the -sys crates' build scripts
+          # (wayland-sys, xkbcommon-sys, freetype-sys,
+          # yeslogic-fontconfig-sys). The shell exports it below.
+          pkgConfigPath = pkgs.lib.concatMapStringsSep ":" (
+            pkg: "${pkg}/lib/pkgconfig"
+          ) linuxLibs;
+
+          # Build the pinned release from package.nix.
+          # Local development uses the checkout through `nix develop`.
+          orgpaper = pkgs.callPackage ./package.nix { };
         in
         {
           inherit
             pkgs
-            cargo
-            clippy
-            orgpaper
-            rustc
-            rustfmt
+            rustToolchain
             linuxLibs
+            pkgConfigPath
+            orgpaper
             ;
         };
     in
@@ -98,15 +99,17 @@
         system:
         let
           p = perSystem system;
+          program = "${p.orgpaper}/bin/orgpaper";
         in
         {
           orgpaper = {
             type = "app";
-            program = "${p.orgpaper}/bin/orgpaper";
+            inherit program;
           };
+
           default = {
             type = "app";
-            program = "${p.orgpaper}/bin/orgpaper";
+            inherit program;
           };
         }
       );
@@ -121,10 +124,8 @@
             packages =
               with p.pkgs;
               [
-                p.cargo
-                p.clippy
-                p.rustc
-                p.rustfmt
+                p.rustToolchain
+
                 pkg-config
                 just
                 dpkg
@@ -137,10 +138,17 @@
               # The -sys crates (wayland-sys, xkbcommon, yeslogic-fontconfig-sys,
               # freetype-sys) run pkg-config at build time; `nix shell` does
               # not populate PKG_CONFIG_PATH for these.
-              export PKG_CONFIG_PATH="${p.pkgs.lib.concatMapStringsSep ":" (pkg: "${pkg}/lib/pkgconfig") p.linuxLibs}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+              export PKG_CONFIG_PATH="${p.pkgConfigPath}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
               # Runtime dlopen paths the linker cannot see: libvulkan (ash),
               # libfontconfig (fontconfig-sys dlopen fallback), libwayland.
-              export LD_LIBRARY_PATH="${p.pkgs.lib.makeLibraryPath p.linuxLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              export LD_LIBRARY_PATH="${
+                p.pkgs.lib.makeLibraryPath p.linuxLibs
+              }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+              echo "Org Paper development environment"
+              echo "Rust: $(rustc --version)"
+              echo "Cargo: $(cargo --version)"
             '';
           };
         }
