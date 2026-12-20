@@ -10975,46 +10975,44 @@ fn parse_date_input(s: &str, today: Date) -> DateInput {
 /// smart-case for all-lowercase queries; otherwise exact).
 /// All (overlapping) matches of `query` in `text` with the same
 /// smart-case rule as `find_search_match` (echo-area counts).
-fn search_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+/// Case-insensitive substring search (always, for C-s/C-r):
+/// folds both sides with full Unicode lowercase and maps folded
+/// byte ranges back to original source ranges (lowercasing can
+/// change byte lengths, so indices go through a per-char table).
+fn fold_search(text: &str, query: &str) -> Vec<(usize, usize)> {
     if query.is_empty() {
         return Vec::new();
     }
-    let insensitive = query.chars().all(|c| !c.is_uppercase());
-    let hay_owned: String;
-    let needle_owned: String;
-    let (hay, needle): (&str, &str) = if insensitive {
-        hay_owned = text.to_lowercase();
-        needle_owned = query.to_lowercase();
-        (&hay_owned, &needle_owned)
-    } else {
-        (text, query)
-    };
-    if hay.len() != text.len() {
-        let mut out = Vec::new();
-        let mut from = 0usize;
-        while from < text.len() {
-            match text[from..].find(query) {
-                Some(i) => {
-                    let s = from + i;
-                    out.push((s, s + query.len()));
-                    from = s + 1;
-                }
-                None => break,
-            }
+    let mut folded = String::with_capacity(text.len());
+    let mut pos_map: Vec<usize> = Vec::new();
+    for (oi, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            pos_map.push(oi);
+            folded.push(lc);
         }
-        return out;
     }
+    pos_map.push(text.len());
+    let needle: String = query.chars().flat_map(|c| c.to_lowercase()).collect();
     let mut out = Vec::new();
     let mut from = 0usize;
-    while let Some(i) = hay[from..].find(needle) {
-        let s = from + i;
-        out.push((s, s + needle.len()));
-        from = s + needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        if from > hay.len() {
+    while let Some(i) = folded[from..].find(&needle) {
+        let fs = from + i;
+        let fe = fs + needle.len();
+        let sc = folded[..fs].chars().count();
+        let ec = folded[..fe].chars().count();
+        let os = pos_map.get(sc).copied().unwrap_or(text.len());
+        let oe = pos_map.get(ec).copied().unwrap_or(text.len());
+        out.push((os, oe));
+        from = fs + needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        if from > folded.len() {
             break;
         }
     }
     out
+}
+
+fn search_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    fold_search(text, query)
 }
 
 fn find_search_match(
@@ -11028,31 +11026,7 @@ fn find_search_match(
     if query.is_empty() {
         return None;
     }
-    let insensitive = query.chars().all(|c| !c.is_uppercase());
-    let hay: String = if insensitive {
-        text.to_lowercase()
-    } else {
-        text.to_string()
-    };
-    let needle: String = if insensitive {
-        query.to_lowercase()
-    } else {
-        query.to_string()
-    };
-    if hay.len() != text.len() {
-        // Lowercasing changed byte length (rare Unicode): fall back exact.
-        return find_search_match_exact(text, query, backward, repeat, current, origin);
-    }
-    let mut hits: Vec<(usize, usize)> = Vec::new();
-    let mut from = 0usize;
-    while let Some(i) = hay[from..].find(&needle) {
-        let s = from + i;
-        hits.push((s, s + needle.len()));
-        from = s + needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        if from > hay.len() {
-            break;
-        }
-    }
+    let hits = fold_search(text, query);
     if hits.is_empty() {
         return None;
     }
@@ -11066,55 +11040,9 @@ fn find_search_match(
         } else if let Some(h) = hits
             .iter()
             .rev()
-            .find(|(s, e)| *s < origin && *e <= origin + query.len())
+            .find(|(s, e)| *s < origin && *e <= origin + (*e - *s))
         {
             return Some(*h);
-        } else if let Some(h) = hits.iter().rev().find(|(s, _)| *s < origin) {
-            return Some(*h);
-        }
-        hits.last().copied()
-    } else {
-        if repeat {
-            if let Some((_, ce)) = current {
-                if let Some(h) = hits.iter().find(|(s, _)| *s >= ce) {
-                    return Some(*h);
-                }
-            }
-        } else if let Some(h) = hits.iter().find(|(s, _)| *s >= origin) {
-            return Some(*h);
-        }
-        hits.first().copied()
-    }
-}
-
-fn find_search_match_exact(
-    text: &str,
-    query: &str,
-    backward: bool,
-    repeat: bool,
-    current: Option<(usize, usize)>,
-    origin: usize,
-) -> Option<(usize, usize)> {
-    let mut hits: Vec<(usize, usize)> = Vec::new();
-    let mut from = 0usize;
-    while let Some(i) = text[from..].find(query) {
-        let s = from + i;
-        hits.push((s, s + query.len()));
-        from = s + 1;
-        if from > text.len() {
-            break;
-        }
-    }
-    if hits.is_empty() {
-        return None;
-    }
-    if backward {
-        if repeat {
-            if let Some((cs, _)) = current {
-                if let Some(h) = hits.iter().rev().find(|(s, _)| *s < cs) {
-                    return Some(*h);
-                }
-            }
         } else if let Some(h) = hits.iter().rev().find(|(s, _)| *s < origin) {
             return Some(*h);
         }

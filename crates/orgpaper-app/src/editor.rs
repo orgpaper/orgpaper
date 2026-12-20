@@ -1683,14 +1683,14 @@ impl EditorView {
                 orgpaper_core::link::Resolution::File { path, .. } => path,
                 _ => continue,
             };
-            let caption = match link.description() {
-                Some(d) => Some(doc.slice(d.range()).to_string()),
-                None => captions
-                    .iter()
-                    .find(|(es, ee, _)| s >= *es && e <= *ee)
-                    .map(|(_, _, t)| t.clone())
-                    .filter(|t| !t.is_empty()),
-            };
+            // Only an affiliated #+CAPTION: becomes a caption (and
+            // it lives on that keyword line). A link description
+            // just lets the preview happen; it is not shown.
+            let caption = captions
+                .iter()
+                .find(|(es, ee, _)| s >= *es && e <= *ee)
+                .map(|(_, _, t)| t.clone())
+                .filter(|t| !t.is_empty());
             out.insert(line.src_start, ImageLineInfo { path, caption });
         }
         out
@@ -5412,6 +5412,24 @@ impl EditorView {
     // -- line building --------------------------------------------------------------
 
     fn font_size_for(&self, line: &LineDeco) -> (f32, f32) {
+        // Greater-block marker lines (label chip or raw begin/end)
+        // use the meta size, like comment-block header lines; the
+        // body keeps the text size.
+        if matches!(
+            line.block,
+            BlockClass::GreaterBlock { .. } | BlockClass::CenterBlock { .. }
+        ) && line.segs.first().is_some_and(|s| {
+            matches!(
+                s.style,
+                RunStyle::MonoMuted
+                    | RunStyle::MetaChip
+                    | RunStyle::NoteChip
+                    | RunStyle::WarningChip
+                    | RunStyle::TipChip
+            )
+        }) {
+            return (13.5, 20.0);
+        }
         match line.block {
             BlockClass::Heading { level, .. } => {
                 let s = match level {
