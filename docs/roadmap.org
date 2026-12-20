@@ -67,16 +67,16 @@ the short list; these files carry the detail + examples.)
 | Quote/center/special/admonition blocks                       | Done (visual)                   | left bar + label chip (" Note "), foldable  |
 | Verse/comment/export/fixed-width/clock/comment lines styling | Done (visual)                   | dedicated BlockClasses; clock chips incl. LOGBOOK |
 | Descriptive list tags, ordered numbers                       | Done (visual)                   | term bold + hidden `::`, computed plain numbers, hanging indent |
-| Macros on screen                                             | Partial (visual)                | `{{{name}}}` chip + expanded body; undefined macros chip + args |
+| Macros on screen                                             | Partial (visual)                | defined: expansion only; undefined: raw verbatim text |
 | Citations                                                    | Visual only                     | muted `@key` chips; no citation processor/bibliography |
-| Inline src                                                   | Visual only                     | muted language word + naively highlighted body; no execution |
+| Inline src                                                   | Visual only                     | body only, naively highlighted (language hidden until reveal); no execution |
 | Inline babel / `#+call:`                                     | Visual only                     | muted callee word + argument code span; no execution or result refresh |
 | Targets / radio targets                                      | Partial                         | bracketed chips; follow via org-open-at-point (C-c C-c) / Ctrl+click |
 | Export snippets / blocks                                     | Visual only (display raw)       | whole-snippet code span / raw highlighted block; export is not v1 |
 | Line breaks \\                                               | Visual only                     | muted marker; a real forced break is export semantics |
 | Priority click honoring #+PRIORITIES:                        | Done (cycling)                  | declared range for keyboard/chip/inspector; agenda default still config |
 | Mouse click follows links                                    | Done                            | Ctrl+click follows (plain click = caret reveal); pointer cursor under Ctrl |
-| Images: standalone line (described / captioned / missing)    | Done                            | description or #+CAPTION becomes caption above the image; placeholder box |
+| Images: standalone line (described / captioned / missing)    | Done                            | #+CAPTION line shows as chip + caption text above the image; placeholder box |
 | Images: mid-paragraph / in-table                             | Missing                         | stays link-styled text (v1 scope limit)     |
 | Per-language src highlighting                                | Decision: keep naive            | language token + mono header args shown; no tree-sitter |
 

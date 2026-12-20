@@ -69,9 +69,9 @@ Only four object kinds get segments; the match ends in `_ => {}`:
 | Entity            | Styled       | Unicode glyph of the entity (full orgcst table incl. user entities); raw source on reveal               |
 | Sub/superscript   | Styled       | Unicode super/subscript glyphs when every char maps; otherwise the body without markers                 |
 | Footnote reference | Full        | superscript label (or muted chip for unmappable labels); click/RET/Ctrl+click jumps to the definition   |
-| Macro             | Visual only  | `{{{name}}}` chip plus the `#+MACRO:`-defined expansion (or the raw arguments for undefined macros, e.g. `results`); body markup not re-parsed |
+| Macro             | Visual only  | defined macros show only their `#+MACRO:` expansion (call hidden until reveal); undefined macros drawn exactly as written in verbatim style; `results` reads muted word + code result; body markup not re-parsed |
 | Citation          | Visual only  | muted `@key` chips; style/prefix/suffix muted text. No citation processor or bibliography resolution     |
-| Inline src        | Visual only  | muted language word + plain space + body with the naive src highlighter (no execution)                    |
+| Inline src        | Visual only  | only the body, highlighted like a verbatim span (language word hidden until reveal; no execution)           |
 | Inline babel call | Visual only  | muted callee word + plain space + `(args)` as a code span, no highlighting, no execution                  |
 | Target / radio target | Visual only | chip label keeps the brackets (`<<anchor>>` / `<<<radio>>>`); radio occurrences in prose are link-styled and follow to the definition via org-open-at-point/Ctrl+click (definition jumps to first occurrence) |
 | Export snippet    | Visual only  | one continuous code span including `@@backend:` and the closing `@@` (never rendered to that backend)     |
@@ -147,8 +147,8 @@ Inline preview for a standalone-line =file:= image link (image
 extension png/jpg/jpeg/gif/webp/svg/bmp/ico/avif — the extension is
 the mimetype proxy; dimensions are sniffed from the bytes). A
 =description= (= [[file:img.png][My workspace]]=) or an affiliated
-=#+CAPTION:= (whose keyword line then hides) shows as a muted
-caption above the image (inside the same clickable entry). A missing/unloadable file paints a grey
+=#+CAPTION:= (whose keyword line then hides) shows on its own
+keyword line above the image as a ` CAPTION ` chip plus the caption text (the image itself carries no text). A missing/unloadable file paints a grey
 placeholder box naming the file. Still link text: image links
 mid-paragraph and inside table cells (v1 scope limit).
 
