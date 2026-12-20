@@ -294,7 +294,8 @@ fn block_rel_key(block: BlockClass, line_start: usize) -> (u8, u8, i64) {
         BlockClass::GreaterBlock { start } => (10, 0, start as i64 - line_start as i64),
         BlockClass::CenterBlock { start } => (11, 0, start as i64 - line_start as i64),
         BlockClass::CommentBlock => (12, 0, 0),
-        BlockClass::ExportBlock => (13, 0, 0),
+        BlockClass::ExportHeader => (13, 0, 0),
+        BlockClass::ExportBody => (20, 0, 0),
         BlockClass::DynamicHeader => (14, 0, 0),
         BlockClass::LatexBlock => (15, 0, 0),
         BlockClass::FixedWidth => (16, 0, 0),
@@ -1637,26 +1638,12 @@ impl EditorView {
         doc: &Document,
         dec: &Decorations,
     ) -> HashMap<usize, ImageLineInfo> {
-        use orgcst::ElementView as _;
         let mut out = HashMap::new();
         let source = self
             .buffer
             .path
             .clone()
             .unwrap_or_else(|| PathBuf::from("scratch.org"));
-        // Element range -> affiliated caption text (first caption).
-        let captions: Vec<(usize, usize, String)> = doc
-            .elements()
-            .filter_map(|el| {
-                let cap = el.affiliated()?.captions().into_iter().next()?;
-                let (es, ee) = (
-                    u32::from(el.range().start()) as usize,
-                    u32::from(el.range().end()) as usize,
-                );
-                let text = doc.slice(cap.value().content_range()).trim().to_string();
-                Some((es, ee, text))
-            })
-            .collect();
         for link in doc.links() {
             let r = link.range();
             let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
@@ -1683,13 +1670,13 @@ impl EditorView {
                 orgpaper_core::link::Resolution::File { path, .. } => path,
                 _ => continue,
             };
-            // Only an affiliated #+CAPTION: becomes a caption (and
-            // it lives on that keyword line). A link description
-            // just lets the preview happen; it is not shown.
-            let caption = captions
-                .iter()
-                .find(|(es, ee, _)| s >= *es && e <= *ee)
-                .map(|(_, _, t)| t.clone())
+            // The link description becomes the caption shown below
+            // the image. An affiliated #+CAPTION: keeps its own
+            // visible keyword line above the image and does not
+            // duplicate into this caption.
+            let caption = link
+                .description()
+                .map(|d| doc.slice(d.range()).to_string())
                 .filter(|t| !t.is_empty());
             out.insert(line.src_start, ImageLineInfo { path, caption });
         }
@@ -5421,7 +5408,7 @@ impl EditorView {
         ) && line.segs.first().is_some_and(|s| {
             matches!(
                 s.style,
-                RunStyle::MonoMuted
+                RunStyle::MetaMono
                     | RunStyle::MetaChip
                     | RunStyle::NoteChip
                     | RunStyle::WarningChip
@@ -5446,7 +5433,8 @@ impl EditorView {
             | BlockClass::DrawerHeader
             | BlockClass::SrcHeader
             | BlockClass::CommentBlock
-            | BlockClass::ExportBlock
+            | BlockClass::ExportHeader
+            | BlockClass::ExportBody
             | BlockClass::DynamicHeader
             | BlockClass::LatexBlock
             | BlockClass::FixedWidth
@@ -7174,9 +7162,7 @@ fn build_layout(
                 || (sel_b > line.src_start && sel_a < line.src_end);
             if !touched {
                 if let Some(info) = view.image_line_info(line) {
-                    // The caption lives on its own #+CAPTION: line above the
-                    // image; the image entry itself carries no text.
-                    let caption_h = 0.0;
+                    let caption_h = if info.caption.is_some() { 20.0 } else { 0.0 };
                     let height = view
                         .image_disp_size(&info.path, content_w)
                         .map(|(_, h)| h + 12.0 + caption_h)
@@ -7327,7 +7313,7 @@ fn build_layout(
                 let info = ph.image.clone().unwrap();
                 // The caption lives on its own #+CAPTION: line above the
                 // image; the image entry itself carries no text.
-                let caption_h = 0.0;
+                let caption_h = if info.caption.is_some() { 20.0 } else { 0.0 };
                 match view.image_disp_size(&info.path, content_w) {
                     Some((disp_w, disp_h)) => {
                         heights.push(disp_h + 12.0 + caption_h);
@@ -7338,7 +7324,7 @@ fn build_layout(
                             disp_w,
                             disp_h,
                             path: info.path,
-                            caption: None,
+                            caption: info.caption,
                             missing: false,
                         });
                         hit_sources.push(None);
@@ -7356,7 +7342,7 @@ fn build_layout(
                             disp_w,
                             disp_h,
                             path: info.path,
-                            caption: None,
+                            caption: info.caption,
                             missing: true,
                         });
                         hit_sources.push(None);
@@ -8016,7 +8002,7 @@ fn paint_layout(
                 // whole text column (not per-glyph strips).
                 if matches!(
                     t.block,
-                    BlockClass::SrcBody | BlockClass::FixedWidth | BlockClass::ExportBlock
+                    BlockClass::SrcBody | BlockClass::FixedWidth | BlockClass::ExportBody
                 ) {
                     window.paint_quad(fill(
                         Bounds::new(entry_origin, size(px(cache.content_w), px(t.height))),
@@ -8327,15 +8313,11 @@ fn paint_layout(
                 // Aspect-preserving paint at the layout size. A
                 // missing/unloadable file gets a grey placeholder box
                 // naming the file (never raw link text, never nothing).
-                // The caption sits *above* the image (like the
-                // #+CAPTION: line it came from) and inside the same
-                // clickable entry, so clicking it lands on the
-                // image link line as if clicking the CAPTION line.
-                let caption_off = match caption {
-                    Some(cap) if !cap.is_empty() => 20.0,
-                    _ => 0.0,
-                };
-                let img_origin = point(entry_origin.x, entry_origin.y + px(caption_off));
+                // A description caption sits *below* the image
+                // (inside the same clickable entry). An affiliated
+                // #+CAPTION: has its own visible line above and does
+                // not double here.
+                let img_origin = entry_origin;
                 let file_name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -8404,7 +8386,7 @@ fn paint_layout(
                             None,
                         );
                         let _ = shaped.paint(
-                            point(entry_origin.x, entry_origin.y + px(2.0)),
+                            point(entry_origin.x, entry_origin.y + px(*disp_h + 4.0)),
                             px(16.0),
                             TextAlign::Left,
                             None,

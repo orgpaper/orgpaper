@@ -139,8 +139,10 @@ pub enum BlockClass {
     },
     /// `#+BEGIN_COMMENT` block (all lines; header role per line).
     CommentBlock,
-    /// `#+BEGIN_EXPORT` block (all lines; raw, highlighted like src).
-    ExportBlock,
+    /// `#+BEGIN_EXPORT` header lines (like SrcHeader).
+    ExportHeader,
+    /// Export block body lines (like SrcBody: solid code block).
+    ExportBody,
     /// `#+BEGIN:` dynamic block begin/end lines (interior is Body).
     DynamicHeader,
     /// LaTeX environment lines (markers raw, body undecorated).
@@ -1003,7 +1005,10 @@ fn classify_line(
             planning_segs(store, doc, ls, le, reveal, today),
         )
     } else if store.src_header_lines.contains_key(&ls) {
-        (BlockClass::SrcHeader, header_line_segs(ls, le, line_text))
+        (
+            BlockClass::SrcHeader,
+            header_line_segs(ls, le, line_text, reveal),
+        )
     } else if store.src_body_lines.contains_key(&ls) {
         (BlockClass::SrcBody, src_body_segs(ls, line_text))
     } else if let Some(gl) = store.greater_by_line.get(&ls) {
@@ -1016,7 +1021,7 @@ fn classify_line(
     } else if store.comment_header_lines.contains_key(&ls) {
         (
             BlockClass::CommentBlock,
-            header_line_segs(ls, le, line_text),
+            header_line_segs(ls, le, line_text, reveal),
         )
     } else if store.comment_body_lines.contains_key(&ls) {
         (
@@ -1024,11 +1029,17 @@ fn classify_line(
             vec![Seg::plain(ls, le, line_text, RunStyle::MonoMuted)],
         )
     } else if store.export_header_lines.contains_key(&ls) {
-        (BlockClass::ExportBlock, header_line_segs(ls, le, line_text))
+        (
+            BlockClass::ExportHeader,
+            header_line_segs(ls, le, line_text, reveal),
+        )
     } else if store.export_body_lines.contains_key(&ls) {
-        (BlockClass::ExportBlock, src_body_segs(ls, line_text))
+        (BlockClass::ExportBody, src_body_segs(ls, line_text))
     } else if store.latex_header_lines.contains_key(&ls) {
-        (BlockClass::LatexBlock, header_line_segs(ls, le, line_text))
+        (
+            BlockClass::LatexBlock,
+            header_line_segs(ls, le, line_text, reveal),
+        )
     } else if store.latex_body_lines.contains_key(&ls) {
         (
             BlockClass::LatexBlock,
@@ -1037,7 +1048,7 @@ fn classify_line(
     } else if store.dynamic_header_lines.contains_key(&ls) {
         (
             BlockClass::DynamicHeader,
-            header_line_segs(ls, le, line_text),
+            header_line_segs(ls, le, line_text, reveal),
         )
     } else if store.drawer_header_lines.contains_key(&ls) {
         (
@@ -2024,7 +2035,7 @@ fn one_object_segs(
             let lang = v.part_content_range(InlineSrcPart::Language).map(sz);
             let body = v.part_content_range(InlineSrcPart::Body).map(sz);
             match (lang, body) {
-                (Some((ls, le)), Some((bs, be))) if !reveal_el => {
+                (Some((_ls, le)), Some((bs, be))) if !reveal_el => {
                     // Just the highlighted body with code-background
                     // padding spaces on both sides, like a ~verbatim~
                     // span: the src_LANG{…} spelling (incl. the
@@ -2110,7 +2121,6 @@ fn one_object_segs(
                 out.push(Seg::plain(s, ce, &doc.source()[s..ce], RunStyle::Faint));
             }
         }
-        _ => {}
     }
     out
 }
@@ -2181,7 +2191,7 @@ fn object_segs_in(
 /// `#+BEGIN_SRC python :var a=0` header line: marker muted, the
 /// language token as a keyword, switches/params monospace muted —
 /// all at the shared meta size (13.5), same as keyword lines.
-fn header_line_segs(ls: usize, le: usize, text: &str) -> Vec<Seg> {
+fn header_line_segs(ls: usize, le: usize, text: &str, reveal: RevealCtx) -> Vec<Seg> {
     let first_end = text
         .find(|c: char| c == ' ' || c == '\t')
         .unwrap_or(text.len());
@@ -2216,13 +2226,23 @@ fn header_line_segs(ls: usize, le: usize, text: &str) -> Vec<Seg> {
         .map(|p| i + p)
         .unwrap_or(text.len());
     // The language token is a chip with visual padding spaces, so
-    // the gap after the marker reads clearly on both sides.
-    segs.push(chip_seg(
-        ls + i,
-        ls + tok_end,
-        &text[i..tok_end],
-        RunStyle::MetaChip,
-    ));
+    // the gap after the marker reads clearly on both sides. With
+    // the caret on the line it reveals as the raw token (no pads).
+    if reveal.all || reveal.on_element(ls, le) {
+        segs.push(Seg::plain(
+            ls + i,
+            ls + tok_end,
+            &text[i..tok_end],
+            RunStyle::MonoKeyword,
+        ));
+    } else {
+        segs.push(chip_seg(
+            ls + i,
+            ls + tok_end,
+            &text[i..tok_end],
+            RunStyle::MetaChip,
+        ));
+    }
     if tok_end < text.len() {
         segs.push(Seg::plain(
             ls + tok_end,
@@ -2389,15 +2409,15 @@ fn greater_segs(
             // begin line; otherwise the label chip stands. Raw
             // marker lines are monospace (only content is prose).
             if reveal.all || reveal.on_element(gl.start, gl.end) {
-                vec![Seg::plain(ls, le, text, RunStyle::MonoMuted)]
+                vec![Seg::plain(ls, le, text, RunStyle::MetaMono)]
             } else {
                 vec![chip_seg(ls, le, &gl.label, gl.chip)]
             }
         }
         GreaterRole::End => {
-            // The end line stays visible (mono raw text): hiding it
-            // left a dangling bar segment and lost the block boundary.
-            vec![Seg::plain(ls, le, text, RunStyle::MonoMuted)]
+            // The end line stays visible (mono raw text, no code
+            // background — like a comment block's end header).
+            vec![Seg::plain(ls, le, text, RunStyle::MetaMono)]
         }
         GreaterRole::Body => {
             let base = if gl.label == "Verse" {

@@ -278,8 +278,6 @@ pub enum EditorMenuAction {
     InsertPropertyDrawer,
     InsertTable,
     CycleTodo,
-    ClockToggle,
-    FoldToggle,
     PromoteSubtree,
     DemoteSubtree,
     MoveSubtreeUp,
@@ -298,7 +296,6 @@ pub enum EditorMenuAction {
     Cut,
     Copy,
     Paste,
-    SourceToggle,
 }
 
 /// One row of the editor context menu. `ClipRow` renders as three
@@ -812,8 +809,6 @@ enum DragTarget {
     EntryDir(PathBuf),
     /// The Files background: drop into the displayed root.
     Background,
-    /// Buffers insertion index.
-    BufferIndex(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1260,10 +1255,6 @@ pub struct WorkspaceView {
 }
 
 impl WorkspaceView {
-    pub fn new(service: Arc<OrgService>, cx: &mut Context<Self>) -> WorkspaceView {
-        Self::new_with_initial(service, None, cx)
-    }
-
     /// `initial_file` is a path passed at launch (file association /
     /// argv): it seeds both the first buffer and the Files mode —
     /// inside `org_dir` shows "org", anywhere else "external".
@@ -4517,9 +4508,6 @@ impl WorkspaceView {
             Some(Payload::TextInput) => {
                 self.close_minibuffer(window, cx);
             }
-            Some(Payload::Confirm(_)) => {
-                self.close_minibuffer(window, cx);
-            }
             None => {
                 // Typed a path manually.
                 let typed = input.trim().to_string();
@@ -4867,13 +4855,6 @@ impl WorkspaceView {
         }
     }
 
-    fn drag_highlight_dir(&self) -> Option<&Path> {
-        match &self.drag_target {
-            Some(DragTarget::EntryDir(p)) => Some(p.as_path()),
-            _ => None,
-        }
-    }
-
     fn files_source_is(&self, path: &Path) -> bool {
         matches!(&self.drag_source, Some(DragSource::Files(p)) if p == path)
     }
@@ -5125,14 +5106,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Buffers drag (12.4): reorder within the buffer list only;
-    /// pin state is never changed implicitly. Window leaves are
-    /// remapped to the new indices.
-    fn reorder_buffer(&mut self, from_id: usize, to_index: usize, cx: &mut Context<Self>) {
-        self.move_buffer_live(from_id, to_index, cx);
-        self.clear_drag_state(cx);
-    }
-
     /// Live-reorder a buffer during drag: the row itself moves to
     /// the target slot immediately, other rows shift around it.
     fn move_buffer_live(&mut self, from_id: usize, to_index: usize, cx: &mut Context<Self>) {
@@ -5344,11 +5317,11 @@ impl WorkspaceView {
         use orgpaper_platform::NativeMenuEntry;
         let mut entries = Vec::new();
         let mut actions: Vec<NativeAction> = Vec::new();
-        let mut push = |label: &str,
-                        action: FilesMenuAction,
-                        alt: Option<(&str, FilesMenuAction)>,
-                        entries: &mut Vec<NativeMenuEntry>,
-                        actions: &mut Vec<NativeAction>| {
+        let push = |label: &str,
+                    action: FilesMenuAction,
+                    alt: Option<(&str, FilesMenuAction)>,
+                    entries: &mut Vec<NativeMenuEntry>,
+                    actions: &mut Vec<NativeAction>| {
             let tag = actions.len() as i32;
             actions.push(NativeAction::Files(action, path.to_path_buf()));
             entries.push(NativeMenuEntry::new(label, tag));
@@ -6214,11 +6187,22 @@ impl WorkspaceView {
             }
             orgpaper_core::link::Resolution::Coderef(label) => {
                 let text = ed.read(cx).buffer.text.clone();
-                let doc = orgcst::parse_with(&text, &self.service.config().core.parse_config());
-                match orgpaper_core::link::find_by_search(
-                    &doc,
-                    &orgpaper_core::link::SearchOption::Coderef(label.clone()),
-                ) {
+                // Skip the coderef link's own "(label)" spelling:
+                // a bare find would land on the link itself and the
+                // jump would look like nothing happened.
+                let needle = format!("({label})");
+                let mut found_off: Option<usize> = None;
+                let mut from = 0usize;
+                while let Some(i) = text[from..].find(&needle) {
+                    let s = from + i;
+                    let e = s + needle.len();
+                    if s >= link_ctx.end || e <= link_ctx.start {
+                        found_off = Some(s);
+                        break;
+                    }
+                    from = s + 1;
+                }
+                match found_off {
                     Some(off) => {
                         ed.update(cx, |e, ecx| {
                             e.buffer.collapse(off);
@@ -6623,12 +6607,6 @@ impl WorkspaceView {
                 ed.update(cx, |e, ecx| e.cycle_todo_at_caret(ecx));
                 self.refresh_stats();
             }
-            EditorMenuAction::ClockToggle => {
-                ed.update(cx, |e, ecx| e.clock_toggle_at_caret(ecx));
-            }
-            EditorMenuAction::FoldToggle => {
-                ed.update(cx, |e, ecx| e.toggle_fold_at_caret(ecx));
-            }
             EditorMenuAction::TableRecalc => self.recalc_table_from_context(cx),
             EditorMenuAction::TableRecalcRow => self.recalc_row_from_context(cx),
             EditorMenuAction::TableRecalcLine => self.recalc_line_from_context(cx),
@@ -6717,7 +6695,6 @@ impl WorkspaceView {
             EditorMenuAction::Cut => ed.update(cx, |e, ecx| e.cut_selection(window, ecx)),
             EditorMenuAction::Copy => ed.update(cx, |e, ecx| e.copy_selection(window, ecx)),
             EditorMenuAction::Paste => ed.update(cx, |e, ecx| e.paste_from_clipboard(window, ecx)),
-            EditorMenuAction::SourceToggle => self.toggle_source_mode(cx),
         }
         cx.notify();
     }
@@ -7756,7 +7733,6 @@ impl WorkspaceView {
                 let this2 = this.clone();
                 let group = format!("buffer-row-{i}");
                 let buf_name_drag = name.clone();
-                let this_bufmove = this.clone();
                 let this_bufdrop = this.clone();
                 rows_col = rows_col.child(
                     div()
@@ -7951,8 +7927,6 @@ impl WorkspaceView {
         // Bottom zone for buffer dragging: hovering it moves the
         // dragged row to the end live.
         if matches!(self.drag_source, Some(DragSource::Buffer(_))) {
-            let n = self.editors.len();
-            let this_end = this.clone();
             let this_end2 = this.clone();
             col = col.child(div().h(px(14.0)).w_full().on_drop::<BufferDragPayload>({
                 let this_d = this_end2.clone();
@@ -8198,7 +8172,6 @@ impl WorkspaceView {
                 let target_dir = match target {
                     DragTarget::EntryDir(p) => Some(p.clone()),
                     DragTarget::Background => Some(self.files_root()),
-                    DragTarget::BufferIndex(_) => None,
                 };
                 if let Some(target_dir) = target_dir {
                     let label = format!(
@@ -8331,7 +8304,6 @@ impl WorkspaceView {
                         }
                         files_visual.push(FilesRowKind::Dir(dir.clone()));
                         let expanded = self.expanded_dirs.contains(&dir);
-                        let this2 = this.clone();
                         // Directories carry a trailing slash (`dev/`).
                         let name = format!(
                             "{}/",
@@ -8348,10 +8320,6 @@ impl WorkspaceView {
                         let is_drop_target =
                             matches!(&self.drag_target, Some(DragTarget::EntryDir(p)) if p == &dir);
                         let dir_drag = dir.clone();
-                        let this_drag = this.clone();
-                        let dir_dm = dir.clone();
-                        let dir_dm2 = dir.clone();
-                        let this_dm2 = this.clone();
                         let dir_ext = dir.clone();
                         let this_ext = this.clone();
                         let dir_int = dir.clone();
@@ -8592,7 +8560,6 @@ impl WorkspaceView {
                         let path_pin = path.clone();
                         let file_drag = path.clone();
                         let this_filedrag = this.clone();
-                        let this_fileclear = this.clone();
                         let row_parent = path
                             .parent()
                             .map(|d| d.to_path_buf())
@@ -11672,63 +11639,6 @@ fn root_icon(t: Theme) -> gpui::Canvas<()> {
     )
     .w(px(16.0))
     .h(px(16.0))
-}
-
-/// Trash-can icon (lid + bin + slats).
-fn trash_icon(t: Theme) -> gpui::Div {
-    div()
-        .relative()
-        .w(px(12.0))
-        .h(px(12.0))
-        .child(
-            div()
-                .absolute()
-                .top(px(0.0))
-                .left(px(1.0))
-                .w(px(10.0))
-                .h(px(1.5))
-                .bg(t.muted),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(1.5))
-                .left(px(3.0))
-                .w(px(4.0))
-                .h(px(2.0))
-                .border_1()
-                .border_color(t.muted)
-                .border_b_0(),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(4.0))
-                .left(px(1.5))
-                .w(px(9.0))
-                .h(px(8.0))
-                .border_1()
-                .border_color(t.muted)
-                .rounded(px(1.0)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(6.0))
-                .left(px(4.0))
-                .w(px(1.0))
-                .h(px(4.0))
-                .bg(t.faint),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(6.0))
-                .left(px(7.0))
-                .w(px(1.0))
-                .h(px(4.0))
-                .bg(t.faint),
-        )
 }
 
 fn section_header<F>(
