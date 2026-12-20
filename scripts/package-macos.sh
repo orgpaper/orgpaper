@@ -65,13 +65,10 @@ build_binary() {
     return 0
   fi
 
-  # With rustup, fail early on a missing target instead of mid-build.
+  # Ensure the required Rust target is installed.
   if command -v rustup >/dev/null 2>&1; then
-    installed="$(rustup target list --installed 2>/dev/null || true)"
-    case " $installed " in
-      *" $triple "*) ;;
-      *) die "Rust target $triple is not installed; run: rustup target add $triple" ;;
-    esac
+      rustup target add "$triple" \
+          || die "failed to install Rust target $triple"
   fi
 
   info "building $APP_BIN for $arch ($triple, profile $profile_name)"
