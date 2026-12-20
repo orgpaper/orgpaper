@@ -49,65 +49,70 @@ A custom dictionary location can be set through =spell_path= in the configuratio
 
 * Packaging
 
-Build artifacts are placed in =dist/= by default. Set =DIST_DIR= to use another location.
+Build artifacts are placed in =dist/= by default. Set =DIST_DIR= or pass =--output-dir= to use another location.
 
-Packaging commands are available through the =Justfile=. Run =just --list= to see all available commands, or use the scripts directly.
+Packaging commands are available through the =Justfile=. Run =just --list= to see all available commands, or use the scripts directly. Recipes for the current OS are also grouped under =just package-all=.
 
-** macOS
-
-Run these commands on macOS:
-
-#+begin_src sh
-just package-macos-x86_64
-just package-macos-arm64
-just package-macos-universal   # build a universal binary with lipo
-just package-macos-all         # build all architectures
-#+end_src
-
-These commands produce =.dmg= packages containing the application.
+Scripts always build for the machine they run on. Cross-compilation is deliberately out of scope locally: the release CI builds every architecture on a native runner (see [[*Releases][Releases]]).
 
 ** Linux
 
-Run these commands on Linux:
+Run these commands on Linux, inside =nix develop= or with the required toolchain and libraries installed:
 
 #+begin_src sh
-just package-appimage-x86_64
-just package-appimage-arm64
-just package-deb-x86_64
-just package-deb-arm64
-just package-tarball-x86_64
-just package-linux-all         # all formats for x86_64 and arm64
+just package-appimage    # type-2 AppImage
+just package-deb         # Debian package
+just package-tarball     # portable .tar.gz archive
+just package-linux       # all three formats
 #+end_src
 
-Available formats:
+Every command builds for the current architecture (=x86_64= or =arm64=). To produce arm64 packages, run the same commands on an arm64 machine, or push a release tag and let CI handle it.
 
-- AppImage
-- Debian packages (=.deb=)
-- Portable =.tar.gz= archive
+** macOS
+
+Apple's toolchain targets both macOS architectures from any Mac, so the architecture is a parameter rather than a separate machine requirement:
+
+#+begin_src sh
+just package-macos              # .dmg for the current architecture
+just package-macos x86_64       # .dmg for a specific architecture
+just package-macos arm64
+just package-macos universal    # universal binary merged with lipo
+just package-macos-universal    # same, recipe form
+just package-macos-all          # a universal .dmg covers both architectures
+#+end_src
+
+An optional format argument selects the output: =dmg= (default), =app=, =zip=, or =all=:
+
+#+begin_src sh
+just package-macos host release all
+#+end_src
+
+Signing and notarization are configured through the script options =--sign= / =--no-sign= and the =MACOS_SIGN_IDENTITY= and =MACOS_NOTARY_PROFILE= environment variables. By default the app bundle is ad-hoc signed.
 
 ** Packaging scripts
 
-Individual scripts support the following arguments:
+All scripts share one contract and one option parser (=scripts/lib/package-common.sh=). Every script accepts:
 
-- =--arch= -- target architecture.
-- =--profile release|debug= -- build profile.
-- =--skip-build= -- skip the build step.
-- =--binary <path>= -- use an existing binary.
+- =--profile debug|release= -- cargo profile (default: =release=).
+- =--output-dir <dir>= -- artifact directory (default: =dist/=).
+- =--skip-build= -- reuse the binary already in =target/=.
+- =--binary <path>= -- package an existing binary as-is.
+- =-h, --help= -- show the script's usage text.
 
-The scripts have a few additional requirements and options:
+Format-specific options:
 
-- =scripts/package-macos.sh= -- builds macOS application packages.
-- =scripts/package-appimage.sh= -- builds AppImage packages using =appimagetool= and =squashfs-tools=.
+- =scripts/package-appimage.sh= -- builds a type-2 AppImage using =appimagetool=, or =squashfs-tools= plus a runtime as a fallback. =APPIMAGETOOL= and =APPIMAGE_RUNTIME= can point to local tools/runtimes.
 - =scripts/package-deb.sh= -- builds Debian packages using =dpkg-deb= or, if unavailable, =ar= and =tar=.
 - =scripts/package-tarball.sh= -- creates a Linux archive with the application binary, desktop entry, icon, AppStream metadata, and licenses.
+- =scripts/package-macos.sh= -- additionally accepts =--arch host|x86_64|arm64|universal=, =--format app|zip|dmg|all=, and the signing options above.
 
-macOS builds for both architectures can be made on one Mac, provided both Rust targets are installed. Linux builds must run on Linux; cross-building Linux =arm64= from =x86_64= needs an aarch64 linker/toolchain.
+The shared library also handles logging (=info=, =warn=, =die=), host platform detection, version lookup from =crates/orgpaper-app/Cargo.toml=, staging of the Linux =usr/= tree, and artifact reporting. When a script runs on GitHub Actions, the produced artifact path is exposed as the =artifact= step output automatically. The scripts are kept compatible with bash 3.2 (the default =/bin/bash= on macOS).
 
 ** Nix
 
 =package.nix= provides a nixpkgs-style package derivation, including Linux dependencies and the required GPU and fontconfig library paths.
 
-The flake provides packages for =x86_64-linux= and =aarch64-linux=.
+The flake provides packages for =x86_64-linux= and =aarch64-linux=:
 
 #+begin_src sh
 nix build .#orgpaper
@@ -115,7 +120,36 @@ nix run .#orgpaper
 nix develop
 #+end_src
 
-=nix develop= opens a development shell with the required Rust toolchain and packaging tools.
+=nix develop= opens a development shell with the pinned Rust toolchain (via fenix, from =rust-toolchain.toml=), the packaging tools (=just=, =dpkg=, =squashfs-tools=), and the native libraries GPUI links against (wayland, libxkbcommon, fontconfig, freetype, vulkan-loader, libGL) with =PKG_CONFIG_PATH= and =LD_LIBRARY_PATH= already set.
+
+The same actions are available as recipes:
+
+#+begin_src sh
+just nix-build
+just nix-run
+just nix-shell
+just nix-check
+#+end_src
+
+* Releases
+
+Releases are produced by =.github/workflows/release.yml=. Pushing a tag that starts with =v= triggers the pipeline:
+
+#+begin_src sh
+git tag v0.1.0
+git push origin v0.1.0
+#+end_src
+
+The workflow builds every architecture on a native runner, so no cross-compilation happens anywhere in CI:
+
+| Job            | Runner             | Artifacts                              |
+| =linux-x86_64= | =ubuntu-latest=    | AppImage, =.deb=, tarball              |
+| =linux-arm64=  | =ubuntu-24.04-arm= | AppImage, =.deb=, tarball              |
+| =macos-arm64=  | =macos-14=         | =.app=, =.zip=, =.dmg=                 |
+| =macos-x86_64= | =macos-13=         | =.app=, =.zip=, =.dmg=                 |
+| =macos-universal= | =macos-14=      | universal =.app=, =.zip=, =.dmg=       |
+
+Each job uploads its =dist/= contents as a workflow artifact. The final job verifies that the tag matches the version in =crates/orgpaper-app/Cargo.toml= (=v0.1.0= requires =version = "0.1.0"=), collects all artifacts, and creates a draft GitHub release with generated notes. The draft is reviewed and published manually.
 
 * Design notes
 
