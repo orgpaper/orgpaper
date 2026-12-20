@@ -1,18 +1,37 @@
 #!/usr/bin/env bash
 # Shared helpers for Org Paper packaging scripts. Sourced, not executed.
+#
+# Every packaging script follows the same contract:
+#
+#   1. define a `usage` function,
+#   2. call `parse_args "$@"` for the shared option set,
+#   3. handle any format-specific options left in ARGV,
+#   4. call `resolve_host_binary` to build or locate the binary,
+#   5. assemble the payload and pack it,
+#   6. report the artifact with `emit_artifact`.
+#
+# Scripts always build for the machine they run on. Cross-compilation is
+# deliberately out of scope here: CI builds every architecture on a native
+# runner, and local development uses the host architecture.
+#
 # Keep this file compatible with bash 3.2 (the default /bin/bash on macOS).
 
 set -euo pipefail
 
+# Shared constants used by every packaging script.
+# shellcheck disable=SC2034  # consumed by the sourcing scripts
 APP_NAME="OrgPaper"
 APP_BIN="orgpaper"
 APP_ID="org.orgpaper.orgpaper"
+# shellcheck disable=SC2034  # consumed by the sourcing scripts
 APP_REPO="https://github.com/orgpaper/orgpaper"
 
 COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$COMMON_DIR/../.." && pwd)"
 ASSETS_DIR="$ROOT_DIR/assets"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
+
+# --- logging ----------------------------------------------------------------
 
 die() {
   printf 'error: %s\n' "$*" >&2
@@ -23,9 +42,15 @@ info() {
   printf '==> %s\n' "$*" >&2
 }
 
+warn() {
+  printf 'warning: %s\n' "$*" >&2
+}
+
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1${2:+ ($2)}"
 }
+
+# --- project metadata ---------------------------------------------------------
 
 app_version() {
   local version
@@ -34,22 +59,13 @@ app_version() {
   printf '%s\n' "$version"
 }
 
-# Map user-facing profile names to Cargo profile names.
-cargo_profile_name() {
-  case "$1" in
-    debug | dev) printf 'dev\n' ;;
-    *) printf '%s\n' "$1" ;;
-  esac
+# --- platform ------------------------------------------------------------------
+
+host_os() {
+  uname -s
 }
 
-# Directory under target/ where outputs for a profile live.
-cargo_profile_dir() {
-  case "$1" in
-    debug | dev) printf 'debug\n' ;;
-    *) printf '%s\n' "$1" ;;
-  esac
-}
-
+# x86_64 or arm64; fails loudly on anything else.
 host_arch() {
   case "$(uname -m)" in
     x86_64 | amd64) printf 'x86_64\n' ;;
@@ -58,127 +74,127 @@ host_arch() {
   esac
 }
 
-normalize_arch() {
-  case "$1" in
-    host) host_arch ;;
-    x86_64 | amd64) printf 'x86_64\n' ;;
+# Debian architecture name for the current machine.
+deb_arch() {
+  case "$(uname -m)" in
+    x86_64 | amd64) printf 'amd64\n' ;;
     arm64 | aarch64) printf 'arm64\n' ;;
-    *) die "unsupported architecture: $1 (expected x86_64, arm64 or host)" ;;
+    *) die "unsupported host architecture: $(uname -m)" ;;
   esac
 }
 
-linux_triple_for_arch() {
+# --- build profiles -------------------------------------------------------------
+
+# Map a user-facing profile name to the name cargo understands.
+cargo_profile_name() {
   case "$1" in
-    x86_64) printf 'x86_64-unknown-linux-gnu\n' ;;
-    arm64) printf 'aarch64-unknown-linux-gnu\n' ;;
-    *) die "unsupported Linux architecture: $1" ;;
+    debug | dev) printf 'dev\n' ;;
+    *) printf '%s\n' "$1" ;;
   esac
 }
 
-macos_triple_for_arch() {
+# Directory under target/ where a profile's artifacts live.
+cargo_profile_dir() {
   case "$1" in
-    x86_64) printf 'x86_64-apple-darwin\n' ;;
-    arm64) printf 'aarch64-apple-darwin\n' ;;
-    *) die "unsupported macOS architecture: $1" ;;
+    debug | dev) printf 'debug\n' ;;
+    *) printf '%s\n' "$1" ;;
   esac
 }
 
-deb_arch_for_arch() {
-  case "$1" in
-    x86_64) printf 'amd64\n' ;;
-    arm64) printf 'arm64\n' ;;
-    *) die "unsupported Debian architecture: $1" ;;
-  esac
+# --- shared option parsing --------------------------------------------------------
+
+# Parse the options every packaging script accepts:
+#
+#   --profile <debug|release|...>   cargo profile (default: release)
+#   --output-dir <dir>              artifact directory (default: dist/)
+#   --skip-build                    reuse the binary already in target/
+#   --binary <path>                 package an existing binary as-is
+#   -h, --help                      show the script's usage text
+#
+# Values land in PROFILE, DIST_DIR, SKIP_BUILD and BINARY; unrecognized
+# options stay in the ARGV array for the caller to handle.
+parse_args() {
+  PROFILE="release"
+  SKIP_BUILD=0
+  BINARY=""
+  ARGV=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --profile) PROFILE="${2:?missing value for --profile}"; shift 2 ;;
+      --profile=*) PROFILE="${1#*=}"; shift ;;
+      --output-dir) DIST_DIR="${2:?missing value for --output-dir}"; shift 2 ;;
+      --output-dir=*) DIST_DIR="${1#*=}"; shift ;;
+      --skip-build) SKIP_BUILD=1; shift ;;
+      --binary) BINARY="${2:?missing value for --binary}"; shift 2 ;;
+      --binary=*) BINARY="${1#*=}"; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *) ARGV+=("$1"); shift ;;
+    esac
+  done
 }
 
-appimage_arch_for_arch() {
-  case "$1" in
-    x86_64) printf 'x86_64\n' ;;
-    arm64) printf 'aarch64\n' ;;
-    *) die "unsupported AppImage architecture: $1" ;;
-  esac
+# No unrecognized options may survive parsing.
+require_no_extra_args() {
+  [ "${#ARGV[@]}" -eq 0 ] || die "unknown option: ${ARGV[0]} (try --help)"
 }
 
-# Build the orgpaper binary for a Linux architecture.
-# Usage: build_linux_binary <arch> <profile> [target-dir-output]
-# Sets BUILD_OUTPUT to the resulting binary path.
-build_linux_binary() {
-  local arch="$1"
-  local profile="$2"
-  local target="$3"
-  local cargo_profile profile_dir triple expected host build_args
-
-  cargo_profile="$(cargo_profile_name "$profile")"
-  profile_dir="$(cargo_profile_dir "$profile")"
-  host="$(host_arch)"
-  build_args=(-p orgpaper-app --profile "$cargo_profile")
-
-  if [ "$arch" = "$host" ]; then
-    expected="$ROOT_DIR/target/$profile_dir/$APP_BIN"
-  else
-    triple="$(linux_triple_for_arch "$arch")"
-    expected="$ROOT_DIR/target/$triple/$profile_dir/$APP_BIN"
-    build_args+=(--target "$triple")
-  fi
-
-  if [ -n "$target" ] && [ "$target" != "$expected" ]; then
-    die "please build the $arch binary directly or pass --skip-build --binary <path>"
-  fi
-
-  info "building $APP_BIN ($arch, profile $cargo_profile)"
-  (cd "$ROOT_DIR" && cargo build "${build_args[@]}")
-  [ -x "$expected" ] || die "build did not produce $expected"
-  BUILD_OUTPUT="$expected"
+# Normalize --output-dir to an absolute path and make sure it exists.
+prepare_dist_dir() {
+  mkdir -p "$DIST_DIR"
+  DIST_DIR="$(cd "$DIST_DIR" && pwd)"
 }
 
-# Resolve the binary to package: --binary > existing build (--skip-build) > cargo build.
-# Usage: resolve_linux_binary <arch> <profile> <skip-build:0|1> <binary>
-resolve_linux_binary() {
-  local arch="$1"
-  local profile="$2"
-  local skip_build="$3"
-  local binary="$4"
-  local profile_dir triple dir expected host
+# --- building ----------------------------------------------------------------------
 
-  if [ -n "$binary" ]; then
-    [ -x "$binary" ] || die "binary is not executable: $binary"
-    BUILD_OUTPUT="$(cd "$(dirname "$binary")" && pwd)/$(basename "$binary")"
+# Build orgpaper for the machine the script runs on and set BUILD_OUTPUT to
+# its path. With BINARY set it is returned untouched; with SKIP_BUILD=1 an
+# existing binary in target/ is required.
+#
+# The result is a global variable, not function output: command substitution
+# disables `set -e` in bash (unless `inherit_errexit` is set), which would let
+# a failed `cargo build` slip through unnoticed.
+resolve_host_binary() {
+  local profile_name profile_dir output
+  profile_name="$(cargo_profile_name "$PROFILE")"
+  profile_dir="$(cargo_profile_dir "$PROFILE")"
+  output="$ROOT_DIR/target/$profile_dir/$APP_BIN"
+
+  if [ -n "$BINARY" ]; then
+    [ -x "$BINARY" ] || die "binary is not executable: $BINARY"
+    BUILD_OUTPUT="$(cd "$(dirname "$BINARY")" && pwd)/$(basename "$BINARY")"
     return 0
   fi
 
-  profile_dir="$(cargo_profile_dir "$profile")"
-  host="$(host_arch)"
-  if [ "$arch" = "$host" ]; then
-    expected="$ROOT_DIR/target/$profile_dir/$APP_BIN"
-  else
-    triple="$(linux_triple_for_arch "$arch")"
-    expected="$ROOT_DIR/target/$triple/$profile_dir/$APP_BIN"
+  if [ "$SKIP_BUILD" = "1" ]; then
+    [ -x "$output" ] || die "expected prebuilt binary at $output (run without --skip-build)"
+    BUILD_OUTPUT="$output"
+    return 0
   fi
 
-  if [ "$skip_build" = "1" ]; then
-    [ -x "$expected" ] || die "expected prebuilt binary at $expected (run without --skip-build)"
-    BUILD_OUTPUT="$expected"
-  else
-    build_linux_binary "$arch" "$profile" ""
-  fi
+  info "building $APP_BIN (host, profile $profile_name)"
+  (cd "$ROOT_DIR" && cargo build -p orgpaper-app --profile "$profile_name") \
+    || die "cargo build failed"
+  [ -x "$output" ] || die "build did not produce $output"
+  # shellcheck disable=SC2034  # consumed by the sourcing scripts
+  BUILD_OUTPUT="$output"
 }
 
-# Stage the common Linux files (desktop entry, icon, AppStream metadata)
-# under a prefix such as usr/ or share/.
-# Usage: install_linux_desktop_files <prefix-with-usr>
+# --- staging -------------------------------------------------------------------------
+
+# Install desktop entry, icon and AppStream metadata under <prefix>/usr/...
 install_linux_desktop_files() {
-  local root="$1"
-  install -d "$root/usr/bin" \
-    "$root/usr/share/applications" \
-    "$root/usr/share/icons/hicolor/scalable/apps" \
-    "$root/usr/share/metainfo"
-  install -m 0644 "$ASSETS_DIR/$APP_ID.desktop" "$root/usr/share/applications/$APP_ID.desktop"
-  install -m 0644 "$ASSETS_DIR/$APP_ID.svg" "$root/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
-  install -m 0644 "$ASSETS_DIR/$APP_ID.metainfo.xml" "$root/usr/share/metainfo/$APP_ID.metainfo.xml"
+  local prefix="$1"
+  install -d "$prefix/usr/bin" \
+    "$prefix/usr/share/applications" \
+    "$prefix/usr/share/icons/hicolor/scalable/apps" \
+    "$prefix/usr/share/metainfo"
+  install -m 0644 "$ASSETS_DIR/$APP_ID.desktop" "$prefix/usr/share/applications/$APP_ID.desktop"
+  install -m 0644 "$ASSETS_DIR/$APP_ID.svg" "$prefix/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
+  install -m 0644 "$ASSETS_DIR/$APP_ID.metainfo.xml" "$prefix/usr/share/metainfo/$APP_ID.metainfo.xml"
 }
 
-# Stage a self-contained Linux preview/layout tree at <prefix>/usr/...
-# Usage: stage_linux_tree <prefix> <binary>
+# Stage the common Linux payload: desktop files plus the binary, laid out
+# as a usr/ prefix tree (used by the .deb, the tarball and the AppImage).
 stage_linux_tree() {
   local prefix="$1"
   local binary="$2"
@@ -186,22 +202,32 @@ stage_linux_tree() {
   install -m 0755 "$binary" "$prefix/usr/bin/$APP_BIN"
 }
 
-write_apprun() {
-  local path="$1"
-  cat > "$path" <<'APPRUN'
-#!/bin/sh
-set -eu
-HERE="$(CDPATH= cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)"
-export PATH="$HERE/usr/bin:${PATH:-/usr/bin:/bin}"
-exec "$HERE/usr/bin/orgpaper" "$@"
-APPRUN
-  chmod 0755 "$path"
+# Copy LICENSE and README.org into a share/doc directory.
+install_docs() {
+  local prefix="$1"
+  install -d "$prefix"
+  install -m 0644 "$ROOT_DIR/LICENSE" "$prefix/LICENSE"
+  install -m 0644 "$ROOT_DIR/README.org" "$prefix/README.org"
 }
 
-# Cross-compilation hint for the arm64 Linux target on x86_64 hosts.
-ensure_linux_cross_tools() {
-  local arch="$1"
-  if [ "$arch" != "$(host_arch)" ]; then
-    info "cross-compiling for $arch; set CARGO_TARGET_$(printf '%s' "$(linux_triple_for_arch "$arch" | tr '[:lower:]-' '[:upper:]_')")_LINKER if cargo cannot find a linker"
+# --- scratch space ----------------------------------------------------------------------
+
+# Create a private work directory that is removed when the script exits.
+# Sets WORK_DIR.
+make_work_dir() {
+  local prefix="$1"
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orgpaper-$prefix.XXXXXX")"
+  trap 'rm -rf "$WORK_DIR"' EXIT
+}
+
+# --- reporting ------------------------------------------------------------------------------
+
+# Print the artifact path and, when running on GitHub Actions, expose it as
+# the `artifact` output of the current step.
+emit_artifact() {
+  local path="$1"
+  printf '%s\n' "$path"
+  if [ -n "${GITHUB_OUTPUT:-}" ] && [ -e "$(dirname "$GITHUB_OUTPUT")" ]; then
+    printf 'artifact=%s\n' "$path" >>"$GITHUB_OUTPUT"
   fi
 }

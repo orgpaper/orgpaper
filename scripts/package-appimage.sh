@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build an AppImage for Linux (x86_64 or arm64) into dist/.
+# Build an AppImage for the current machine into dist/.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -10,55 +10,91 @@ usage() {
   cat <<'EOF'
 Usage: scripts/package-appimage.sh [options]
 
+Package the orgpaper binary as a type-2 AppImage. The binary is built for
+the current architecture unless --skip-build or --binary is given.
+
 Options:
-  --arch <host|x86_64|arm64>  Architecture to build (default: host)
-  --profile <release|debug>   Cargo profile (default: release)
+  --profile <debug|release>   Cargo profile (default: release)
   --output-dir <dir>          Artifact directory (default: dist/)
-  --skip-build                Reuse the prebuilt binary in target/
-  --binary <path>             Use an already-built binary
+  --skip-build                Reuse the binary already in target/
+  --binary <path>             Package an existing binary as-is
   -h, --help                  Show this help
 
 Environment:
-  APPIMAGETOOL       Path to appimagetool (used when available)
-  APPIMAGE_RUNTIME   Path to a type2 runtime; otherwise it is downloaded and
-                     cached under target/.cache/appimage in the repository
+  APPIMAGETOOL       Path to appimagetool; preferred over mksquashfs when set
+  APPIMAGE_RUNTIME   Path to a type-2 runtime; otherwise it is downloaded and
+                     cached under target/.cache/appimage/
   APPIMAGE_RUNTIME_URL_<ARCH>  Override the runtime download URL
                      (e.g. APPIMAGE_RUNTIME_URL_AARCH64)
 EOF
 }
 
-ARCH="host"
-PROFILE="release"
-SKIP_BUILD=0
-BINARY=""
+# Launcher script inside the AppImage.
+write_apprun() {
+  local path="$1"
+  cat >"$path" <<APPRUN
+#!/bin/sh
+set -eu
+HERE="\$(CDPATH= cd -- "\$(dirname -- "\$(readlink -f "\$0")")" && pwd)"
+export PATH="\$HERE/usr/bin:\${PATH:-/usr/bin:/bin}"
+exec "\$HERE/usr/bin/$APP_BIN" "\$@"
+APPRUN
+  chmod 0755 "$path"
+}
 
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --arch) ARCH="${2:?missing value for --arch}"; shift 2 ;;
-    --arch=*) ARCH="${1#*=}"; shift ;;
-    --profile) PROFILE="${2:?missing value for --profile}"; shift 2 ;;
-    --profile=*) PROFILE="${1#*=}"; shift ;;
-    --output-dir) DIST_DIR="${2:?missing value for --output-dir}"; shift 2 ;;
-    --output-dir=*) DIST_DIR="${1#*=}"; shift ;;
-    --skip-build) SKIP_BUILD=1; shift ;;
-    --binary) BINARY="${2:?missing value for --binary}"; shift 2 ;;
-    --binary=*) BINARY="${1#*=}"; shift ;;
-    -h | --help) usage; exit 0 ;;
-    *) die "unknown option: $1 (try --help)" ;;
-  esac
-done
+# Pack an AppDir without appimagetool: a squashfs payload concatenated to a
+# type-2 runtime binary. The runtime is downloaded once and cached under
+# target/.cache/appimage/.
+pack_with_runtime() {
+  local appdir="$1"
+  local out="$2"
+  local runtime_arch="$3"
+  local runtime cache url_var url tmp squashfs
 
-[ "$(uname -s)" = "Linux" ] || die "Linux AppImages can only be built on Linux"
-ARCH="$(normalize_arch "$ARCH")"
-ensure_linux_cross_tools "$ARCH"
+  require_cmd mksquashfs "install squashfs-tools or set APPIMAGETOOL"
+
+  if [ -n "${APPIMAGE_RUNTIME:-}" ]; then
+    runtime="$APPIMAGE_RUNTIME"
+  else
+    cache="$ROOT_DIR/target/.cache/appimage"
+    mkdir -p "$cache"
+    runtime="$cache/runtime-$runtime_arch"
+    if [ ! -x "$runtime" ]; then
+      url_var="APPIMAGE_RUNTIME_URL_$(printf '%s' "$runtime_arch" | tr '[:lower:]' '[:upper:]')"
+      url="${!url_var:-https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$runtime_arch}"
+      info "downloading AppImage runtime ($runtime_arch) from $url"
+      tmp="$WORK_DIR/runtime-$runtime_arch"
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 -o "$tmp" "$url"
+      else
+        require_cmd wget "needed to download the AppImage runtime"
+        wget -q -O "$tmp" "$url"
+      fi
+      chmod 0755 "$tmp"
+      mv "$tmp" "$runtime"
+    fi
+  fi
+
+  [ -x "$runtime" ] || die "AppImage runtime is not executable: $runtime"
+  squashfs="$WORK_DIR/app.squashfs"
+  info "packing AppImage (runtime + squashfs)"
+  mksquashfs "$appdir" "$squashfs" -root-owned -noappend -comp gzip -quiet
+  cat "$runtime" "$squashfs" >"$out"
+  chmod 0755 "$out"
+}
+
+# --- main ----------------------------------------------------------------------
+
+parse_args "$@"
+require_no_extra_args
+
+[ "$(host_os)" = "Linux" ] || die "AppImages can only be built on Linux"
+ARCH="$(host_arch)"
 VERSION="$(app_version)"
-mkdir -p "$DIST_DIR"
-DIST_DIR="$(cd "$DIST_DIR" && pwd)"
-resolve_linux_binary "$ARCH" "$PROFILE" "$SKIP_BUILD" "$BINARY"
+prepare_dist_dir
+resolve_host_binary
 BIN="$BUILD_OUTPUT"
-
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orgpaper-appimage.XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT
+make_work_dir "appimage"
 
 APPDIR="$WORK_DIR/$APP_NAME.AppDir"
 mkdir -p "$APPDIR"
@@ -68,48 +104,17 @@ install -m 0644 "$ASSETS_DIR/$APP_ID.svg" "$APPDIR/$APP_ID.svg"
 ln -s "$APP_ID.svg" "$APPDIR/.DirIcon"
 write_apprun "$APPDIR/AppRun"
 
-RUNTIME_ARCH="$(appimage_arch_for_arch "$ARCH")"
-OUT="$DIST_DIR/$APP_NAME-${VERSION}-linux-${ARCH}.AppImage"
+OUT="$DIST_DIR/$APP_NAME-$VERSION-linux-$ARCH.AppImage"
 rm -f "$OUT"
 
 if [ -n "${APPIMAGETOOL:-}" ] || command -v appimagetool >/dev/null 2>&1; then
   TOOL="${APPIMAGETOOL:-appimagetool}"
-  [ -x "$TOOL" ] || [ -n "$(command -v "$TOOL" 2>/dev/null || true)" ] || die "APPIMAGETOOL is not executable: $TOOL"
-  info "packing AppImage with $TOOL (ARCH=$RUNTIME_ARCH)"
-  # Works with a normal tool as well as an appimagetool AppImage on systems
-  # without FUSE (appimagetool honors APPIMAGE_EXTRACT_AND_RUN=1).
-  APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$RUNTIME_ARCH" "$TOOL" --no-appstream "$APPDIR" "$OUT"
+  info "packing AppImage with $TOOL"
+  # APPIMAGE_EXTRACT_AND_RUN=1 lets an appimagetool AppImage work without FUSE.
+  APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$ARCH" "$TOOL" --no-appstream "$APPDIR" "$OUT"
 else
-  require_cmd mksquashfs "install squashfs-tools or set APPIMAGETOOL"
-  RUNTIME="${APPIMAGE_RUNTIME:-}"
-  if [ -z "$RUNTIME" ]; then
-    RUNTIME_CACHE="$ROOT_DIR/target/.cache/appimage"
-    mkdir -p "$RUNTIME_CACHE"
-    RUNTIME="$RUNTIME_CACHE/runtime-$RUNTIME_ARCH"
-    if [ ! -x "$RUNTIME" ]; then
-      URL_VAR="APPIMAGE_RUNTIME_URL_$(printf '%s' "$RUNTIME_ARCH" | tr '[:lower:]' '[:upper:]')"
-      URL="${!URL_VAR:-https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$RUNTIME_ARCH}"
-      info "downloading AppImage runtime ($RUNTIME_ARCH) from $URL"
-      TMP_RUNTIME="$WORK_DIR/runtime-$RUNTIME_ARCH"
-      if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$TMP_RUNTIME" "$URL"
-      elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$TMP_RUNTIME" "$URL"
-      else
-        die "curl or wget is required to download the AppImage runtime"
-      fi
-      chmod 0755 "$TMP_RUNTIME"
-      mv "$TMP_RUNTIME" "$RUNTIME"
-    fi
-  fi
-  [ -x "$RUNTIME" ] || die "AppImage runtime is not executable: $RUNTIME"
-
-  SQUASHFS="$WORK_DIR/app.squashfs"
-  info "packing AppImage without appimagetool (runtime + squashfs)"
-  mksquashfs "$APPDIR" "$SQUASHFS" -root-owned -noappend -comp gzip -quiet
-  cat "$RUNTIME" "$SQUASHFS" > "$OUT"
-  chmod 0755 "$OUT"
+  pack_with_runtime "$APPDIR" "$OUT" "$ARCH"
 fi
 
-[ -x "$OUT" ] || chmod 0755 "$OUT"
-printf '%s\n' "$OUT"
+[ -x "$OUT" ] || die "packing did not produce $OUT"
+emit_artifact "$OUT"

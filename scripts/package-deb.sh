@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a Debian (.deb) package for Linux (amd64 or arm64) into dist/.
+# Build a Debian .deb for the current machine into dist/.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -10,79 +10,32 @@ usage() {
   cat <<'EOF'
 Usage: scripts/package-deb.sh [options]
 
+Package the orgpaper binary as a Debian .deb. The binary is built for the
+current architecture unless --skip-build or --binary is given.
+
 Options:
-  --arch <host|x86_64|arm64>  Architecture to build (default: host)
-  --profile <release|debug>   Cargo profile (default: release)
+  --profile <debug|release>   Cargo profile (default: release)
   --output-dir <dir>          Artifact directory (default: dist/)
-  --skip-build                Reuse the prebuilt binary in target/
-  --binary <path>             Use an already-built binary
+  --skip-build                Reuse the binary already in target/
+  --binary <path>             Package an existing binary as-is
   -h, --help                  Show this help
 
-Uses dpkg-deb when available, otherwise builds the .deb with ar and tar.
+Notes:
+  Uses dpkg-deb when available, otherwise falls back to ar + tar.
 EOF
 }
 
-ARCH="host"
-PROFILE="release"
-SKIP_BUILD=0
-BINARY=""
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --arch) ARCH="${2:?missing value for --arch}"; shift 2 ;;
-    --arch=*) ARCH="${1#*=}"; shift ;;
-    --profile) PROFILE="${2:?missing value for --profile}"; shift 2 ;;
-    --profile=*) PROFILE="${1#*=}"; shift ;;
-    --output-dir) DIST_DIR="${2:?missing value for --output-dir}"; shift 2 ;;
-    --output-dir=*) DIST_DIR="${1#*=}"; shift ;;
-    --skip-build) SKIP_BUILD=1; shift ;;
-    --binary) BINARY="${2:?missing value for --binary}"; shift 2 ;;
-    --binary=*) BINARY="${1#*=}"; shift ;;
-    -h | --help) usage; exit 0 ;;
-    *) die "unknown option: $1 (try --help)" ;;
-  esac
-done
-
-[ "$(uname -s)" = "Linux" ] || die "Debian packages can only be built on Linux"
-ARCH="$(normalize_arch "$ARCH")"
-ensure_linux_cross_tools "$ARCH"
-VERSION="$(app_version)"
-DEB_ARCH="$(deb_arch_for_arch "$ARCH")"
-mkdir -p "$DIST_DIR"
-DIST_DIR="$(cd "$DIST_DIR" && pwd)"
-resolve_linux_binary "$ARCH" "$PROFILE" "$SKIP_BUILD" "$BINARY"
-BIN="$BUILD_OUTPUT"
-
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orgpaper-deb.XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT
-
-PKGROOT="$WORK_DIR/root"
-DEBIAN="$PKGROOT/DEBIAN"
-mkdir -p "$DEBIAN"
-stage_linux_tree "$PKGROOT" "$BIN"
-mkdir -p "$PKGROOT/usr/share/doc/$APP_BIN"
-install -m 0644 "$ROOT_DIR/LICENSE" "$PKGROOT/usr/share/doc/$APP_BIN/LICENSE"
-install -m 0644 "$ROOT_DIR/README.md" "$PKGROOT/usr/share/doc/$APP_BIN/README.md"
-# Debian expects the changelog compressed.
-if command -v gzip >/dev/null 2>&1; then
-  cat > "$WORK_DIR/changelog" <<EOF
-orgpaper (${VERSION}) unstable; urgency=medium
-
-  * Release ${VERSION}.
-
- -- Org Paper <dev@orgpaper.local>  Wed, 16 Dec 2026 00:00:00 +0000
-EOF
-  gzip -9n -c "$WORK_DIR/changelog" > "$PKGROOT/usr/share/doc/$APP_BIN/changelog.Debian.gz"
-  chmod 0644 "$PKGROOT/usr/share/doc/$APP_BIN/changelog.Debian.gz"
-fi
-
-INSTALLED_SIZE="$(du -sk "$PKGROOT" | awk '{print $1}')"
-cat > "$DEBIAN/control" <<EOF
+# Render DEBIAN/control for the staged package tree.
+write_control() {
+  local control="$1"
+  local installed_size
+  installed_size="$(du -sk "$PKGROOT" | awk '{print $1}')"
+  cat >"$control" <<EOF
 Package: ${APP_BIN}
 Version: ${VERSION}
 Architecture: ${DEB_ARCH}
 Maintainer: Org Paper <dev@orgpaper.local>
-Installed-Size: ${INSTALLED_SIZE}
+Installed-Size: ${installed_size}
 Depends: libc6, libgcc-s1, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6, libgl1, libvulkan1, xdg-utils
 Recommends: hunspell-en-us, hunspell-uk
 Section: editors
@@ -93,42 +46,102 @@ Description: Typora-style WYSIWYG editor for plain .org files
  Things-like agenda. Files on disk are the source of truth and the
  SQLite index is only a cache; concurrent Emacs editing is supported.
 EOF
-chmod 0644 "$DEBIAN/control"
+  chmod 0644 "$control"
+}
 
-# Generate md5sums for package contents (not DEBIAN metadata itself).
-(
-  cd "$PKGROOT"
-  find . -path ./DEBIAN -prune -o -type f -print | LC_ALL=C sort | sed 's#^\./##' | while IFS= read -r file; do
-    md5sum "$file"
-  done
-) > "$DEBIAN/md5sums"
-chmod 0644 "$DEBIAN/md5sums"
+# Write DEBIAN/md5sums for everything outside DEBIAN/ itself.
+write_md5sums() {
+  local md5sums="$1"
+  (
+    cd "$PKGROOT"
+    find . -path ./DEBIAN -prune -o -type f -print \
+      | LC_ALL=C sort \
+      | sed 's#^\./##' \
+      | xargs -r md5sum
+  ) >"$md5sums"
+  chmod 0644 "$md5sums"
+}
 
-OUT="$DIST_DIR/${APP_NAME}-${VERSION}-linux-${ARCH}.deb"
+# Build the .deb with plain ar + tar (used when dpkg-deb is unavailable).
+pack_with_ar() {
+  local out="$1"
+  require_cmd ar
+  require_cmd tar
+  require_cmd gzip
+  info "packing .deb with ar + tar ($DEB_ARCH; dpkg-deb not found)"
+
+  # Fixed mtime and numeric owners keep the archive byte-for-byte reproducible.
+  local tar_flags=(--sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner)
+  printf '2.0\n' >"$WORK_DIR/debian-binary"
+  (
+    cd "$DEBIAN"
+    tar "${tar_flags[@]}" -cf - . | gzip -9n >"$WORK_DIR/control.tar.gz"
+  )
+  (
+    cd "$PKGROOT"
+    tar "${tar_flags[@]}" --exclude=./DEBIAN -cf - . | gzip -9n >"$WORK_DIR/data.tar.gz"
+  )
+  (
+    cd "$WORK_DIR"
+    rm -f "$out"
+    ar rcD "$out" debian-binary control.tar.gz data.tar.gz
+  )
+}
+
+# --- main ----------------------------------------------------------------------
+
+parse_args "$@"
+require_no_extra_args
+
+[ "$(host_os)" = "Linux" ] || die "Debian packages can only be built on Linux"
+ARCH="$(host_arch)"
+DEB_ARCH="$(deb_arch)"
+VERSION="$(app_version)"
+
+# RFC 2822 date for changelog.Debian; SOURCE_DATE_EPOCH keeps CI builds
+# reproducible, otherwise the current time is used.
+CHANGELOG_DATE="$(date -u -R)"
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+  CHANGELOG_DATE="$(date -u -R -d "@$SOURCE_DATE_EPOCH")"
+fi
+
+prepare_dist_dir
+resolve_host_binary
+BIN="$BUILD_OUTPUT"
+make_work_dir "deb"
+
+# --- stage the package tree ------------------------------------------------------
+
+PKGROOT="$WORK_DIR/root"
+DEBIAN="$PKGROOT/DEBIAN"
+mkdir -p "$DEBIAN"
+stage_linux_tree "$PKGROOT" "$BIN"
+install_docs "$PKGROOT/usr/share/doc/$APP_BIN"
+
+cat >"$WORK_DIR/changelog" <<EOF
+orgpaper (${VERSION}) unstable; urgency=medium
+
+  * Release ${VERSION}.
+
+ -- Org Paper <dev@orgpaper.local>  ${CHANGELOG_DATE}
+EOF
+gzip -9n -c "$WORK_DIR/changelog" >"$PKGROOT/usr/share/doc/$APP_BIN/changelog.Debian.gz"
+chmod 0644 "$PKGROOT/usr/share/doc/$APP_BIN/changelog.Debian.gz"
+
+write_control "$DEBIAN/control"
+write_md5sums "$DEBIAN/md5sums"
+
+# --- pack ------------------------------------------------------------------------
+
+OUT="$DIST_DIR/$APP_NAME-$VERSION-linux-$ARCH.deb"
 rm -f "$OUT"
 
 if command -v dpkg-deb >/dev/null 2>&1; then
   info "packing .deb with dpkg-deb ($DEB_ARCH)"
   dpkg-deb --root-owner-group --build "$PKGROOT" "$OUT" >/dev/null
 else
-  require_cmd ar
-  require_cmd tar
-  require_cmd gzip
-  info "packing .deb with ar + tar ($DEB_ARCH; dpkg-deb not found)"
-  printf '2.0\n' > "$WORK_DIR/debian-binary"
-  (
-    cd "$DEBIAN"
-    tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner -cf - . | gzip -9n > "$WORK_DIR/control.tar.gz"
-  )
-  (
-    cd "$PKGROOT"
-    tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner --exclude='./DEBIAN' -cf - . | gzip -9n > "$WORK_DIR/data.tar.gz"
-  )
-  (
-    cd "$WORK_DIR"
-    rm -f "$OUT"
-    ar rcD "$OUT" debian-binary control.tar.gz data.tar.gz
-  )
+  pack_with_ar "$OUT"
 fi
 
-printf '%s\n' "$OUT"
+[ -f "$OUT" ] || die "packing did not produce $OUT"
+emit_artifact "$OUT"
