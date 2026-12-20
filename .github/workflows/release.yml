@@ -8,6 +8,7 @@ name: Release
 # GitHub release, which is published manually after review.
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
