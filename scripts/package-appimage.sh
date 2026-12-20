@@ -113,7 +113,13 @@ if [ -n "${APPIMAGETOOL:-}" ] || command -v appimagetool >/dev/null 2>&1; then
   # APPIMAGE_EXTRACT_AND_RUN=1 lets an appimagetool AppImage work without FUSE.
   APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$ARCH" "$TOOL" --no-appstream "$APPDIR" "$OUT"
 else
-  pack_with_runtime "$APPDIR" "$OUT" "$ARCH"
+  case "$ARCH" in
+    x86_64) RUNTIME_ARCH="x86_64" ;;
+    arm64)  RUNTIME_ARCH="aarch64" ;;
+    *) die "unsupported AppImage runtime architecture: $ARCH" ;;
+  esac
+
+  pack_with_runtime "$APPDIR" "$OUT" "$RUNTIME_ARCH"
 fi
 
 [ -x "$OUT" ] || die "packing did not produce $OUT"
