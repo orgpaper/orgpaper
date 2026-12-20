@@ -789,12 +789,34 @@ pub fn build_with_doc(
         // Body = every line strictly between the :DRAWER: header and
         // its :END: line. (orgcst's body_range excludes property
         // lines of PROPERTIES drawers, which must still be muted.)
+        // The :END: line is the marker line itself, not whatever
+        // blank lines the drawer range trails into.
         let end_line = lines_spans
             .iter()
             .map(|(ls, _)| *ls)
-            .filter(|ls| *ls < de)
-            .last()
-            .unwrap_or(ds);
+            .find(|ls| {
+                *ls > ds
+                    && *ls < de
+                    && text[*ls..]
+                        .split('\n')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case(":END:")
+            })
+            .unwrap_or_else(|| {
+                lines_spans
+                    .iter()
+                    .map(|(ls, _)| *ls)
+                    .filter(|ls| *ls < de)
+                    .last()
+                    .unwrap_or(ds)
+            });
+        let end_line_end = lines_spans
+            .iter()
+            .find(|(ls, _)| *ls == end_line)
+            .map(|(_, le)| *le)
+            .unwrap_or(de);
         for (ls, _) in &lines_spans {
             if *ls > ds && *ls < end_line {
                 drawer_body_lines.insert(*ls, ());
@@ -811,7 +833,7 @@ pub fn build_with_doc(
             start: body.0,
             // Include the :END: line: folded drawers render as just
             // ":PROPERTIES:…" (header line + indicator).
-            end: de,
+            end: end_line_end,
         });
     }
     // Property drawers are a separate node kind (not in doc.drawers()):
@@ -827,12 +849,34 @@ pub fn build_with_doc(
     }
     for (ds, de) in prop_ranges {
         drawer_header_lines.insert(ds, ());
+        // The :END: line is the marker line itself, not whatever
+        // blank lines the drawer range trails into.
         let end_line = lines_spans
             .iter()
             .map(|(ls, _)| *ls)
-            .filter(|ls| *ls < de)
-            .last()
-            .unwrap_or(ds);
+            .find(|ls| {
+                *ls > ds
+                    && *ls < de
+                    && text[*ls..]
+                        .split('\n')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case(":END:")
+            })
+            .unwrap_or_else(|| {
+                lines_spans
+                    .iter()
+                    .map(|(ls, _)| *ls)
+                    .filter(|ls| *ls < de)
+                    .last()
+                    .unwrap_or(ds)
+            });
+        let end_line_end = lines_spans
+            .iter()
+            .find(|(ls, _)| *ls == end_line)
+            .map(|(_, le)| *le)
+            .unwrap_or(de);
         let mut body_start = end_line;
         for (ls, _) in &lines_spans {
             if *ls > ds && *ls < end_line {
@@ -847,7 +891,7 @@ pub fn build_with_doc(
             key: ds,
             kind: FoldKind::Drawer,
             start: body_start,
-            end: de,
+            end: end_line_end,
         });
     }
     for task in &tasks {
@@ -1133,7 +1177,7 @@ pub fn affected_line_indices(
             || (sel.1 >= ls && sel.1 <= le)
             || (ls >= sel.0 && le <= sel.1)
     }
-    lines
+    let mut touched_idx: Vec<usize> = lines
         .iter()
         .enumerate()
         .filter(|(_, l)| {
@@ -1141,7 +1185,31 @@ pub fn affected_line_indices(
                 || touched(l.src_start, l.src_end, new_caret, new_sel)
         })
         .map(|(i, _)| i)
-        .collect()
+        .collect();
+    // Greater-block begin lines reveal based on the caret being
+    // anywhere inside the block, so entering/leaving the block
+    // must recompute every line of touched blocks (begin included),
+    // not only the lines under the old/new caret themselves.
+    let starts: Vec<usize> = touched_idx
+        .iter()
+        .filter_map(|&i| match lines[i].block {
+            BlockClass::GreaterBlock { start } | BlockClass::CenterBlock { start } => Some(start),
+            _ => None,
+        })
+        .collect();
+    if !starts.is_empty() {
+        for (i, l) in lines.iter().enumerate() {
+            let st = match l.block {
+                BlockClass::GreaterBlock { start } | BlockClass::CenterBlock { start } => start,
+                _ => continue,
+            };
+            if starts.contains(&st) && !touched_idx.contains(&i) {
+                touched_idx.push(i);
+            }
+        }
+        touched_idx.sort_unstable();
+    }
+    touched_idx.into_iter().map(|i| i).collect()
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
@@ -1653,12 +1721,23 @@ fn one_object_segs(
                 ));
                 out.push(Seg::hidden(de, e));
             } else {
-                out.push(Seg::plain(
-                    s,
-                    e,
-                    doc.slice(link.range()),
-                    RunStyle::LinkText,
-                ));
+                // No description: show only the target text,
+                // underlined, with the brackets hidden (revealed
+                // raw on the caret, above). Applies uniformly to
+                // bracket/plain/angle/fuzzy/custom/coderef links.
+                match link.part_range(orgcst::LinkPart::Path) {
+                    Some(pr) => {
+                        let (ps, pe) = sz(pr);
+                        if ps > s {
+                            out.push(Seg::hidden(s, ps));
+                        }
+                        out.push(Seg::plain(ps, pe, &link.raw_link(), RunStyle::LinkText));
+                        if pe < e {
+                            out.push(Seg::hidden(pe, e));
+                        }
+                    }
+                    None => out.push(Seg::plain(s, e, &link.raw_link(), RunStyle::LinkText)),
+                }
             }
         }
         Object::Timestamp(ts) => {
@@ -1776,7 +1855,7 @@ fn one_object_segs(
                         out.push(Seg {
                             src_start: e,
                             src_end: e,
-                            display: disp,
+                            display: format!(" {disp} "),
                             style: RunStyle::Code,
                             widget: None,
                         });
@@ -1801,9 +1880,15 @@ fn one_object_segs(
                     }
                 }
                 // Undefined macro: drawn exactly as written, in
-                // verbatim (=…=) style, nothing substituted.
+                // verbatim (=…=) style with padding spaces, nothing
+                // substituted.
                 if !store.macros.contains_key(&name) {
-                    out.push(Seg::plain(s, e, &raw_of(m.range()), RunStyle::Code));
+                    out.push(Seg::plain(
+                        s,
+                        e,
+                        &format!(" {} ", raw_of(m.range())),
+                        RunStyle::Code,
+                    ));
                     return out;
                 }
                 out.push(chip_seg(
@@ -1940,19 +2025,32 @@ fn one_object_segs(
             let body = v.part_content_range(InlineSrcPart::Body).map(sz);
             match (lang, body) {
                 (Some((ls, le)), Some((bs, be))) if !reveal_el => {
-                    // Just the highlighted body, like a ~verbatim~
+                    // Just the highlighted body with code-background
+                    // padding spaces on both sides, like a ~verbatim~
                     // span: the src_LANG{…} spelling (incl. the
                     // language word) is hidden until the caret is on
                     // it (reveal arm below shows the raw source).
-                    let _ = ls;
-                    out.push(Seg::hidden(s, ls));
-                    out.push(Seg::hidden(ls, le));
+                    out.push(Seg::hidden(s, le));
                     if bs > le {
                         // Parameters (if any) plus the `{` itself
                         // (body content starts right after it).
                         out.push(Seg::hidden(le, bs));
                     }
+                    out.push(Seg {
+                        src_start: bs,
+                        src_end: bs,
+                        display: " ".to_string(),
+                        style: RunStyle::Code,
+                        widget: None,
+                    });
                     out.extend(src_body_segs(bs, &doc.source()[bs..be]));
+                    out.push(Seg {
+                        src_start: be,
+                        src_end: be,
+                        display: " ".to_string(),
+                        style: RunStyle::Code,
+                        widget: None,
+                    });
                     out.push(Seg::hidden(be, e));
                 }
                 _ => out.push(Seg::plain(s, e, &raw_of(v.range()), RunStyle::MonoMuted)),
@@ -1978,7 +2076,12 @@ fn one_object_segs(
                     if as_ > ne {
                         out.push(Seg::hidden(ne, as_));
                     }
-                    out.push(Seg::plain(as_, ae, &doc.source()[as_..ae], RunStyle::Code));
+                    out.push(Seg::plain(
+                        as_,
+                        ae,
+                        &format!(" {} ", &doc.source()[as_..ae]),
+                        RunStyle::Code,
+                    ));
                     out.push(Seg::hidden(ae, e));
                 }
                 _ => out.push(Seg::plain(s, e, &raw_of(v.range()), RunStyle::MonoMuted)),
@@ -2494,16 +2597,14 @@ fn body_segs_with_base(
                     if cur < te {
                         specials.push(Seg::plain(cur, te, &doc.source()[cur..te], RunStyle::Bold));
                     }
-                    if reveal.on_element(ts, suf_end) {
-                        specials.push(Seg::plain(
-                            te,
-                            suf_end,
-                            &doc.source()[te..suf_end],
-                            RunStyle::Faint,
-                        ));
-                    } else {
-                        specials.push(Seg::hidden(te, suf_end));
-                    }
+                    // ` ::` stays visible but muted (same glyphs on
+                    // reveal, just the term's bold context changes).
+                    specials.push(Seg::plain(
+                        te,
+                        suf_end,
+                        &doc.source()[te..suf_end],
+                        RunStyle::Faint,
+                    ));
                 }
             }
         }
@@ -2901,7 +3002,7 @@ mod tests {
         assert!(
             line.segs
                 .iter()
-                .any(|s| s.style == RunStyle::Code && s.display == "30"),
+                .any(|s| s.style == RunStyle::Code && s.display == " 30 "),
             "{:?}",
             line.segs
         );
@@ -2938,7 +3039,7 @@ mod tests {
         assert!(
             line.segs
                 .iter()
-                .any(|s| s.style == RunStyle::Code && s.display == "(1, 2)"),
+                .any(|s| s.style == RunStyle::Code && s.display == " (1, 2) "),
             "{:?}",
             line.segs
         );
@@ -3062,7 +3163,7 @@ mod tests {
         );
         let disp = disp_of(term_line);
         assert!(disp.contains("definition here"), "{disp}");
-        assert!(!disp.contains("::"), "{disp}");
+        assert!(disp.contains(" ::"), "{disp}");
         assert_eq!(term_line.hang_src, Some(src.find("definition").unwrap()));
     }
 
