@@ -1,10 +1,10 @@
 [package]
 name = "orgpaper-app"
-version = "0.4.1"
+version = "0.4.2"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Org Paper GPUI application: Typora-style Org editing with a Things-like agenda."
+description = "Org Paper GPUI application: A WYSIWYG editor for plain .org files with an integrated agenda for tasks and events."
 
 [[bin]]
 name = "orgpaper"

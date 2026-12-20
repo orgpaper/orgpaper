@@ -11,6 +11,21 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+** [0.4.2] -- 2026-12-20
+
+*** Added
+
+- Add a GitHub Actions workflow for building release artifacts.
+- Build Linux and macOS artifacts on native runners.
+
+*** Changed
+
+- Pin =orgpaper-core= to =v0.3.2= and =orgcst= to =v0.4.0=.
+- Pin the Rust toolchain using Fenix and =rust-toolchain.toml=.
+- Simplify the Nix package derivation and update the development shell.
+- Use host-native builds for Linux packages instead of cross-compilation.
+- Update packaging and development documentation.
+
 ** [0.4.1] -- 2026-12-20
 
 *** Fixed
