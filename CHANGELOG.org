@@ -11,6 +11,8 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+** [0.6.0] -- 2026-12-21
+
 *** Added
 
 - Saving a buffer whose directory does not exist yet (e.g. =C-x C-f=
