@@ -98,6 +98,9 @@ pub enum MiniMode {
     Buffers,
     FindFile,
     SaveAs,
+    /// C-x d (`dired`): find-file completion and navigation, but
+    /// RET always resolves to a directory shown in Files.
+    FindDir,
     SearchEntries,
     Capture,
     Confirm,
@@ -218,7 +221,10 @@ impl MiniState {
     }
 
     pub fn is_file_mode(&self) -> bool {
-        matches!(self.mode, MiniMode::FindFile | MiniMode::SaveAs)
+        matches!(
+            self.mode,
+            MiniMode::FindFile | MiniMode::SaveAs | MiniMode::FindDir
+        )
     }
 
     /// Effective filter query: for file modes only the last path
@@ -993,6 +999,7 @@ impl Render for MinibufferView {
             self.state.mode,
             MiniMode::FindFile
                 | MiniMode::SaveAs
+                | MiniMode::FindDir
                 | MiniMode::Palette
                 | MiniMode::Buffers
                 | MiniMode::SearchEntries

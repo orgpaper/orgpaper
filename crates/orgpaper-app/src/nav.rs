@@ -189,6 +189,20 @@ pub fn resolve_typed_path(input: &str, base: &Path, home: &Path) -> PathBuf {
     }
 }
 
+/// Directory to open for a `dired` (C-x d) target path: the
+/// directory itself when `path` is one, otherwise its containing
+/// directory. `None` for a bare file name with no parent. The
+/// result's existence is not checked here (a nonexistent leaf
+/// still yields its parent); callers validate before showing it.
+pub fn dired_target_dir(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+}
+
 /// C-w in find-file: delete the last path component. Works on a
 /// partial (not yet existing) component too — everything after the
 /// previous `/` goes. `~/org/no` -> `~/org/`, `~/org/` -> `~/`,
@@ -381,6 +395,24 @@ mod tests {
             "/etc/hosts"
         );
         assert_eq!(display_home_path(home, home), "~");
+    }
+
+    #[test]
+    fn dired_target_dir_cases() {
+        // A directory opens itself; a file (existing or not) opens
+        // its containing directory.
+        let dir = std::env::temp_dir();
+        assert_eq!(dired_target_dir(&dir), Some(dir.clone()));
+        assert_eq!(
+            dired_target_dir(&dir.join("no-such-file.org")),
+            Some(dir.clone())
+        );
+        assert_eq!(
+            dired_target_dir(Path::new("/etc/hosts")),
+            Some(PathBuf::from("/etc"))
+        );
+        assert_eq!(dired_target_dir(Path::new("/")), Some(PathBuf::from("/")));
+        assert_eq!(dired_target_dir(Path::new("a.org")), None);
     }
 
     #[test]

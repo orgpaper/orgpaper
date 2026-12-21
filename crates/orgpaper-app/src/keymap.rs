@@ -234,6 +234,9 @@ pub fn normalize(ks: &Keystroke) -> Option<Chord> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cmd {
     OpenFile,
+    /// Emacs `dired` (C-x d): like find-file, but the result is
+    /// always a directory shown in Files (external root).
+    OpenDirectory,
     SwitchBuffer,
     KillBuffer,
     Quit,
@@ -287,6 +290,7 @@ pub enum Cmd {
 pub fn cmd_info(cmd: Cmd) -> (&'static str, &'static str) {
     match cmd {
         Cmd::OpenFile => ("find-file", "Open file"),
+        Cmd::OpenDirectory => ("dired", "Open directory in Files"),
         Cmd::SwitchBuffer => ("switch-to-buffer", "Switch to buffer"),
         Cmd::KillBuffer => ("kill-buffer", "Kill buffer"),
         Cmd::Quit => ("kill-emacs", "Save buffers and exit"),
@@ -417,6 +421,7 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
     use Chord as C;
     vec![
         (vec![C::ctrl("x"), C::ctrl("f")], Cmd::OpenFile),
+        (vec![C::ctrl("x"), C::new("d")], Cmd::OpenDirectory),
         (vec![C::ctrl("x"), C::new("b")], Cmd::SwitchBuffer),
         (vec![C::ctrl("x"), C::new("k")], Cmd::KillBuffer),
         (vec![C::ctrl("x"), C::ctrl("c")], Cmd::Quit),
@@ -696,6 +701,13 @@ mod tests {
             km.feed(Chord::ctrl("f")),
             KeyOutcome::Command(Cmd::OpenFile)
         );
+        // C-x d is dired (open directory), a sibling of find-file.
+        assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
+        assert_eq!(
+            km.feed(Chord::new("d")),
+            KeyOutcome::Command(Cmd::OpenDirectory)
+        );
+        assert_eq!(cmd_info(Cmd::OpenDirectory).0, "dired");
         assert_eq!(
             km.feed(Chord::alt("x")),
             KeyOutcome::Command(Cmd::CommandPalette)

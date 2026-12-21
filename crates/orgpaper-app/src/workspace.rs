@@ -2818,7 +2818,25 @@ impl WorkspaceView {
         let dir = self.tree_display_path(dir);
         self.navigate_files_to(&dir);
         self.expanded_dirs.insert(dir);
-        // Brief, shift-free pulse on the Files header.
+        self.pulse_files_header(cx);
+    }
+
+    /// Like [`Self::show_dir_in_files`], but always roots Files in
+    /// external mode — even inside the org tree (`C-x d` / `M-x
+    /// dired`). The configured org root is left untouched, so
+    /// switching the Files mode back to Org restores it.
+    fn show_dir_in_files_external(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let dir = self.tree_display_path(dir);
+        self.files_mode = FilesMode::External;
+        self.current_dir = dir.clone();
+        self.files_nav_open = false;
+        self.refresh_files();
+        self.expanded_dirs.insert(dir);
+        self.pulse_files_header(cx);
+    }
+
+    /// Brief, shift-free pulse on the Files header.
+    fn pulse_files_header(&mut self, cx: &mut Context<Self>) {
         self.files_pulse_until = Some(Instant::now() + Duration::from_millis(950));
         cx.spawn(
             async move |this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
@@ -4439,6 +4457,9 @@ impl WorkspaceView {
     fn exec_command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             Cmd::OpenFile => self.open_find_file(MiniMode::FindFile, "Find file: ", window, cx),
+            Cmd::OpenDirectory => {
+                self.open_find_file(MiniMode::FindDir, "Open directory: ", window, cx)
+            }
             Cmd::SwitchBuffer => self.open_buffer_switcher(window, cx),
             Cmd::KillBuffer => self.kill_focused(window, cx),
             Cmd::Quit => self.request_quit(window, cx),
@@ -4676,6 +4697,7 @@ impl WorkspaceView {
         // palette ids as aliases.
         let cmd = match name {
             "find-file" | "open-file" => Some(Cmd::OpenFile),
+            "dired" => Some(Cmd::OpenDirectory),
             "switch-to-buffer" | "switch-buffer" => Some(Cmd::SwitchBuffer),
             "kill-buffer" => Some(Cmd::KillBuffer),
             "kill-emacs" | "quit" => Some(Cmd::Quit),
@@ -5204,6 +5226,24 @@ impl WorkspaceView {
         return;
     }
 
+    /// Finish `C-x d` / `M-x dired`: resolve `path` to a directory
+    /// (itself, or its containing directory for a file) and show
+    /// it in Files as the external root. A missing/unreadable
+    /// directory is echoed and the minibuffer stays open so the
+    /// typed path can be fixed (mirrors find-file on a directory).
+    fn finish_open_directory(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = crate::nav::dired_target_dir(path) else {
+            self.set_status(format!("No directory for {}", path.display()), cx);
+            return;
+        };
+        if let Err(e) = self.service.list_dir_entries(&dir) {
+            self.set_status(e, cx);
+            return;
+        }
+        self.close_minibuffer(window, cx);
+        self.show_dir_in_files_external(&dir, cx);
+    }
+
     fn handle_minibuffer_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.minibuffer.read(cx).state.mode;
         let input = self.minibuffer.read(cx).state.input.clone();
@@ -5384,6 +5424,22 @@ impl WorkspaceView {
                 self.pending_refile = Some((src, start, dest.clone()));
                 self.do_refile_finish(dest, headline, cx);
             }
+            return;
+        }
+        // C-x d (`dired`): same minibuffer/completion/navigation
+        // as find-file, but RET always lands on a directory shown
+        // in Files (external root) — the typed/selected directory
+        // itself, or a file's containing directory. Never a buffer.
+        if mode == MiniMode::FindDir {
+            let payload = self.minibuffer.read(cx).state.accept();
+            let chosen = match payload {
+                Some(Payload::DirPath(p) | Payload::FilePath(p)) => Some(p),
+                _ => None,
+            };
+            let base = self.find_base_dir.clone();
+            let path = chosen
+                .unwrap_or_else(|| crate::nav::resolve_typed_path(&input, &base, &dirs_home()));
+            self.finish_open_directory(&path, window, cx);
             return;
         }
         // Find-file/save-as with the input row selected (or no
