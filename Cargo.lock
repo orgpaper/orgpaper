@@ -3645,6 +3645,7 @@ dependencies = [
  "dirs 7.0.0",
  "gpui",
  "gpui_platform",
+ "jiff",
  "orgcst",
  "orgpaper-core",
  "orgpaper-platform",

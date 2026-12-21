@@ -11,6 +11,33 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+*** Added
+
+- Overlay scrollbars in the GNOME/macOS style: a thin thumb over the
+  right edge of buffer panes, the agenda list, the editor/context
+  menus and the minibuffer candidate list (=M-x=). The thumb appears
+  while scrolling or moving the
+  pointer over the surface, can be dragged, and fades away when idle;
+  it reserves no layout space and has no track or arrow buttons.
+  The mouse wheel also moves the selection in the minibuffer now.
+
+*** Changed
+
+- Each panic writes its own =crash-<date>_<time>.log= file (local
+  date and time) in the app data dir instead of appending to a single
+  =crash.log=.
+- The sidebar/inspector edge strips no longer draw the small grip
+  pill above the chevron (it read as a stray scrollbar thumb); the
+  chevron, hover highlight, click-to-toggle and drag-to-resize are
+  unchanged.
+
+*** Fixed
+
+- Agenda mouse-wheel scrolling no longer stops a couple of rows past
+  the selected entry: the selected-row reveal now runs only after
+  programmatic selection changes instead of on every render, which
+  kept pulling the scroll offset back to the selected row.
+
 ** [0.4.2] -- 2026-12-20
 
 *** Added

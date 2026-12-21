@@ -17,6 +17,7 @@ orgpaper-service = { path = "../orgpaper-service" }
 orgpaper-platform = { path = "../orgpaper-platform" }
 orgcst.workspace = true
 serde.workspace = true
+jiff.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 

@@ -5,6 +5,7 @@ mod editor;
 mod keymap;
 mod minibuffer;
 mod nav;
+mod scrollbar;
 mod theme;
 mod workspace;
 
@@ -16,7 +17,7 @@ use orgpaper_service::OrgService;
 use workspace::{QuitApp, WorkspaceView};
 
 fn main() {
-    // First thing: panics from here on also land in crash.log.
+    // First thing: panics from here on also land in a crash-*.log file.
     crash::install();
     if std::env::var_os("ORGPAPER_CRASH_TEST").is_some() {
         panic!("orgpaper crash-test trigger (ORGPAPER_CRASH_TEST)");

@@ -27,9 +27,27 @@ use crate::buffer::Buffer;
 use crate::editor::{EditorView, TableContext};
 use crate::keymap::{Chord, Cmd, KeyOutcome, Keymap, normalize};
 use crate::minibuffer::{Candidate, MiniMode, MinibufferView, Payload};
+use crate::scrollbar::ScrollbarVis;
 use crate::theme::{Theme, space};
 
 actions!(workspace_app, [QuitApp]);
+
+/// Which overlay-scrollbar surface of the workspace a thumb/drag targets.
+/// Sidebar/inspector deliberately have no thumb.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SbKind {
+    Agenda,
+    EditorMenu,
+}
+
+impl SbKind {
+    fn idx(self) -> usize {
+        match self {
+            SbKind::Agenda => 0,
+            SbKind::EditorMenu => 1,
+        }
+    }
+}
 
 fn make_keymap(service: &OrgService) -> Keymap {
     let cfg = service.config();
@@ -416,6 +434,9 @@ struct ContextPopupView {
     theme: Theme,
     open_submenu: Option<usize>,
     scroll: ScrollHandle,
+    sb_vis: ScrollbarVis,
+    sb_drag: Option<f32>,
+    sb_seen_y: f32,
 }
 
 impl ContextPopupView {
@@ -433,6 +454,43 @@ impl ContextPopupView {
             theme,
             open_submenu: None,
             scroll: ScrollHandle::new(),
+            sb_vis: ScrollbarVis::default(),
+            sb_drag: None,
+            sb_seen_y: 0.0,
+        }
+    }
+
+    fn poke_sb(&mut self, cx: &mut Context<Self>) {
+        if self.sb_vis.poke() {
+            crate::scrollbar::schedule_fade(cx, move |v| &mut v.sb_vis);
+        }
+    }
+
+    fn sb_down(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(geo) = crate::scrollbar::from_handle(&self.scroll) else {
+            return;
+        };
+        self.sb_drag = Some(f32::from(pos.y) - (geo.track_top + geo.top));
+        self.sb_vis.set_dragging(true);
+        self.poke_sb(cx);
+        cx.notify();
+    }
+
+    fn sb_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(grab) = self.sb_drag else { return };
+        let scroll = crate::scrollbar::drag_to_scroll(&self.scroll, f32::from(pos.y), grab);
+        let off = self.scroll.offset();
+        self.scroll.set_offset(gpui::point(off.x, px(-scroll)));
+        self.poke_sb(cx);
+        cx.notify();
+    }
+
+    fn sb_end(&mut self, cx: &mut Context<Self>) {
+        if self.sb_drag.is_some() {
+            self.sb_drag = None;
+            self.sb_vis.set_dragging(false);
+            self.poke_sb(cx);
+            cx.notify();
         }
     }
 
@@ -526,9 +584,14 @@ impl Render for ContextPopupView {
             })
             .on_mouse_move({
                 let ws_m = self.ws.clone();
+                let this_m = this.clone();
                 move |ev: &MouseMoveEvent, _w: &mut Window, cx: &mut App| {
                     let shift = ev.modifiers.shift;
                     let _ = ws_m.update(cx, |ws, cx| ws.set_shift_held(shift, cx));
+                    this_m.update(cx, |v, cx| {
+                        v.poke_sb(cx);
+                        cx.notify();
+                    });
                 }
             })
             .on_modifiers_changed({
@@ -789,7 +852,55 @@ impl Render for ContextPopupView {
                 }
             }
         }
-        root.into_any_element()
+        // Overlay thumb, like the workspace surfaces: a relative wrapper
+        // carries the absolute segment and the drag handlers, while the
+        // popup root itself stays the scroll container.
+        let off_y = f32::from(self.scroll.offset().y);
+        if self.sb_seen_y != off_y {
+            self.sb_seen_y = off_y;
+            self.poke_sb(cx);
+        }
+        let this_wrap = this.clone();
+        let this_up = this.clone();
+        let this_out = this.clone();
+        let mut wrap = div()
+            .relative()
+            .size_full()
+            .child(root)
+            .on_mouse_move(move |ev: &MouseMoveEvent, _w: &mut Window, cx: &mut App| {
+                let pos = ev.position;
+                this_wrap.update(cx, |v, cx| v.sb_move(pos, cx));
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                move |_ev: &MouseUpEvent, _w: &mut Window, cx: &mut App| {
+                    this_up.update(cx, |v, cx| v.sb_end(cx));
+                },
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                move |_ev: &MouseUpEvent, _w: &mut Window, cx: &mut App| {
+                    this_out.update(cx, |v, cx| v.sb_end(cx));
+                },
+            );
+        let now = Instant::now();
+        if self.sb_vis.is_visible(now)
+            && let Some(geo) = crate::scrollbar::from_handle(&self.scroll)
+        {
+            let color = self.sb_vis.color(self.theme.faint, now);
+            let this_down = this.clone();
+            wrap = wrap.child(
+                crate::scrollbar::thumb_segment(geo.top, geo.len, color).on_mouse_down(
+                    MouseButton::Left,
+                    move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                        let pos = ev.position;
+                        this_down.update(cx, |v, cx| v.sb_down(pos, cx));
+                        cx.stop_propagation();
+                    },
+                ),
+            );
+        }
+        wrap.into_any_element()
     }
 }
 
@@ -1251,6 +1362,19 @@ pub struct WorkspaceView {
     inspector_scroll: ScrollHandle,
     agenda_scroll: ScrollHandle,
     editor_menu_scroll: ScrollHandle,
+    /// Overlay-scrollbar visibility state per `SbKind` surface.
+    /// (Sidebar/inspector deliberately have no thumb.)
+    agenda_sb: ScrollbarVis,
+    editor_menu_sb: ScrollbarVis,
+    /// Active thumb drag: (surface, grab offset in px from the thumb top).
+    sb_drag: Option<(SbKind, f32)>,
+    /// Last-seen scroll offset y per `SbKind`, to wake the thumb when the
+    /// offset changes without any mouse movement (wheel, keyboard).
+    sb_seen_y: [f32; 2],
+    /// Frames left to re-assert `scroll_to_item` for the selected agenda
+    /// row after a programmatic selection change. Mouse-wheel scrolling
+    /// must not be fought by `scroll_to_item` on every render.
+    agenda_ensure_frames: u8,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1430,6 +1554,11 @@ impl WorkspaceView {
             inspector_scroll: ScrollHandle::new(),
             agenda_scroll: ScrollHandle::new(),
             editor_menu_scroll: ScrollHandle::new(),
+            agenda_sb: ScrollbarVis::default(),
+            editor_menu_sb: ScrollbarVis::default(),
+            sb_drag: None,
+            sb_seen_y: [0.0; 2],
+            agenda_ensure_frames: 0,
             _subscriptions: Vec::new(),
         };
         {
@@ -2112,7 +2241,11 @@ impl WorkspaceView {
         self.agenda_todo_hits = todos;
         let n = self.agenda_selectable_count();
         if self.agenda_selected >= n {
-            self.agenda_selected = n.saturating_sub(1);
+            let clamped = n.saturating_sub(1);
+            if clamped != self.agenda_selected {
+                self.agenda_ensure_frames = 2;
+            }
+            self.agenda_selected = clamped;
         }
     }
 
@@ -3576,6 +3709,7 @@ impl WorkspaceView {
                     self.agenda_origin = self.service.today();
                     self.agenda_date = self.agenda_origin;
                     self.agenda_shifted = false;
+                    self.agenda_ensure_frames = 2;
                     self.refresh_stats();
                 } else {
                     self.agenda_focused = false;
@@ -6832,6 +6966,7 @@ impl WorkspaceView {
             if let Some(tab) = handled {
                 self.agenda_tab = tab;
                 self.agenda_selected = 0;
+                self.agenda_ensure_frames = 2;
                 self.refresh_agenda_hits();
                 cx.stop_propagation();
                 cx.notify();
@@ -6859,6 +6994,7 @@ impl WorkspaceView {
                 let delta = if ks.key == "left" { -1 } else { 1 };
                 self.agenda_date = self.agenda_date.add_days(delta);
                 self.agenda_shifted = true;
+                self.agenda_ensure_frames = 2;
                 self.refresh_agenda_hits();
                 cx.stop_propagation();
                 cx.notify();
@@ -6881,6 +7017,7 @@ impl WorkspaceView {
                     if n > 0 {
                         let cur = self.agenda_selected as i32;
                         self.agenda_selected = (cur + delta).clamp(0, n as i32 - 1) as usize;
+                        self.agenda_ensure_frames = 2;
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -7376,6 +7513,133 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.set_shift_held(ev.modifiers.shift, cx);
+    }
+
+    // -- overlay scrollbars (sidebar / inspector / agenda / editor menu) ----
+
+    fn sb_vis(&mut self, kind: SbKind) -> &mut ScrollbarVis {
+        match kind {
+            SbKind::Agenda => &mut self.agenda_sb,
+            SbKind::EditorMenu => &mut self.editor_menu_sb,
+        }
+    }
+
+    fn sb_vis_ref(&self, kind: SbKind) -> &ScrollbarVis {
+        match kind {
+            SbKind::Agenda => &self.agenda_sb,
+            SbKind::EditorMenu => &self.editor_menu_sb,
+        }
+    }
+
+    fn sb_handle(&self, kind: SbKind) -> &ScrollHandle {
+        match kind {
+            SbKind::Agenda => &self.agenda_scroll,
+            SbKind::EditorMenu => &self.editor_menu_scroll,
+        }
+    }
+
+    fn sb_handle_mut(&mut self, kind: SbKind) -> &mut ScrollHandle {
+        match kind {
+            SbKind::Agenda => &mut self.agenda_scroll,
+            SbKind::EditorMenu => &mut self.editor_menu_scroll,
+        }
+    }
+
+    fn poke_sb(&mut self, kind: SbKind, cx: &mut Context<Self>) {
+        if self.sb_vis(kind).poke() {
+            crate::scrollbar::schedule_fade(cx, move |ws| ws.sb_vis(kind));
+        }
+    }
+
+    fn sb_thumb_down(&mut self, kind: SbKind, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(geo) = crate::scrollbar::from_handle(self.sb_handle(kind)) else {
+            return;
+        };
+        let grab = f32::from(pos.y) - (geo.track_top + geo.top);
+        self.sb_drag = Some((kind, grab));
+        self.sb_vis(kind).set_dragging(true);
+        if kind == SbKind::Agenda {
+            self.agenda_focused = true;
+        }
+        self.poke_sb(kind, cx);
+        cx.notify();
+    }
+
+    fn sb_drag_move(&mut self, kind: SbKind, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((drag_kind, grab)) = self.sb_drag else {
+            return;
+        };
+        if drag_kind != kind {
+            return;
+        }
+        let scroll = crate::scrollbar::drag_to_scroll(self.sb_handle(kind), f32::from(pos.y), grab);
+        let handle = self.sb_handle_mut(kind);
+        let off = handle.offset();
+        handle.set_offset(gpui::point(off.x, px(-scroll)));
+        self.poke_sb(kind, cx);
+        cx.notify();
+    }
+
+    fn sb_drag_end(&mut self, kind: SbKind, cx: &mut Context<Self>) {
+        if matches!(self.sb_drag, Some((k, _)) if k == kind) {
+            self.sb_drag = None;
+            self.sb_vis(kind).set_dragging(false);
+            self.poke_sb(kind, cx);
+            cx.notify();
+        }
+    }
+
+    /// Wrap a scroll surface in a relative container carrying its overlay
+    /// thumb (when visible) plus the thumb-drag mouse handlers. A scroll
+    /// offset change since the last frame (wheel with a stationary
+    /// pointer, keyboard) wakes the thumb even without mouse movement.
+    fn wrap_scroll(&mut self, kind: SbKind, wrap: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        let off_y = f32::from(self.sb_handle(kind).offset().y);
+        let seen = &mut self.sb_seen_y[kind.idx()];
+        if *seen != off_y {
+            *seen = off_y;
+            self.poke_sb(kind, cx);
+        }
+
+        let this = cx.entity();
+        let this_mv = this.clone();
+        let this_up = this.clone();
+        let this_out = this.clone();
+        let mut wrap = wrap
+            .on_mouse_move(move |ev: &MouseMoveEvent, _w: &mut Window, cx: &mut App| {
+                let pos = ev.position;
+                this_mv.update(cx, |ws, cx| ws.sb_drag_move(kind, pos, cx));
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                move |_ev: &MouseUpEvent, _w: &mut Window, cx: &mut App| {
+                    this_up.update(cx, |ws, cx| ws.sb_drag_end(kind, cx));
+                },
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                move |_ev: &MouseUpEvent, _w: &mut Window, cx: &mut App| {
+                    this_out.update(cx, |ws, cx| ws.sb_drag_end(kind, cx));
+                },
+            );
+        let now = Instant::now();
+        if self.sb_vis_ref(kind).is_visible(now)
+            && let Some(geo) = crate::scrollbar::from_handle(self.sb_handle(kind))
+        {
+            let color = self.sb_vis_ref(kind).color(self.theme.faint, now);
+            let this_down = this.clone();
+            wrap = wrap.child(
+                crate::scrollbar::thumb_segment(geo.top, geo.len, color).on_mouse_down(
+                    MouseButton::Left,
+                    move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                        let pos = ev.position;
+                        this_down.update(cx, |ws, cx| ws.sb_thumb_down(kind, pos, cx));
+                        cx.stop_propagation();
+                    },
+                ),
+            );
+        }
+        wrap
     }
 
     fn on_sidebar_mouse_move(
@@ -8822,6 +9086,7 @@ impl WorkspaceView {
                                     ws.agenda_tab = AgendaTab::Todos;
                                     ws.agenda_tag_filter = Some(tag2.clone());
                                     ws.agenda_open = true;
+                                    ws.agenda_ensure_frames = 2;
                                     ws.refresh_agenda_hits();
                                     cx.notify();
                                 });
@@ -9268,6 +9533,7 @@ impl WorkspaceView {
                                 ws.agenda_tab = tab;
                                 ws.agenda_selected = 0;
                                 ws.agenda_focused = true;
+                                ws.agenda_ensure_frames = 2;
                                 ws.refresh_agenda_hits();
                                 cx.notify();
                             });
@@ -9297,6 +9563,7 @@ impl WorkspaceView {
                         move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                             this2.update(cx, |ws, cx| {
                                 ws.agenda_tag_filter = None;
+                                ws.agenda_ensure_frames = 2;
                                 ws.refresh_agenda_hits();
                                 cx.notify();
                             });
@@ -9314,6 +9581,12 @@ impl WorkspaceView {
             .id("agenda-list")
             .track_scroll(&self.agenda_scroll)
             .overflow_y_scroll()
+            .on_mouse_move({
+                let this_p = this.clone();
+                move |_ev: &MouseMoveEvent, _w: &mut Window, cx: &mut App| {
+                    this_p.update(cx, |ws, cx| ws.poke_sb(SbKind::Agenda, cx));
+                }
+            })
             .px(px(space(2.0)))
             .pb(px(space(3.0)));
         let mut sel_idx = 0usize;
@@ -9574,49 +9847,66 @@ impl WorkspaceView {
             );
         }
 
-        // Keep the selected row scrolled into view: child index of
-        // the selected entry among the list's direct children.
-        if let Some(sel) = self.agenda_selected_hit() {
-            let same = |h: &AgendaHit| {
-                h.entry_ref.file == sel.entry_ref.file
-                    && h.entry_ref.start == sel.entry_ref.start
-                    && h.date == sel.date
-                    && h.kind == sel.kind
-                    && h.title == sel.title
-            };
-            let mut ix = 0usize;
-            let mut found: Option<usize> = None;
-            if matches!(self.agenda_tab, AgendaTab::Agenda | AgendaTab::Combined) {
-                ix += 1; // Week-agenda title
-                let monday = monday_of(self.agenda_date);
-                for off in 0..7 {
-                    ix += 1; // day header
-                    let day = monday.add_days(off);
-                    for h in self.agenda_week_hits.iter().filter(|h| h.date == day) {
+        // Keep the selected row scrolled into view after a programmatic
+        // selection change (keyboard nav, tab/date switch, open) — but
+        // only then. Re-asserting `scroll_to_item` on every render would
+        // fight mouse-wheel scrolling: its FirstVisible strategy pulls
+        // the offset back whenever the selected row leaves the viewport,
+        // so the wheel could only move a couple of rows past it. Two
+        // frames cover child_bounds settling after a relayout.
+        if self.agenda_ensure_frames > 0 {
+            self.agenda_ensure_frames -= 1;
+            if let Some(sel) = self.agenda_selected_hit() {
+                let same = |h: &AgendaHit| {
+                    h.entry_ref.file == sel.entry_ref.file
+                        && h.entry_ref.start == sel.entry_ref.start
+                        && h.date == sel.date
+                        && h.kind == sel.kind
+                        && h.title == sel.title
+                };
+                let mut ix = 0usize;
+                let mut found: Option<usize> = None;
+                if matches!(self.agenda_tab, AgendaTab::Agenda | AgendaTab::Combined) {
+                    ix += 1; // Week-agenda title
+                    let monday = monday_of(self.agenda_date);
+                    for off in 0..7 {
+                        ix += 1; // day header
+                        let day = monday.add_days(off);
+                        for h in self.agenda_week_hits.iter().filter(|h| h.date == day) {
+                            if found.is_none() && same(h) {
+                                found = Some(ix);
+                            }
+                            ix += 1;
+                        }
+                    }
+                    if self.agenda_tab == AgendaTab::Combined {
+                        ix += 2; // separator + global-list header
+                    }
+                } else {
+                    ix += 1; // global-list header
+                }
+                if matches!(self.agenda_tab, AgendaTab::Combined | AgendaTab::Todos) {
+                    for h in &self.agenda_todo_hits {
                         if found.is_none() && same(h) {
                             found = Some(ix);
                         }
                         ix += 1;
                     }
                 }
-                if self.agenda_tab == AgendaTab::Combined {
-                    ix += 2; // separator + global-list header
+                if let Some(ix) = found {
+                    self.agenda_scroll.scroll_to_item(ix);
                 }
-            } else {
-                ix += 1; // global-list header
-            }
-            if matches!(self.agenda_tab, AgendaTab::Combined | AgendaTab::Todos) {
-                for h in &self.agenda_todo_hits {
-                    if found.is_none() && same(h) {
-                        found = Some(ix);
-                    }
-                    ix += 1;
-                }
-            }
-            if let Some(ix) = found {
-                self.agenda_scroll.scroll_to_item(ix);
             }
         }
+
+        let list_wrap = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .relative()
+            .child(list);
+        let list_wrap = self.wrap_scroll(SbKind::Agenda, list_wrap, cx);
 
         let this_focus = this.clone();
         div()
@@ -9671,7 +9961,7 @@ impl WorkspaceView {
                     )
             })
             .child(tabs)
-            .child(list)
+            .child(list_wrap)
             .into_any_element()
     }
 
@@ -10087,6 +10377,7 @@ impl WorkspaceView {
                                     ws.agenda_origin = ws.service.today();
                                     ws.agenda_date = ws.agenda_origin;
                                     ws.agenda_shifted = false;
+                                    ws.agenda_ensure_frames = 2;
                                     ws.refresh_stats();
                                 } else {
                                     ws.agenda_focused = false;
@@ -10399,9 +10690,6 @@ impl WorkspaceView {
                 .child(label)
         }
         let mut menu = div()
-            .absolute()
-            .top(px(menu_y))
-            .left(px(menu_x))
             .flex()
             .flex_col()
             .min_w(px(200.0))
@@ -10413,7 +10701,13 @@ impl WorkspaceView {
             .p(px(space(1.0)))
             .id("editor-menu")
             .track_scroll(&self.editor_menu_scroll)
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .on_mouse_move({
+                let this_p = this.clone();
+                move |_ev: &MouseMoveEvent, _w: &mut Window, cx: &mut App| {
+                    this_p.update(cx, |ws, cx| ws.poke_sb(SbKind::EditorMenu, cx));
+                }
+            });
         if let Some((sub_label, sub_items)) = drilled {
             let ent = this.clone();
             menu = menu.child(
@@ -10455,7 +10749,14 @@ impl WorkspaceView {
             for (slabel, sact) in sub_items {
                 menu = menu.child(action_row(t, slabel, sact, this.clone()));
             }
-            return menu.into_any_element();
+            let wrap = div()
+                .absolute()
+                .top(px(menu_y))
+                .left(px(menu_x))
+                .child(menu);
+            return self
+                .wrap_scroll(SbKind::EditorMenu, wrap, cx)
+                .into_any_element();
         }
         for (idx, item) in items.into_iter().enumerate() {
             match item {
@@ -10531,7 +10832,13 @@ impl WorkspaceView {
                 }
             }
         }
-        menu.into_any_element()
+        let wrap = div()
+            .absolute()
+            .top(px(menu_y))
+            .left(px(menu_x))
+            .child(menu);
+        self.wrap_scroll(SbKind::EditorMenu, wrap, cx)
+            .into_any_element()
     }
 
     fn render_context_menu(
@@ -11877,10 +12184,10 @@ impl Render for WorkspaceView {
                 .child(titlebar_actions(traffic_ws.clone()))
         };
 
-        // Edge strips (click to toggle the same panel). The grip is
-        // quiet at rest — a faint pill plus a direction chevron —
-        // and lights up in the accent color (pill grows) on hover,
-        // so the affordance is discoverable without chrome.
+        // Edge strips (click to toggle the same panel). Only the
+        // direction chevron shows at rest; the whole strip lights up
+        // in the accent color on hover, so the affordance is
+        // discoverable without chrome.
         let sidebar_strip = {
             let this2 = this.clone();
             let chevron = if self.sidebar_open { "‹" } else { "›" };
@@ -11910,14 +12217,6 @@ impl Render for WorkspaceView {
                             cx.notify();
                         });
                     },
-                )
-                .child(
-                    div()
-                        .w(px(2.0))
-                        .h(px(28.0))
-                        .rounded_full()
-                        .bg(t.faint)
-                        .group_hover("sidebar-strip", |s| s.bg(t.accent).w(px(3.0)).h(px(40.0))),
                 )
                 .child(
                     div()
@@ -11957,14 +12256,6 @@ impl Render for WorkspaceView {
                             cx.notify();
                         });
                     },
-                )
-                .child(
-                    div()
-                        .w(px(2.0))
-                        .h(px(28.0))
-                        .rounded_full()
-                        .bg(t.faint)
-                        .group_hover("inspector-strip", |s| s.bg(t.accent).w(px(3.0)).h(px(40.0))),
                 )
                 .child(
                     div()

@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use gpui::{
     App, Bounds, Context, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ShapedLine,
-    SharedString, Style, Styled, TextRun, UTF16Selection, Window, actions, div, point, px, size,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, Styled, TextRun,
+    UTF16Selection, Window, actions, div, point, px, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -279,16 +280,25 @@ impl MiniState {
         self.selected_candidate().map(|c| c.payload.clone())
     }
 
+    /// First visible row of the 8-row window.
+    pub fn win_start(&self) -> usize {
+        let max = 8usize;
+        if self.filtered.len() <= max {
+            0
+        } else {
+            self.selected
+                .saturating_sub(max / 2)
+                .min(self.filtered.len() - max)
+        }
+    }
+
     /// Visible slice window around the selection (max 8 rows).
     pub fn visible_window(&self) -> Vec<usize> {
         let max = 8usize;
         if self.filtered.len() <= max {
             return self.filtered.clone();
         }
-        let start = self
-            .selected
-            .saturating_sub(max / 2)
-            .min(self.filtered.len() - max);
+        let start = self.win_start();
         (start..start + max).collect()
     }
 }
@@ -308,6 +318,15 @@ pub struct MinibufferView {
     marked: Option<(usize, usize)>,
     last_line: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Overlay-scrollbar visibility state for the candidate list.
+    sb_vis: crate::scrollbar::ScrollbarVis,
+    sb_drag: Option<f32>,
+    /// Fractional wheel rows accumulated from precise (trackpad) deltas.
+    sb_wheel_acc: f32,
+    /// (win_start, total) seen at the last render: a change wakes the thumb.
+    sb_seen_win: (usize, usize),
+    /// Painted bounds of the candidate rows column (last prepaint).
+    cand_bounds: std::rc::Rc<std::cell::RefCell<Option<Bounds<Pixels>>>>,
 }
 
 impl MinibufferView {
@@ -323,6 +342,11 @@ impl MinibufferView {
             marked: None,
             last_line: None,
             last_bounds: None,
+            sb_vis: crate::scrollbar::ScrollbarVis::default(),
+            sb_drag: None,
+            sb_wheel_acc: 0.0,
+            sb_seen_win: (0, 0),
+            cand_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
         }
     }
 
@@ -506,6 +530,124 @@ impl MinibufferView {
             cx.notify();
         }
     }
+
+    fn poke_sb(&mut self, cx: &mut Context<Self>) {
+        if self.sb_vis.poke() {
+            crate::scrollbar::schedule_fade(cx, move |v| &mut v.sb_vis);
+        }
+    }
+
+    /// Thumb `(top, len, track_h, track_top)` in window px for the
+    /// virtual 8-row window, from the last painted candidate bounds.
+    fn sb_geo(&self) -> Option<(f32, f32, f32, f32)> {
+        let total = self.state.filtered.len();
+        if total <= 8 {
+            return None;
+        }
+        let bounds = (*self.cand_bounds.borrow())?;
+        let track_h = f32::from(bounds.bottom() - bounds.top());
+        if track_h <= 0.0 {
+            return None;
+        }
+        let content = track_h * total as f32 / 8.0;
+        let scroll = track_h * self.state.win_start() as f32 / 8.0;
+        let (top, len) = crate::scrollbar::thumb_geometry(
+            track_h,
+            content,
+            scroll,
+            crate::scrollbar::MIN_THUMB,
+        )?;
+        Some((top, len, track_h, f32::from(bounds.origin.y)))
+    }
+
+    fn on_sb_down(&mut self, ev: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((top, len, _, track_top)) = self.sb_geo() {
+            let grab = f32::from(ev.position.y) - (track_top + top);
+            if (-2.0..=len + 2.0).contains(&grab) {
+                self.sb_drag = Some(grab);
+                self.sb_vis.set_dragging(true);
+                self.poke_sb(cx);
+                cx.notify();
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_sb_up(&mut self, _: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.sb_drag.is_some() {
+            self.sb_drag = None;
+            self.sb_vis.set_dragging(false);
+            self.poke_sb(cx);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(grab) = self.sb_drag {
+            let total = self.state.filtered.len();
+            if total > 8
+                && let Some((_, len, track_h, track_top)) = self.sb_geo()
+            {
+                let content = track_h * total as f32 / 8.0;
+                let new_top = (f32::from(ev.position.y) - track_top - grab)
+                    .clamp(0.0, (track_h - len).max(0.0));
+                let scroll = crate::scrollbar::scroll_from_thumb_top(
+                    new_top,
+                    track_h,
+                    content,
+                    crate::scrollbar::MIN_THUMB,
+                );
+                let win =
+                    ((scroll / track_h * 8.0).round() as i64).clamp(0, (total - 8) as i64) as usize;
+                let old_win = self.state.win_start();
+                let in_win = self.state.selected.saturating_sub(old_win).min(7);
+                self.state.selected = (win + in_win).min(total - 1);
+                self.state.input_selected = false;
+            }
+            self.poke_sb(cx);
+            cx.notify();
+            return;
+        }
+        self.poke_sb(cx);
+    }
+
+    fn on_scroll(&mut self, ev: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        self.poke_sb(cx);
+        // Negative delta.y scrolls content down (GPUI convention), i.e.
+        // the selection moves down the candidate list. One wheel event
+        // moves exactly one row in the minibuffer, however large the
+        // device's delta is.
+        let step: i32 = match ev.delta {
+            ScrollDelta::Lines(p) => {
+                let y = f32::from(p.y);
+                if y < 0.0 {
+                    1
+                } else if y > 0.0 {
+                    -1
+                } else {
+                    0
+                }
+            }
+            ScrollDelta::Pixels(p) => {
+                self.sb_wheel_acc += -f32::from(p.y) / 20.0;
+                let whole = self.sb_wheel_acc.trunc() as i32;
+                if whole != 0 {
+                    self.sb_wheel_acc = 0.0;
+                    whole.clamp(-1, 1)
+                } else {
+                    0
+                }
+            }
+        };
+        if step != 0 && !self.state.filtered.is_empty() {
+            if self.state.is_file_mode() {
+                self.state.move_selection_file(step);
+            } else {
+                self.state.move_selection(step);
+            }
+            cx.notify();
+        }
+    }
 }
 
 fn prev_boundary(s: &str, off: usize) -> usize {
@@ -682,14 +824,12 @@ impl Render for MinibufferView {
         let total = self.state.filtered.len();
         let prompt = self.state.prompt.clone();
         let input_row_selected = self.state.input_selected;
-        let win_start = {
-            let len = self.state.filtered.len();
-            if len <= 8 {
-                0
-            } else {
-                self.state.selected.saturating_sub(4).min(len - 8)
-            }
-        };
+        let win_start = self.state.win_start();
+        // Selection/window movement (keys, wheel, drag) wakes the thumb.
+        if self.sb_seen_win != (win_start, total) {
+            self.sb_seen_win = (win_start, total);
+            self.poke_sb(cx);
+        }
         let candidates: Vec<_> = self
             .state
             .visible_window()
@@ -774,26 +914,31 @@ impl Render for MinibufferView {
             );
 
         let entity = cx.entity();
-        div()
+        let row_count = candidates.len();
+        let bounds_cell = self.cand_bounds.clone();
+        let mut cand_wrap = div()
+            .relative()
             .flex()
             .flex_col()
-            .key_context("Minibuffer")
-            .track_focus(&self.focus_handle(cx))
-            .cursor(gpui::CursorStyle::IBeam)
-            .on_action(cx.listener(Self::on_backspace))
-            .on_action(cx.listener(Self::on_delete))
-            .on_action(cx.listener(Self::on_left))
-            .on_action(cx.listener(Self::on_right))
-            .on_action(cx.listener(Self::on_home))
-            .on_action(cx.listener(Self::on_end))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .bg(t.panel_bg)
-            .rounded_b(px(corner_radius(cx)))
-            .border_t_1()
-            .border_color(t.border)
-            .px(px(crate::theme::space(3.0)))
-            .py(px(crate::theme::space(1.5)))
-            .child(input_row)
+            .on_children_prepainted(move |bounds, _w, _cx| {
+                let n = row_count.min(bounds.len());
+                if n > 0 {
+                    let left = bounds[..n]
+                        .iter()
+                        .map(|b| b.left())
+                        .min()
+                        .unwrap_or(bounds[0].left());
+                    let right = bounds[..n]
+                        .iter()
+                        .map(|b| b.right())
+                        .max()
+                        .unwrap_or(bounds[0].right());
+                    *bounds_cell.borrow_mut() = Some(Bounds::new(
+                        point(left, bounds[0].top()),
+                        size(right - left, bounds[n - 1].bottom() - bounds[0].top()),
+                    ));
+                }
+            })
             .children(
                 candidates
                     .into_iter()
@@ -872,7 +1017,45 @@ impl Render for MinibufferView {
                                 .child(ann),
                         )
                     }),
-            )
+            );
+        // Overlay thumb over the candidate rows (absolute within the
+        // wrapper, so its top/len are relative to the rows track).
+        let now = std::time::Instant::now();
+        if self.sb_vis.is_visible(now)
+            && let Some((top, len, _, _)) = self.sb_geo()
+        {
+            let color = self.sb_vis.color(t.faint, now);
+            cand_wrap = cand_wrap.child(
+                crate::scrollbar::thumb_segment(top, len, color)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_sb_down)),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .relative()
+            .key_context("Minibuffer")
+            .track_focus(&self.focus_handle(cx))
+            .cursor(gpui::CursorStyle::IBeam)
+            .on_action(cx.listener(Self::on_backspace))
+            .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_left))
+            .on_action(cx.listener(Self::on_right))
+            .on_action(cx.listener(Self::on_home))
+            .on_action(cx.listener(Self::on_end))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_sb_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_sb_up))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .bg(t.panel_bg)
+            .rounded_b(px(corner_radius(cx)))
+            .border_t_1()
+            .border_color(t.border)
+            .px(px(crate::theme::space(3.0)))
+            .py(px(crate::theme::space(1.5)))
+            .child(input_row)
+            .child(cand_wrap)
             .into_any_element()
     }
 }

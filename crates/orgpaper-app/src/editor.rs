@@ -1229,6 +1229,8 @@ struct LayoutCache {
     widgets: Vec<HitWidget>,
     cells: Vec<CellHit>,
     fold_hits: Vec<FoldHit>,
+    /// Full content height in px (for the overlay scrollbar geometry).
+    total_height: f32,
 }
 
 pub struct EditorView {
@@ -1292,6 +1294,10 @@ pub struct EditorView {
     /// render shows the pointing-hand cursor (browser-style
     /// ctrl+click affordance; plain click still places the caret).
     hover_pointer: bool,
+    /// Pointer is over the scrollbar thumb: the cursor is a plain
+    /// arrow there, not the text I-beam (same hover-state mechanism
+    /// as `hover_pointer` for links).
+    hover_sb: bool,
     /// Last pointer position seen, for recomputing the pointer
     /// cursor the moment Ctrl is pressed/released (no move needed).
     last_mouse_pos: Option<Point<Pixels>>,
@@ -1317,6 +1323,13 @@ pub struct EditorView {
     pub line_numbers: bool,
     /// Last external-drag position (on_drop carries no position).
     drag_pos: Option<Point<Pixels>>,
+    /// Overlay-scrollbar visibility state.
+    sb_vis: crate::scrollbar::ScrollbarVis,
+    /// Thumb drag grab offset (px below the thumb top) while dragging.
+    sb_drag: Option<f32>,
+    /// scroll_y seen at the last render, to wake the thumb on
+    /// programmatic scroll changes (caret reveal, PageUp/Down).
+    sb_seen_scroll: f32,
 }
 
 impl EditorView {
@@ -1356,6 +1369,7 @@ impl EditorView {
             table_nav: None,
             hover_table: None,
             hover_pointer: false,
+            hover_sb: false,
             last_mouse_pos: None,
             core_cfg: CoreConfig::default(),
             source_mode: false,
@@ -1367,6 +1381,9 @@ impl EditorView {
             goggle_armed: false,
             line_numbers: false,
             drag_pos: None,
+            sb_vis: crate::scrollbar::ScrollbarVis::default(),
+            sb_drag: None,
+            sb_seen_scroll: 0.0,
             search_highlight: None,
             last_caret: usize::MAX,
             last_sel: (usize::MAX, usize::MAX),
@@ -4684,6 +4701,10 @@ impl EditorView {
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sb_drag.is_some() {
+            cx.stop_propagation();
+            return;
+        }
         self.hover_pointer = false;
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
@@ -4835,6 +4856,29 @@ impl EditorView {
                 }))
     }
 
+    /// Is `pos` over the visible scrollbar thumb (right-edge strip)?
+    fn sb_hover_at(&self, pos: Point<Pixels>) -> bool {
+        if self.sb_drag.is_some() {
+            return true;
+        }
+        let Some(cache) = self.last_layout.as_ref() else {
+            return false;
+        };
+        if !self.sb_vis.is_visible(Instant::now()) {
+            return false;
+        }
+        let Some((top, len, _, _, track_top)) = self.sb_geo() else {
+            return false;
+        };
+        let x = f32::from(pos.x);
+        let y = f32::from(pos.y);
+        let right = f32::from(cache.bounds.right());
+        x >= right - crate::scrollbar::HIT_W
+            && x <= right
+            && y >= track_top + top
+            && y <= track_top + top + len
+    }
+
     fn refresh_hover_pointer(&mut self, follow: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ptr = follow
             && self
@@ -4860,6 +4904,27 @@ impl EditorView {
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.last_mouse_pos = Some(ev.position);
+        if let Some(grab) = self.sb_drag {
+            if let Some((_, len, vp, total, track_top)) = self.sb_geo() {
+                let new_top =
+                    (f32::from(ev.position.y) - track_top - grab).clamp(0.0, (vp - len).max(0.0));
+                self.scroll_y = crate::scrollbar::scroll_from_thumb_top(
+                    new_top,
+                    vp,
+                    total,
+                    crate::scrollbar::MIN_THUMB,
+                );
+            }
+            self.poke_sb(cx);
+            cx.notify();
+            return;
+        }
+        let hov = self.sb_hover_at(ev.position);
+        if hov != self.hover_sb {
+            self.hover_sb = hov;
+            cx.notify();
+        }
+        self.poke_sb(cx);
         if !self.selecting {
             // Track table edge hover (insert affordances).
             let hover = self.table_hover_at(ev.position);
@@ -4893,6 +4958,13 @@ impl EditorView {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.sb_drag.is_some() {
+            self.sb_drag = None;
+            self.sb_vis.set_dragging(false);
+            self.poke_sb(cx);
+            cx.notify();
+            return;
+        }
         self.selecting = false;
         self.click_drag = None;
         cx.notify();
@@ -5380,6 +5452,45 @@ impl EditorView {
             })
     }
 
+    fn poke_sb(&mut self, cx: &mut Context<Self>) {
+        if self.sb_vis.poke() {
+            crate::scrollbar::schedule_fade(cx, move |v| &mut v.sb_vis);
+        }
+    }
+
+    /// Thumb `(top, len, viewport, total, track_top)` in window px from
+    /// the last laid-out frame, for the overlay scrollbar.
+    fn sb_geo(&self) -> Option<(f32, f32, f32, f32, f32)> {
+        let cache = self.last_layout.as_ref()?;
+        let viewport = f32::from(cache.bounds.bottom() - cache.bounds.top());
+        let (top, len) = crate::scrollbar::thumb_geometry(
+            viewport,
+            cache.total_height,
+            self.scroll_y,
+            crate::scrollbar::MIN_THUMB,
+        )?;
+        Some((
+            top,
+            len,
+            viewport,
+            cache.total_height,
+            f32::from(cache.bounds.origin.y),
+        ))
+    }
+
+    fn on_sb_down(&mut self, ev: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((top, len, _, _, track_top)) = self.sb_geo() {
+            let grab = f32::from(ev.position.y) - (track_top + top);
+            if (-2.0..=len + 2.0).contains(&grab) {
+                self.sb_drag = Some(grab);
+                self.sb_vis.set_dragging(true);
+                self.poke_sb(cx);
+                cx.notify();
+            }
+        }
+        cx.stop_propagation();
+    }
+
     fn on_scroll(&mut self, ev: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
         // Precise deltas (trackpad) follow the platform's natural
         // scrolling convention via the platform sign (macOS reads
@@ -5393,6 +5504,7 @@ impl EditorView {
             ScrollDelta::Lines(p) => f32::from(p.y) * 40.0 * self.service.scroll_wheel_sign(),
         };
         self.scroll_y = (self.scroll_y + dy).max(0.0);
+        self.poke_sb(cx);
         cx.notify();
     }
 
@@ -7524,6 +7636,7 @@ fn build_layout(
         widgets,
         cells,
         fold_hits,
+        total_height,
     })
 }
 
@@ -8999,12 +9112,21 @@ fn paint_table(
 
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        // The thumb can appear (wheel, caret reveal) while the pointer
+        // sits still over the strip: recompute its hover here so the
+        // cursor matches without waiting for the next mouse move.
+        if let Some(pos) = self.last_mouse_pos {
+            self.hover_sb = self.sb_hover_at(pos);
+        }
+        let mut root = div()
             .flex()
             .flex_col()
+            .relative()
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
-            .cursor(if self.hover_pointer {
+            .cursor(if self.hover_sb {
+                gpui::CursorStyle::Arrow
+            } else if self.hover_pointer {
                 gpui::CursorStyle::PointingHand
             } else {
                 gpui::CursorStyle::IBeam
@@ -9039,15 +9161,32 @@ impl Render for EditorView {
             .on_drop(cx.listener(Self::on_external_drop))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_scroll(cx.listener(Self::on_scroll))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(EditorElement { view: cx.entity() }),
-            )
+            .on_scroll(cx.listener(Self::on_scroll));
+        root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(EditorElement { view: cx.entity() }),
+        );
+        // A scroll_y change since the last frame (caret reveal, PageUp/
+        // Down, programmatic) wakes the thumb without mouse movement.
+        if self.scroll_y != self.sb_seen_scroll {
+            self.sb_seen_scroll = self.scroll_y;
+            self.poke_sb(cx);
+        }
+        let now = Instant::now();
+        if self.sb_vis.is_visible(now)
+            && let Some((top, len, _, _, _)) = self.sb_geo()
+        {
+            let color = self.sb_vis.color(self.theme.faint, now);
+            root = root.child(
+                crate::scrollbar::thumb_segment(top, len, color)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_sb_down)),
+            );
+        }
+        root
     }
 }
 

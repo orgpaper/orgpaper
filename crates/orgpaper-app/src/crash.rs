@@ -1,21 +1,38 @@
-//! Crash reporting: a panic hook that appends a report (payload,
-//! location, backtrace) to `crash.log` in the app data dir before
-//! the default hook prints to stderr. The log is the diagnostic
-//! when a panic's cause is not obvious from the terminal output
-//! alone — e.g. a GPUI `debug_assert` deep in text shaping.
+//! Crash reporting: a panic hook that writes a report (payload,
+//! location, backtrace) to its own file `crash-<local date and time>.log`
+//! in the app data dir before the default hook prints to stderr. One
+//! file per panic, so reports never interleave or bury each other in a
+//! growing append log. The file is the diagnostic when a panic's cause
+//! is not obvious from the terminal output alone — e.g. a GPUI
+//! `debug_assert` deep in text shaping.
 //!
 //! Install via [`install`] as the first statement of `main`.
 //! Set `ORGPAPER_CRASH_TEST=1` to trigger a test panic.
 
-use std::io::Write;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-/// `data_dir()/orgpaper/crash.log` (with a cwd fallback).
-pub fn crash_log_path() -> PathBuf {
-    dirs::data_dir()
-        .map(|d| d.join("orgpaper").join("crash.log"))
-        .unwrap_or_else(|| PathBuf::from("orgpaper-crash.log"))
+/// `crash-2026-12-21_14-30-05.log` for the given instant in `tz`.
+fn crash_file_name(ts: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> String {
+    let z = ts.to_zoned(tz.clone());
+    format!(
+        "crash-{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.log",
+        z.year(),
+        z.month(),
+        z.day(),
+        z.hour(),
+        z.minute(),
+        z.second()
+    )
+}
+
+/// `data_dir()/orgpaper/crash-<local date and time>.log` for `ts`.
+/// `None` when there is no data dir — the report then only goes to
+/// stderr via the previous hook.
+pub fn crash_log_path(ts: jiff::Timestamp) -> Option<PathBuf> {
+    dirs::data_dir().map(|d| {
+        d.join("orgpaper")
+            .join(crash_file_name(ts, &jiff::tz::TimeZone::system()))
+    })
 }
 
 fn format_report(
@@ -52,19 +69,17 @@ fn payload_of(info: &std::panic::PanicHookInfo<'_>) -> String {
     }
 }
 
-/// Append one report to the crash log (best effort: any IO error is
-/// ignored — the default hook still reports on stderr).
-fn append_report(report: &str) {
-    let path = crash_log_path();
+/// Write one report to its own crash file (best effort: any IO error
+/// is ignored — the default hook still reports on stderr). Returns the
+/// path written, for the stderr note.
+fn write_report(report: &str, ts: jiff::Timestamp) -> Option<PathBuf> {
+    let path = crash_log_path(ts)?;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = f.write_all(report.as_bytes());
+    match std::fs::write(&path, report) {
+        Ok(()) => Some(path),
+        Err(_) => None,
     }
 }
 
@@ -78,23 +93,18 @@ pub fn install() {
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
-        let unix_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let ts = jiff::Timestamp::now();
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
         let report = format_report(
             &payload_of(info),
             location,
             &thread_name,
-            unix_secs,
+            ts.as_second().max(0) as u64,
             &backtrace,
         );
-        append_report(&report);
-        eprintln!(
-            "orgpaper: crash report appended to {}",
-            crash_log_path().display()
-        );
+        if let Some(path) = write_report(&report, ts) {
+            eprintln!("orgpaper: crash report written to {}", path.display());
+        }
         previous(info);
     }));
 }
@@ -102,6 +112,21 @@ pub fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_name_shape() {
+        // 1_700_000_000 = 2023-11-14T22:13:20Z.
+        let ts = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+        assert_eq!(
+            crash_file_name(ts, &jiff::tz::TimeZone::UTC),
+            "crash-2023-11-14_22-13-20.log"
+        );
+        let epoch = jiff::Timestamp::from_second(0).unwrap();
+        assert_eq!(
+            crash_file_name(epoch, &jiff::tz::TimeZone::UTC),
+            "crash-1970-01-01_00-00-00.log"
+        );
+    }
 
     #[test]
     fn format_report_shape() {
