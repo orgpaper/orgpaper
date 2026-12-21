@@ -594,6 +594,48 @@ impl MinibufferView {
         self.head = self.state.input.len();
     }
 
+    /// Current selection range (anchor..head, ordered).
+    pub fn selection_range(&self) -> (usize, usize) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    /// Deactivate the region, collapsing the anchor onto the
+    /// caret (editor `copy_region` semantics after M-w).
+    pub fn collapse_selection(&mut self) {
+        self.anchor = self.head;
+        self.selection_active = false;
+    }
+
+    /// The selected input text, when the region is non-empty.
+    pub fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.selection_range();
+        (a < b).then(|| self.state.input[a..b].to_string())
+    }
+
+    /// Cut the selection: delete it and return the removed text
+    /// (the caller puts it on the clipboard/kill ring).
+    pub fn cut_selection(&mut self, window: &mut Window) -> Option<String> {
+        let (a, b) = self.selection_range();
+        if a == b {
+            return None;
+        }
+        let killed = self.state.input[a..b].to_string();
+        self.replace(a, b, "");
+        window.notify_text_input_changed(&self.focus_handle);
+        Some(killed)
+    }
+
+    /// Paste text at the caret, replacing the selection. The
+    /// input is single-line, so line breaks and tabs in the
+    /// pasted text collapse to spaces (a literal newline would
+    /// also break line shaping).
+    pub fn paste_text(&mut self, window: &mut Window, text: &str) {
+        let clean = sanitize_paste(text);
+        let (a, b) = self.selection_range();
+        self.replace(a, b, &clean);
+        window.notify_text_input_changed(&self.focus_handle);
+    }
+
     /// Replace the input text programmatically (Tab completion,
     /// C-w path-component kill, entering a directory).
     pub fn set_input_text(&mut self, text: String, select_input_row: bool) {
@@ -906,6 +948,12 @@ fn prev_boundary(s: &str, off: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// Collapse line breaks/tabs for paste into the single-line
+/// input: CRLF becomes one space, lone CR/LF/TAB one space each.
+fn sanitize_paste(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ")
+}
+
 fn next_boundary(s: &str, off: usize) -> usize {
     let from = &s[off.min(s.len())..];
     from.grapheme_indices(true)
@@ -991,20 +1039,50 @@ impl Element for MbInputElement {
         let view = self.view.read(cx);
         let text: SharedString = view.state.input.clone().into();
         let style = window.text_style();
-        let run = TextRun {
-            len: text.len(),
-            font: style.font(),
-            color: view.theme.ink,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+        let (sel_a, sel_b) = (view.anchor.min(view.head), view.anchor.max(view.head));
+        // Split the runs at the selection so the selected text
+        // can take the on-accent colour: the selection quad is
+        // painted in the accent colour, which must also stay
+        // visible over the input row's own selection background
+        // (theme.selection is the same colour the row uses when
+        // the input row is the selected find-file row, so a
+        // selection-coloured quad would vanish into it).
+        let mut runs: Vec<TextRun> = Vec::new();
+        let mut push_run = |from: usize, to: usize, color: gpui::Hsla| {
+            if to > from {
+                runs.push(TextRun {
+                    len: to - from,
+                    font: style.font(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
         };
+        if sel_a != sel_b {
+            push_run(0, sel_a, view.theme.ink);
+            push_run(sel_a, sel_b, view.theme.accent_contrast);
+            push_run(sel_b, text.len(), view.theme.ink);
+        } else {
+            push_run(0, text.len(), view.theme.ink);
+        }
+        if runs.is_empty() {
+            // Empty input: shape_line still needs a run.
+            runs.push(TextRun {
+                len: 0,
+                font: style.font(),
+                color: view.theme.ink,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window
             .text_system()
-            .shape_line(text, font_size, &[run], None);
+            .shape_line(text, font_size, &runs, None);
         let cursor_x = Some(f32::from(line.x_for_index(view.cursor())));
-        let (sel_a, sel_b) = (view.anchor.min(view.head), view.anchor.max(view.head));
         let selection = (sel_a != sel_b).then(|| {
             (
                 f32::from(line.x_for_index(sel_a)),
@@ -1042,7 +1120,10 @@ impl Element for MbInputElement {
         );
         let scroll_dx = prepaint.scroll_dx;
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-            // Region-selection highlight behind the text.
+            // Region-selection highlight behind the text, in the
+            // accent colour (not theme.selection, which is the
+            // input row's own selected background and would make
+            // the region invisible over it).
             if let Some((x0, x1)) = prepaint.selection {
                 let theme = self.view.read(cx).theme;
                 window.paint_quad(gpui::fill(
@@ -1050,7 +1131,7 @@ impl Element for MbInputElement {
                         point(bounds.left() + px(x0 - scroll_dx), bounds.top()),
                         size(px((x1 - x0).max(0.0)), px(26.0)),
                     ),
-                    theme.selection,
+                    theme.accent,
                 ));
             }
             if let Some(line) = &prepaint.line {
@@ -1604,6 +1685,13 @@ mod tests {
         // Underscore and digits are word characters; paths split on '/'.
         assert_eq!(word_bounds_at("~/org/my_file2.org", 9), (6, 14));
         assert_eq!(word_bounds_at("~/org/my_file2.org", 15), (15, 18));
+    }
+
+    #[test]
+    fn sanitize_paste_cases() {
+        assert_eq!(sanitize_paste("plain"), "plain");
+        assert_eq!(sanitize_paste("a\r\nb\nc\rd\te"), "a b c d e");
+        assert_eq!(sanitize_paste(""), "");
     }
 
     #[test]

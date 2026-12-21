@@ -7181,7 +7181,7 @@ fn clipboard_snapshot() -> &'static Mutex<Option<String>> {
     SNAP.get_or_init(|| Mutex::new(None))
 }
 
-fn set_clipboard(cx: &mut Context<EditorView>, text: &str) {
+fn set_clipboard(cx: &mut App, text: &str) {
     if let Ok(mut snap) = clipboard_snapshot().lock() {
         *snap = Some(text.to_string());
     }
@@ -7190,7 +7190,7 @@ fn set_clipboard(cx: &mut Context<EditorView>, text: &str) {
 
 /// If the system clipboard holds text we didn't put there, push it
 /// onto the kill ring so C-y yanks it (paste from other apps).
-fn sync_external_clipboard(cx: &mut Context<EditorView>) {
+fn sync_external_clipboard(cx: &mut App) {
     let Some(item) = cx.read_from_clipboard() else {
         return;
     };
@@ -7209,6 +7209,20 @@ fn sync_external_clipboard(cx: &mut Context<EditorView>) {
         *snap = Some(text.clone());
     }
     ring_push(text, false);
+}
+
+/// Copy text to the kill ring and the system clipboard (shared
+/// with the minibuffer's copy/cut/yank keys).
+pub(crate) fn copy_to_kill_ring(cx: &mut App, text: &str) {
+    ring_push(text.to_string(), false);
+    set_clipboard(cx, text);
+}
+
+/// Kill-ring head for yank, after syncing an external clipboard
+/// into the ring (shared with the minibuffer's C-y).
+pub(crate) fn yank_head(cx: &mut App) -> Option<String> {
+    sync_external_clipboard(cx);
+    ring_snapshot().into_iter().next()
 }
 
 fn ring_push(text: String, append: bool) {

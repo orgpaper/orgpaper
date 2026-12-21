@@ -8133,6 +8133,46 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
+                // Emacs clipboard keys over the input text (the
+                // editor's M-w/C-w/C-y, via the shared kill ring +
+                // system clipboard). No platform Ctrl/Cmd-C/X/V in
+                // the Emacs profile, mirroring the editor.
+                if chord == Chord::alt("w") {
+                    // M-w: copy the region, then deactivate it
+                    // (collapse to the caret), like editor copy-region.
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        if let Some(text) = mb.selected_text() {
+                            crate::editor::copy_to_kill_ring(mcx, &text);
+                            mb.collapse_selection();
+                        }
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                if chord == Chord::ctrl("w") {
+                    // C-w: kill the region (file modes handled above).
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        if let Some(killed) = mb.cut_selection(window) {
+                            crate::editor::copy_to_kill_ring(mcx, &killed);
+                        }
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                if chord == Chord::ctrl("y") {
+                    // C-y: yank the kill-ring head (synced from the
+                    // system clipboard), replacing the region.
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        if let Some(text) = crate::editor::yank_head(mcx) {
+                            mb.paste_text(window, &text);
+                        }
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
             }
             return;
         }

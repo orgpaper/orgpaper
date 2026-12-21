@@ -31,6 +31,14 @@ This changelog is written in Org syntax, like the rest of the project's document
   arrows/Home/End then extend the region (as does
   Shift+Left/Right/Home/End directly), and =C-x h= selects the
   whole input. The region is highlighted; typing replaces it.
+- Minibuffer clipboard (Emacs keys over the selected input text):
+  =M-w= copies the region to the kill ring and system clipboard,
+  =C-w= kills it (=C-y= yanks the kill-ring head, synced from an
+  external clipboard, replacing the region); find-file keeps its
+  =C-w= path-component kill. Pasted line breaks collapse to
+  spaces in the single-line input. The selection highlight is now
+  accent-coloured with contrasting text, so it stays visible over
+  the selected input row instead of blending into it.
 - Bundled fonts: subsetted Iosevka Aile / Iosevka Term Curly
   faces (renamed =OrgPaper Iosevka Aile= / =OrgPaper Iosevka Term
   Curly=, OFL 1.1) are embedded in the binary and registered on
