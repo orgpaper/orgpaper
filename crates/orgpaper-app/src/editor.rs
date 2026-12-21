@@ -6083,6 +6083,9 @@ impl EditorView {
             0.0
         } else if let Some((pls, pts)) = line.cont_indent {
             if pts > pls && pts <= self.buffer.text.len() {
+                // Cross-line item text: measure only the final
+                // line's segment (see cont_prefix_start).
+                let pls = cont_prefix_start(&self.buffer.text, pls, pts);
                 let slice = self.buffer.text[pls..pts].to_string();
                 let (font, _, _, _, _) = self.run_style(RunStyle::Body, BlockClass::Body);
                 let run = TextRun {
@@ -6583,6 +6586,19 @@ fn disp_offset_for_src(display: &str, expanded: &str, off: usize) -> Option<usiz
         return Some(disp_pos);
     }
     None
+}
+
+/// Start of the measurable prefix for a continuation line's
+/// indent: `cont_indent` is (item_line_start, text_start), but when
+/// the item's text begins on a later line (empty bullet line) that
+/// range spans newlines — and GPUI's `shape_line` panics on
+/// newlines (crash-2026-12-21). Measure only the final line's
+/// segment (the text start's own indent) instead.
+fn cont_prefix_start(text: &str, pls: usize, pts: usize) -> usize {
+    match text.get(pls..pts).and_then(|s| s.rfind('\n')) {
+        Some(i) => pls + i + 1,
+        None => pls,
+    }
 }
 
 /// Run lengths for `display` with every cumulative boundary snapped
@@ -9824,6 +9840,25 @@ mod tests {
             words(&remap_misspellings(all(), (20, 25, 22))),
             vec![(0, 4), (6, 11)]
         );
+    }
+
+    #[test]
+    fn cont_prefix_start_drops_cross_line_prefix() {
+        // Normal same-line item: "- " prefix measured whole.
+        let text = "- hello\n  cont\n";
+        assert_eq!(cont_prefix_start(text, 0, 2), 0);
+        // Empty bullet line, text indented on the next line: only
+        // the final line's segment (its own indent) is measured,
+        // so the slice never contains '\n' (shape_line panics).
+        let text2 = "- \n  hello\n";
+        let start = cont_prefix_start(text2, 0, 5);
+        assert_eq!(&text2[start..5], "  ");
+        // Text at column 0 of a later line: empty prefix.
+        let text3 = "-\nhello\n";
+        let start3 = cont_prefix_start(text3, 0, 2);
+        assert_eq!(&text3[start3..2], "");
+        // Out-of-range inputs fall back to pls.
+        assert_eq!(cont_prefix_start(text, 99, 200), 99);
     }
 
     #[test]
