@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Build OrgPaper.app for macOS (x86_64, arm64 or universal) and package it
-# as a .dmg into dist/ (other formats are available via --format).
+# Build OrgPaper.app for one macOS architecture (x86_64 or arm64) and
+# package it as a .dmg into dist/.
 #
 # Apple's toolchain can target both macOS architectures from any Mac, so
-# this is the one place where building a non-host architecture is allowed.
+# this is the one place where building a non-host architecture is allowed:
+# CI builds both architectures on a single Apple-silicon runner.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -14,22 +15,21 @@ usage() {
   cat <<'EOF'
 Usage: scripts/package-macos.sh [options]
 
-Build OrgPaper.app and package it as a .dmg (or --format app/zip/all).
+Build OrgPaper.app and package it as a .dmg.
 
 Options:
-  --arch <host|x86_64|arm64|universal>  Architecture to build (default: host)
-  --profile <debug|release>             Cargo profile (default: release)
-  --format <app|zip|dmg|all>            Output format (default: dmg)
-  --output-dir <dir>                    Artifact directory (default: dist/)
-  --sign <identity>                     codesign identity (default: ad-hoc "-")
-  --no-sign                             Skip codesign
-  --skip-build                          Reuse target/<triple>/<profile>/orgpaper
-  --binary <path>                       Use an already-built binary (not for universal)
-  -h, --help                            Show this help
+  --arch <host|x86_64|arm64>          Architecture to build (default: host)
+  --profile <debug|release>           Cargo profile (default: release)
+  --output-dir <dir>                  Artifact directory (default: dist/)
+  --sign <identity>                   codesign identity (default: ad-hoc "-")
+  --no-sign                           Skip codesign
+  --skip-build                        Reuse target/<triple>/<profile>/orgpaper
+  --binary <path>                     Use an already-built binary
+  -h, --help                          Show this help
 
 Environment:
   MACOS_SIGN_IDENTITY   Optional codesign identity; default is ad-hoc signing
-  MACOS_NOTARY_PROFILE  Optional notarytool keychain profile; notarizes dmg/zip
+  MACOS_NOTARY_PROFILE  Optional notarytool keychain profile; notarizes the dmg
 EOF
 }
 
@@ -170,17 +170,7 @@ notarize() {
   [ -n "${MACOS_NOTARY_PROFILE:-}" ] || return 0
   info "notarizing $artifact"
   xcrun notarytool submit "$artifact" --keychain-profile "$MACOS_NOTARY_PROFILE" --wait
-  if [ "${artifact##*.}" = "dmg" ]; then
-    xcrun stapler staple "$artifact"
-  fi
-}
-
-create_zip() {
-  local app="$1"
-  local out="$2"
-  rm -f "$out"
-  ditto -c -k --sequesterRsrc --keepParent "$app" "$out"
-  notarize "$out"
+  xcrun stapler staple "$artifact"
 }
 
 create_dmg() {
@@ -201,7 +191,6 @@ parse_args "$@"
 
 # Format-specific options are collected in ARGV by parse_args.
 ARCH="host"
-FORMAT="dmg"
 SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:--}"
 DO_SIGN=1
 REST=()
@@ -211,8 +200,6 @@ while [ "$i" -lt "${#ARGV[@]}" ]; do
   case "$opt" in
     --arch) ARCH="${ARGV[$((i + 1))]:-}"; [ -n "$ARCH" ] || die "missing value for --arch"; i=$((i + 2)) ;;
     --arch=*) ARCH="${opt#*=}"; i=$((i + 1)) ;;
-    --format) FORMAT="${ARGV[$((i + 1))]:-}"; [ -n "$FORMAT" ] || die "missing value for --format"; i=$((i + 2)) ;;
-    --format=*) FORMAT="${opt#*=}"; i=$((i + 1)) ;;
     --sign) SIGN_IDENTITY="${ARGV[$((i + 1))]:-}"; [ -n "$SIGN_IDENTITY" ] || die "missing value for --sign"; i=$((i + 2)) ;;
     --sign=*) SIGN_IDENTITY="${opt#*=}"; i=$((i + 1)) ;;
     --no-sign) DO_SIGN=0; i=$((i + 1)) ;;
@@ -222,18 +209,12 @@ done
 ARGV=("${REST[@]+"${REST[@]}"}")
 require_no_extra_args
 
-case "$FORMAT" in
-  app | zip | dmg | all) ;;
-  *) die "--format must be app, zip, dmg or all" ;;
-esac
-
 [ "$(host_os)" = "Darwin" ] || die "macOS packages can only be built on macOS"
 
 case "$ARCH" in
   host) ARCH="$(host_arch)" ;;
-  universal) [ -z "$BINARY" ] || die "--binary cannot be combined with --arch universal" ;;
   x86_64 | arm64) ;;
-  *) die "--arch must be host, x86_64, arm64 or universal" ;;
+  *) die "--arch must be host, x86_64 or arm64" ;;
 esac
 
 VERSION="$(app_version)"
@@ -242,41 +223,10 @@ make_work_dir "macos"
 
 # --- build and bundle -------------------------------------------------------------
 
-if [ "$ARCH" = "universal" ]; then
-  build_binary x86_64
-  BIN_X86="$BUILD_OUTPUT"
-  build_binary arm64
-  BIN_ARM="$BUILD_OUTPUT"
-  UNIVERSAL_BIN="$WORK_DIR/$APP_BIN-universal"
-  info "merging x86_64 and arm64 binaries with lipo"
-  lipo -create "$BIN_X86" "$BIN_ARM" -output "$UNIVERSAL_BIN"
-  APP="$WORK_DIR/$APP_NAME.app"
-  make_bundle "$APP" "$UNIVERSAL_BIN"
-  ARTIFACT_ARCH="universal"
-else
-  build_binary "$ARCH"
-  APP="$WORK_DIR/$APP_NAME.app"
-  make_bundle "$APP" "$BUILD_OUTPUT"
-  ARTIFACT_ARCH="$ARCH"
-fi
+build_binary "$ARCH"
+APP="$WORK_DIR/$APP_NAME.app"
+make_bundle "$APP" "$BUILD_OUTPUT"
 
-BASE="$APP_NAME-$VERSION-macos-$ARTIFACT_ARCH"
-
-if [ "$FORMAT" = "app" ] || [ "$FORMAT" = "all" ]; then
-  OUT_APP="$DIST_DIR/$BASE.app"
-  rm -rf "$OUT_APP"
-  cp -R "$APP" "$OUT_APP"
-  emit_artifact "$OUT_APP"
-fi
-
-if [ "$FORMAT" = "zip" ] || [ "$FORMAT" = "all" ]; then
-  OUT_ZIP="$DIST_DIR/$BASE.zip"
-  create_zip "$APP" "$OUT_ZIP"
-  emit_artifact "$OUT_ZIP"
-fi
-
-if [ "$FORMAT" = "dmg" ] || [ "$FORMAT" = "all" ]; then
-  OUT_DMG="$DIST_DIR/$BASE.dmg"
-  create_dmg "$APP" "$OUT_DMG"
-  emit_artifact "$OUT_DMG"
-fi
+OUT_DMG="$DIST_DIR/$APP_NAME-$VERSION-macos-$ARCH.dmg"
+create_dmg "$APP" "$OUT_DMG"
+emit_artifact "$OUT_DMG"

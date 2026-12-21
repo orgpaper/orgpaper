@@ -81,15 +81,7 @@ Apple's toolchain targets both macOS architectures from any Mac, so the architec
 just package-macos              # .dmg for the current architecture
 just package-macos x86_64       # .dmg for a specific architecture
 just package-macos arm64
-just package-macos universal    # universal binary merged with lipo
-just package-macos-universal    # same, recipe form
-just package-macos-all          # a universal .dmg covers both architectures
-#+end_src
-
-An optional format argument selects the output: =dmg= (default), =app=, =zip=, or =all=:
-
-#+begin_src sh
-just package-macos host release all
+just package-macos-all          # separate .dmgs for both architectures
 #+end_src
 
 Signing and notarization are configured through the script options =--sign= / =--no-sign= and the =MACOS_SIGN_IDENTITY= and =MACOS_NOTARY_PROFILE= environment variables. By default the app bundle is ad-hoc signed.
@@ -109,7 +101,7 @@ Format-specific options:
 - =scripts/package-appimage.sh= -- builds a type-2 AppImage using =appimagetool=, or =squashfs-tools= plus a runtime as a fallback. =APPIMAGETOOL= and =APPIMAGE_RUNTIME= can point to local tools/runtimes.
 - =scripts/package-deb.sh= -- builds Debian packages using =dpkg-deb= or, if unavailable, =ar= and =tar=.
 - =scripts/package-tarball.sh= -- creates a Linux archive with the application binary, desktop entry, icon, AppStream metadata, and licenses.
-- =scripts/package-macos.sh= -- additionally accepts =--arch host|x86_64|arm64|universal=, =--format app|zip|dmg|all=, and the signing options above.
+- =scripts/package-macos.sh= -- additionally accepts =--arch host|x86_64|arm64= and the signing options above; it always produces a =.dmg=.
 
 The shared library also handles logging (=info=, =warn=, =die=), host platform detection, version lookup from =crates/orgpaper-app/Cargo.toml=, staging of the Linux =usr/= tree, and artifact reporting. When a script runs on GitHub Actions, the produced artifact path is exposed as the =artifact= step output automatically. The scripts are kept compatible with bash 3.2 (the default =/bin/bash= on macOS).
 
@@ -145,14 +137,13 @@ git tag v0.1.0
 git push origin v0.1.0
 #+end_src
 
-The workflow builds every architecture on a native runner, so no cross-compilation happens anywhere in CI:
+The workflow builds Linux architectures on native runners and both macOS architectures on the Apple-silicon =macos-26= runner (Apple's toolchain cross-targets =x86_64= natively), so no Intel runner or universal binary is needed:
 
 | Job            | Runner             | Artifacts                              |
-| =linux-x86_64= | =ubuntu-latest=    | AppImage, =.deb=, tarball              |
-| =linux-arm64=  | =ubuntu-24.04-arm= | AppImage, =.deb=, tarball              |
-| =macos-arm64=  | =macos-14=         | =.app=, =.zip=, =.dmg=                 |
-| =macos-x86_64= | =macos-13=         | =.app=, =.zip=, =.dmg=                 |
-| =macos-universal= | =macos-14=      | universal =.app=, =.zip=, =.dmg=       |
+| =linux-x86_64= | =ubuntu-26.04=     | AppImage, =.deb=, tarball              |
+| =linux-arm64=  | =ubuntu-26.04-arm= | AppImage, =.deb=, tarball              |
+| =macos-arm64=  | =macos-26=         | =.dmg=                                 |
+| =macos-x86_64= | =macos-26=         | =.dmg= (cross-built)                   |
 
 Each job uploads its =dist/= contents as a workflow artifact. The final job verifies that the tag matches the version in =crates/orgpaper-app/Cargo.toml= (=v0.1.0= requires =version = "0.1.0"=), collects all artifacts, and creates a draft GitHub release with generated notes. The draft is reviewed and published manually.
 

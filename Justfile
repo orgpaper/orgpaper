@@ -54,17 +54,15 @@ package-linux profile="release":
 # Apple's toolchain targets both macOS architectures from any Mac, so the
 # arch parameter only selects the Rust target — no external cross toolchain.
 
-# OrgPaper.app / dmg for a given architecture.
-package-macos arch="host" profile="release" format="dmg":
-    DIST_DIR="{{ dist_dir }}" scripts/package-macos.sh --arch "{{ arch }}" --profile "{{ profile }}" --format "{{ format }}"
+# OrgPaper.app packaged as a dmg for a given architecture.
+package-macos arch="host" profile="release":
+    DIST_DIR="{{ dist_dir }}" scripts/package-macos.sh --arch "{{ arch }}" --profile "{{ profile }}"
 
-# Universal (x86_64 + arm64) build, merged with lipo.
-package-macos-universal profile="release" format="dmg":
-    just package-macos universal "{{ profile }}" "{{ format }}"
-
-# Everything macOS produces: a universal dmg covers both architectures.
+# Both macOS architectures as separate dmgs (built from this one machine;
+# Apple's toolchain cross-targets between x86_64 and arm64 in both directions).
 package-macos-all profile="release":
-    just package-macos-universal "{{ profile }}"
+    just package-macos x86_64 "{{ profile }}"
+    just package-macos arm64 "{{ profile }}"
 
 # --- Nix -------------------------------------------------------------------
 
@@ -82,6 +80,6 @@ nix-check:
 
 # --- All -------------------------------------------------------------------
 
-# Package for the current OS; on macOS a universal dmg covers both arches.
+# Package for the current OS; on macOS both architectures are packaged.
 package-all profile="release":
     if [ "$(uname -s)" = "Darwin" ]; then just package-macos-all "{{ profile }}"; elif [ "$(uname -s)" = "Linux" ]; then just package-linux "{{ profile }}"; else echo "unsupported host OS: $(uname -s)" >&2; exit 1; fi

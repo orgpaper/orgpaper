@@ -11,7 +11,9 @@
 #   6. report the artifact with `emit_artifact`.
 #
 # Scripts always build for the machine they run on. Cross-compilation is
-# deliberately out of scope here: CI builds every architecture on a native
+# deliberately out of scope here, with one exception: the macOS script
+# cross-targets both architectures from a single Mac (Apple's toolchain
+# does this natively). CI builds every Linux architecture on a native
 # runner, and local development uses the host architecture.
 #
 # Keep this file compatible with bash 3.2 (the default /bin/bash on macOS).

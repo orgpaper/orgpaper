@@ -2,10 +2,11 @@ name: Release
 
 # Build and publish release artifacts whenever a v* tag is pushed.
 #
-# Every architecture builds on a native runner (ubuntu-24.04-arm for arm64,
-# macos-14 for Apple silicon), so there is no cross-compilation anywhere in
-# the pipeline. The final job collects all artifacts and creates a draft
-# GitHub release, which is published manually after review.
+# Linux architectures build on native runners. Both macOS architectures
+# build on the Apple-silicon macos-26 runner: Apple's toolchain targets
+# x86_64-apple-darwin natively, so no Intel runner (and no universal
+# binary) is needed. The final job collects all artifacts and creates a
+# draft GitHub release, which is published manually after review.
 
 on:
   workflow_dispatch:
@@ -49,7 +50,7 @@ jobs:
             libssl-dev \
             squashfs-tools
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
 
       - uses: Swatinem/rust-cache@v2
 
@@ -74,33 +75,33 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Both architectures build on Apple silicon; x86_64 is
+          # cross-targeted by Apple's toolchain, no Intel runner needed.
           - arch: arm64
             runner: macos-26
+            target: aarch64-apple-darwin
           - arch: x86_64
-            runner: macos-26-intel
-          # Universal is produced on Apple silicon: Apple's toolchain
-          # cross-targets x86_64-apple-darwin natively, no extra tooling.
-          - arch: universal
             runner: macos-26
+            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          target: x86_64-apple-darwin,aarch64-apple-darwin
+          target: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Install icon tools
         run: brew install librsvg
 
-      - name: Package (app, zip, dmg)
-        run: scripts/package-macos.sh --arch ${{ matrix.arch }} --format all
+      - name: Package (dmg)
+        run: scripts/package-macos.sh --arch ${{ matrix.arch }}
 
       - uses: actions/upload-artifact@v4
         with:
           name: dist-macos-${{ matrix.arch }}
-          path: dist/*
+          path: dist/*.dmg
           if-no-files-found: error
 
   release:
