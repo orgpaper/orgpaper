@@ -50,12 +50,29 @@ impl Platform for DarwinPlatform {
     }
 
     fn hunspell_dirs(&self) -> Vec<PathBuf> {
-        vec![
+        let mut dirs = vec![
             PathBuf::from("/opt/homebrew/share/hunspell"),
             PathBuf::from("/usr/local/share/hunspell"),
+            PathBuf::from("/opt/local/share/hunspell"), // MacPorts
             PathBuf::from("/usr/share/hunspell"),
             PathBuf::from("/usr/share/myspell/dicts"),
-        ]
+        ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(home.join(".nix-profile/share/hunspell"));
+            let data_home = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/share"));
+            dirs.push(data_home.join("hunspell"));
+            dirs.push(home.join(".local/share/hunspell"));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_DATA_DIRS") {
+            for entry in std::env::split_paths(&xdg) {
+                if !entry.as_os_str().is_empty() {
+                    dirs.push(entry.join("hunspell"));
+                }
+            }
+        }
+        dirs
     }
 
     fn popup_menu(&self, items: &[super::NativeMenuEntry]) -> Option<Option<i32>> {

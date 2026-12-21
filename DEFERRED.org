@@ -59,8 +59,3 @@ Tag prompts (=%^g=) and date prompts (=%^t=) are handled through the minibuffer.
 - Table recalculation limits: =C-c C-c= inside a table itself and the =C-u= prefix forms (=C-u C-c *= whole table, =org-table-iterate=) are not implemented, and there is no cell-only recalculation (the row is the unit, as in Emacs). Whole-table recalculation is available from the table context menu; see =docs/table.org= in the orgpaper-core repo.
 - =org-log-done = "note"= does not yet prompt for a state-change note. It currently behaves like =time= and only adds the =CLOSED:= timestamp.
 
-** Spell checking
-
-The modeline currently displays the available languages and the number of spelling errors in the current buffer.
-
-Interactive suggestions and the ability to add words to the personal dictionary directly from the editor are not implemented yet.

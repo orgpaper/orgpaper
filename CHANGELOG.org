@@ -13,6 +13,20 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 *** Added
 
+- Per-buffer spellcheck languages with a real modeline button:
+  check glyph + mono language codes, left-click toggles,
+  right-click manages. Languages resolve buffer override >
+  file settings (=#+SPELL_LANGUAGES:=, =#+LANGUAGE:=, Emacs
+  =ispell-local-dictionary= / =jinx-languages= Local Variables)
+  > =spell_languages= in init.org; a bare code (=uk=) means the
+  only available dictionary of that language. Right-clicking a
+  misspelling offers corrections (union across dictionaries)
+  and per-language add-to-dictionary; new words land in the
+  Enchant personal file when it exists, else Org Paper's own,
+  never in system dictionaries. Dictionaries for =en_US= and
+  =en_GB= are distinct now, and a bad explicit =spell_path=
+  entry is reported instead of silently replaced. =code= and
+  =verbatim= markup is no longer spellchecked.
 - Overlay scrollbars in the GNOME/macOS style: a thin thumb over the
   right edge of buffer panes, the agenda list, the editor/context
   menus and the minibuffer candidate list (=M-x=). The thumb appears

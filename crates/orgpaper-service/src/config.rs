@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use orgpaper_core::config::CoreConfig;
+use orgpaper_core::spell::LanguageId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +28,17 @@ impl Default for ThemeChoice {
     fn default() -> Self {
         ThemeChoice::Paper
     }
+}
+
+/// Whether an interactive language change is also written to the
+/// file as `#+SPELL_LANGUAGES:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpellSaveLanguages {
+    #[default]
+    Ask,
+    Always,
+    Never,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,10 +79,22 @@ pub struct AppConfig {
     /// Start with global line numbers on (global-line-number-mode).
     #[serde(default)]
     pub line_numbers: bool,
-    /// Explicit Hunspell dictionaries by language (`en`/`uk`), overriding
-    /// autodiscovery.
+    /// Default spellcheck languages (`spell_languages`): canonical
+    /// codes like `uk_UA`, or bare `uk` for the only available
+    /// dictionary of that language. Per-file `#+SPELL_LANGUAGES:`
+    /// and per-buffer overrides win over this.
+    #[serde(default = "default_spell_languages")]
+    pub spell_languages: Vec<LanguageId>,
+    /// Explicit Hunspell `.dic` paths by language code (`en_US`,
+    /// `uk`). A bad explicit path is an error, never silently
+    /// replaced by a discovered dictionary.
     #[serde(default)]
     pub spell_path: std::collections::HashMap<String, PathBuf>,
+    /// What `Change languages` does after the user picks languages:
+    /// ask (default), always save `#+SPELL_LANGUAGES` to the file,
+    /// or never (buffer override only).
+    #[serde(default)]
+    pub spell_save_languages: SpellSaveLanguages,
     /// Files the agenda searches (`org-agenda-files`); relative to
     /// `org_dir` unless absolute. Defaults to inbox + agenda.
     #[serde(
@@ -195,6 +219,18 @@ fn default_spell_personal() -> PathBuf {
     config_dir().join("user-dictionary.txt")
 }
 
+fn default_spell_languages() -> Vec<LanguageId> {
+    vec![LanguageId::parse("en").expect("en is a language code")]
+}
+
+/// `dirs::config_dir()/enchant` — Enchant-compatible personal
+/// dictionaries (`en_US.dic`, one word per line) live here.
+pub fn enchant_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| default_home().join(".config"))
+        .join("enchant")
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         AppConfig {
@@ -208,7 +244,9 @@ impl Default for AppConfig {
             agenda_files: default_agenda_files(),
             agenda_key: default_agenda_key(),
             line_numbers: false,
+            spell_languages: default_spell_languages(),
             spell_path: Default::default(),
+            spell_save_languages: SpellSaveLanguages::default(),
             capture_templates: default_capture_templates(),
             pinned_docs: Vec::new(),
             recent_files: Vec::new(),
@@ -238,6 +276,12 @@ pub struct Locations {
     pub init_file: PathBuf,
     pub index_db: PathBuf,
     pub user_dictionary: PathBuf,
+    /// Org Paper's own per-language personal dictionaries
+    /// (`<config>/orgpaper/spell/<Lang>.dic`).
+    pub spell_personal_dir: PathBuf,
+    /// Enchant-compatible personal dictionaries
+    /// (`<config>/enchant/<Lang>.dic`), read alongside ours.
+    pub enchant_dir: PathBuf,
 }
 
 impl Default for Locations {
@@ -247,6 +291,8 @@ impl Default for Locations {
             init_file: config_dir().join("init.org"),
             index_db: data_dir().join("index.sqlite"),
             user_dictionary: default_spell_personal(),
+            spell_personal_dir: config_dir().join("spell"),
+            enchant_dir: enchant_dir(),
         }
     }
 }
@@ -258,6 +304,7 @@ impl Locations {
             &self.init_file,
             &self.index_db,
             &self.user_dictionary,
+            &self.spell_personal_dir,
         ] {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)
@@ -390,9 +437,25 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
          line_numbers = {line_numbers}\n\
          #+end_src\n\n\
          * Spelling\n\
-         Explicit Hunspell dictionaries by language, overriding autodiscovery:\n\
-         # spell_path = {{ en = \"/path/to/en.dic\", uk = \"/path/to/uk.dic\" }}\n\n\
+         Default languages (lowest priority). A file overrides them with\n\
+         #+SPELL_LANGUAGES: uk_UA en_US   (explicit list, strongest in-file)\n\
+         #+LANGUAGE: uk                   (document language, weakest in-file hint)\n\
+         and Emacs Local Variables are honored too:\n\
+         # ispell-local-dictionary: \"uk_UA,en_US\"\n\
+         # jinx-languages: \"uk_UA en_US\"\n\
+         A per-buffer choice (modeline, right-click) beats all of these.\n\
+         Canonical codes look like uk_UA (uk-UA works too); a bare uk means\n\
+         the only Ukrainian dictionary available. Words you add to a dictionary\n\
+         go to ~/.config/enchant/<Lang>.dic when that file exists, else to\n\
+         ~/.config/orgpaper/spell/<Lang>.dic — never to a system dictionary.\n\
+         spell_path overrides autodiscovery with explicit .dic files; a bad path\n\
+         is reported as an error, not silently replaced:\n\
+         # spell_path = {{ en_US = \"/path/to/en_US.dic\", uk_UA = \"/path/to/uk_UA.dic\" }}\n\
+         spell_save_languages: \"ask\" prompts after Change languages, \"always\"\n\
+         writes #+SPELL_LANGUAGES to the file, \"never\" keeps the choice buffer-only.\n\n\
          #+begin_src toml\n\
+         {}\
+         {}\
          {}\
          #+end_src\n\n\
          * Agenda\n\
@@ -425,7 +488,9 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
          #+end_src\n\n\
          ",
         cfg.keymap_profile,
+        one("spell_languages", &cfg.spell_languages),
         one("spell_path", &cfg.spell_path),
+        one("spell_save_languages", &cfg.spell_save_languages),
         one("pinned_docs", &cfg.pinned_docs),
         one("recent_files", &cfg.recent_files),
         capture_toml,
@@ -503,6 +568,8 @@ mod tests {
             init_file: dir.join("init.org"),
             index_db: dir.join("index.sqlite"),
             user_dictionary: dir.join("user-dictionary.txt"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
         };
         let mut cfg = AppConfig::default();
         cfg.org_dir = PathBuf::from("/tmp/my-org");
@@ -524,6 +591,8 @@ mod tests {
             init_file: dir.join("init.org"),
             index_db: dir.join("index.sqlite"),
             user_dictionary: dir.join("user-dictionary.txt"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
         };
         let cfg = load_config(&loc).unwrap();
         assert!(loc.init_file.exists());
@@ -545,6 +614,8 @@ mod tests {
             init_file: dir.join("init.org"),
             index_db: dir.join("index.sqlite"),
             user_dictionary: dir.join("user-dictionary.txt"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
         };
         std::fs::write(
             &loc.init_file,

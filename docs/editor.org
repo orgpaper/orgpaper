@@ -179,6 +179,18 @@ definitions do not fold.
 
 Misspellings are underlined from the core tokenizer (exclusions:
 src/example/comment interiors, links, timestamps, clocks,
-=#+KEY:= lines, drawers). Suggestions/add-to-dictionary from the
-editor are not implemented (DEFERRED.org); the modeline shows
-languages + error count only.
+=#+KEY:= lines, drawers, =verbatim= and ~code~ markup).
+A word is correct when any active dictionary accepts it; tokens
+are maximal letter runs in any script, so mixed-script words are
+checked whole. Suggestions and add-to-dictionary live in the
+right-click =Spelling= submenu. The modeline spell button shows
+the buffer's languages (left-click toggles, right-click manages).
+
+Which languages a buffer uses, strongest first: a per-buffer
+choice (Change languages, modeline right-click), then file
+settings — =#+SPELL_LANGUAGES:=, =jinx-languages=,
+=ispell-local-dictionary= (Local Variables), =#+LANGUAGE:= —
+then =spell_languages= from init.org. Saving a file re-resolves
+its buffer from the saved header. Words added to a dictionary go
+to the Enchant personal file when it exists, else Org Paper's
+own per-language file; system dictionaries are never modified.

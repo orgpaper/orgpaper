@@ -130,7 +130,9 @@ impl OrgService {
         let spell = SpellService::load(
             &platform.hunspell_dirs(),
             &config.spell_path,
-            &locations.user_dictionary,
+            &locations.enchant_dir,
+            &locations.spell_personal_dir,
+            Some(&locations.user_dictionary),
         );
         Ok(OrgService {
             config: RwLock::new(config),
@@ -162,6 +164,17 @@ impl OrgService {
     /// config so callers can re-apply theme/core settings.
     pub fn reload_config(&self) -> Result<AppConfig, String> {
         let cfg = load_config(&self.locations)?;
+        // Dictionaries are reclained under the new spell_path /
+        // personal locations (load diagnostics ride along and are
+        // echoed by the caller).
+        let spell = SpellService::load(
+            &self.platform.hunspell_dirs(),
+            &cfg.spell_path,
+            &self.locations.enchant_dir,
+            &self.locations.spell_personal_dir,
+            Some(&self.locations.user_dictionary),
+        );
+        *self.spell.lock().unwrap_or_else(|p| p.into_inner()) = spell;
         *self.config.write().unwrap_or_else(|p| p.into_inner()) = cfg.clone();
         Ok(cfg)
     }
@@ -1105,50 +1118,97 @@ impl OrgService {
 
     // -- spellcheck -------------------------------------------------------------
 
-    pub fn spellcheck_text(&self, text: &str) -> Vec<orgpaper_core::spell::Misspelling> {
+    pub fn spellcheck_text(
+        &self,
+        text: &str,
+        langs: &[orgpaper_core::spell::LanguageId],
+    ) -> Vec<orgpaper_core::spell::Misspelling> {
         match self.spell.lock() {
-            Ok(guard) => orgpaper_core::spell::spellcheck_text(
-                text,
-                &self.config().core,
-                &Default::default(),
-                &*guard,
-            ),
+            Ok(guard) => {
+                orgpaper_core::spell::spellcheck_text(text, &self.config().core, langs, &*guard)
+            }
             Err(_) => Vec::new(),
         }
     }
 
     /// Like [`Self::spellcheck_text`] but over an already-parsed
     /// document, so callers that just parsed `text` (decorations)
-    /// do not pay for a second full parse.
+    /// do not pay for a second full parse. `langs` are the buffer's
+    /// concrete active dictionary ids (see [`Self::spell_resolve`]).
     pub fn spellcheck_document(
         &self,
         text: &str,
         doc: &orgcst::Document,
+        langs: &[orgpaper_core::spell::LanguageId],
     ) -> Vec<orgpaper_core::spell::Misspelling> {
         match self.spell.lock() {
-            Ok(guard) => {
-                orgpaper_core::spell::spellcheck_document(text, doc, &Default::default(), &*guard)
-            }
+            Ok(guard) => orgpaper_core::spell::spellcheck_document(text, doc, langs, &*guard),
             Err(_) => Vec::new(),
         }
     }
 
-    pub fn spell_suggest(&self, word: &str, lang: &str) -> Vec<String> {
+    /// Union of suggestions across `langs` (deduped, ranked
+    /// round-robin, capped at seven by the engine).
+    pub fn spell_suggest(
+        &self,
+        word: &str,
+        langs: &[orgpaper_core::spell::LanguageId],
+    ) -> Vec<String> {
         match self.spell.lock() {
-            Ok(c) => c.suggest(word, lang),
+            Ok(c) => c.suggest(word, langs),
             Err(_) => Vec::new(),
         }
     }
 
-    pub fn spell_add_word(&self, word: &str) -> Result<(), String> {
+    /// Add `word` to the personal dictionary for exactly `lang`.
+    /// Returns false when the word was already known there.
+    pub fn spell_add_word(
+        &self,
+        word: &str,
+        lang: &orgpaper_core::spell::LanguageId,
+    ) -> Result<bool, String> {
         let mut c = self.spell.lock().map_err(|_| "lock poisoned")?;
-        c.learn_word(word);
-        Ok(())
+        c.add_word(word, lang)
     }
 
-    pub fn spell_languages(&self) -> Vec<String> {
+    /// Concrete dictionary ids that exist (system + personal-only).
+    pub fn spell_available_languages(&self) -> Vec<orgpaper_core::spell::LanguageId> {
         match self.spell.lock() {
-            Ok(c) => c.languages(),
+            Ok(c) => c.available_languages(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Resolve requested codes for one buffer against what exists.
+    pub fn spell_resolve(
+        &self,
+        requested: &[orgpaper_core::spell::LanguageId],
+        source: orgpaper_core::spell::LanguageSource,
+    ) -> orgpaper_core::spell::ResolvedLanguages {
+        match self.spell.lock() {
+            Ok(c) => c.resolve(requested, source),
+            Err(_) => orgpaper_core::spell::ResolvedLanguages {
+                requested: requested.to_vec(),
+                active: Vec::new(),
+                missing: requested.to_vec(),
+                ambiguous: Vec::new(),
+                source,
+            },
+        }
+    }
+
+    pub fn spell_source_annotation(&self, id: &orgpaper_core::spell::LanguageId) -> String {
+        match self.spell.lock() {
+            Ok(c) => c.source_annotation(id),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Discovery/load problems (bad explicit `spell_path` entries
+    /// and friends), for the echo area and the modeline menu.
+    pub fn spell_diagnostics(&self) -> Vec<crate::spell::DictionaryDiagnostic> {
+        match self.spell.lock() {
+            Ok(c) => c.diagnostics(),
             Err(_) => Vec::new(),
         }
     }
@@ -1314,6 +1374,8 @@ mod tests {
             init_file: cfg_base.join("init.org"),
             index_db: cfg_base.join("index.sqlite"),
             user_dictionary: cfg_base.join("user-dictionary.txt"),
+            spell_personal_dir: cfg_base.join("spell"),
+            enchant_dir: cfg_base.join("enchant"),
         };
         crate::config::save_init_org(&loc, &cfg).unwrap();
         OrgService::new(loc).unwrap()
@@ -1477,6 +1539,8 @@ mod tests {
             init_file: cfg_base.join("init.org"),
             index_db: cfg_base.join("index.sqlite"),
             user_dictionary: cfg_base.join("user-dictionary.txt"),
+            spell_personal_dir: cfg_base.join("spell"),
+            enchant_dir: cfg_base.join("enchant"),
         };
         crate::config::save_init_org(&loc, &cfg).unwrap();
         let svc = OrgService::new(loc).unwrap();

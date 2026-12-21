@@ -36,16 +36,21 @@ Hunspell dictionaries are detected automatically in common system locations:
 
 - =/usr/share/hunspell=
 - =/usr/share/myspell/dicts=
-- Homebrew locations on macOS
+- XDG data dirs and the NixOS system profile (Linux)
+- Homebrew, MacPorts and XDG locations (macOS)
 
-A custom dictionary location can be set through =spell_path= in the configuration.
+Default spellcheck languages are =spell_languages= in the
+configuration (e.g. =["uk_UA", "en_US"]=); a file can override them
+with =#+SPELL_LANGUAGES:= / =#+LANGUAGE:= or Emacs Local Variables
+(=ispell-local-dictionary=, =jinx-languages=). A custom dictionary
+can be set through =spell_path= in the configuration.
 
 ** Configuration and data
 
 - Configuration: =config_dir/orgpaper/init.org=
 - Org directory: =~/org= by default (=org_dir=)
 - SQLite index: =data_dir/orgpaper/index.sqlite=
-- Personal spell dictionary: =user-dictionary.txt= next to the configuration.
+- Personal spell dictionaries: per-language files in =config_dir/enchant/= (Enchant-compatible, read and written when present) and =config_dir/orgpaper/spell/=; the legacy =user-dictionary.txt= next to the configuration still counts for every language.
 
 * Packaging
 

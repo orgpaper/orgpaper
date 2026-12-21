@@ -20,6 +20,8 @@ use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::Date;
 use orgpaper_core::link::SearchOption;
 use orgpaper_core::model::{Priority, TimestampData};
+use orgpaper_core::spell::{LanguageId, LanguageSource, ResolvedLanguages, resolve_requested};
+use orgpaper_service::SpellSaveLanguages;
 use orgpaper_service::service::{AgendaHit, FileEntry, ServiceEvent};
 use orgpaper_service::{OrgService, ThemeChoice};
 
@@ -273,7 +275,7 @@ const MONTH_NAMES: [&str; 12] = [
     "December",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorMenuAction {
     Wrap(&'static str),
     InsertHeading,
@@ -314,6 +316,19 @@ pub enum EditorMenuAction {
     Cut,
     Copy,
     Paste,
+    /// Replace the misspelling at the caret with this correction.
+    SpellReplace(String),
+    /// Add the misspelling at the caret to `lang`'s personal set.
+    SpellAddWord(LanguageId),
+    /// Open the spell-language chooser for the current buffer.
+    SpellManageDictionaries,
+    /// Spell submenu / modeline: toggle spellcheck for the buffer
+    /// (or open the chooser when no dictionary is available).
+    SpellToggle,
+    /// Modeline menu: Change languages…
+    SpellChangeLanguages,
+    /// Modeline menu: open init.org.
+    SpellOpenSettings,
 }
 
 /// One row of the editor context menu. `ClipRow` renders as three
@@ -334,6 +349,24 @@ enum EditorMenuItem {
         label: String,
         items: Vec<(String, EditorMenuAction)>,
     },
+}
+
+/// Per-buffer spellcheck state. Windows only render the active
+/// buffer's state; the dictionary cache on the service is shared,
+/// but nothing about the active languages is.
+#[derive(Debug, Clone)]
+pub struct BufferSpellState {
+    pub enabled: bool,
+    /// Languages chosen via Change languages for this buffer only;
+    /// `None` means follow file settings / user defaults.
+    pub override_languages: Option<Vec<LanguageId>>,
+    pub resolved: ResolvedLanguages,
+}
+
+impl BufferSpellState {
+    pub fn available(&self) -> bool {
+        !self.resolved.active.is_empty()
+    }
 }
 
 /// Files context-menu actions (also executed from the popup menu).
@@ -697,12 +730,13 @@ impl Render for ContextPopupView {
                             ),
                     );
                     for (slabel, sact) in sub_items {
+                        let sact2 = sact.clone();
                         root = root.child(row(
                             slabel,
                             true,
                             ws.clone(),
                             std::sync::Arc::new(move |w, win, c| {
-                                w.exec_editor_menu_action(sact, win, c)
+                                w.exec_editor_menu_action(sact2.clone(), win, c)
                             }),
                         ));
                     }
@@ -726,12 +760,13 @@ impl Render for ContextPopupView {
                                     |label: &'static str,
                                      enabled: bool,
                                      action: EditorMenuAction| {
+                                        let action2 = action.clone();
                                         row(
                                             label.to_string(),
                                             enabled,
                                             ws.clone(),
                                             std::sync::Arc::new(move |w, win, c| {
-                                                w.exec_editor_menu_action(action, win, c)
+                                                w.exec_editor_menu_action(action2.clone(), win, c)
                                             }),
                                         )
                                     };
@@ -741,12 +776,13 @@ impl Render for ContextPopupView {
                                     .child(seg("Paste", paste, EditorMenuAction::Paste));
                             }
                             EditorMenuItem::Action { label, action } => {
+                                let action2 = action.clone();
                                 root = root.child(row(
                                     label,
                                     true,
                                     ws.clone(),
                                     std::sync::Arc::new(move |w, win, c| {
-                                        w.exec_editor_menu_action(action, win, c)
+                                        w.exec_editor_menu_action(action2.clone(), win, c)
                                     }),
                                 ));
                             }
@@ -1293,7 +1329,14 @@ pub struct WorkspaceView {
     source_mode: bool,
     minibuffer: Entity<MinibufferView>,
     keymap: Keymap,
+    /// Per-buffer spellcheck state by buffer id.
+    spell_states: HashMap<usize, BufferSpellState>,
+    /// The open context popup is the modeline spell menu (its
+    /// items are not rebuilt from the editor context on refresh).
+    context_popup_custom: bool,
     status: Option<String>,
+    /// Echo rendering tone: errors in `t.error`, plain notes muted.
+    status_error: bool,
     /// Generation counter for the status toast auto-dismiss timer.
     status_gen: u64,
     status_since: Option<Instant>,
@@ -1507,7 +1550,10 @@ impl WorkspaceView {
             source_mode: false,
             minibuffer,
             keymap: make_keymap(&service),
+            spell_states: HashMap::new(),
+            context_popup_custom: false,
             status: None,
+            status_error: false,
             status_gen: 0,
             status_since: None,
             search_active: false,
@@ -1580,6 +1626,7 @@ impl WorkspaceView {
         ws.apply_line_numbers(cx);
         ws.rebuild_sidebar_rows();
         ws.refresh_stats();
+        ws.echo_spell_diagnostics(cx);
         // Service event bridge: poll the watcher on a timer.
         let svc = service.clone();
         cx.spawn(
@@ -1968,6 +2015,17 @@ impl WorkspaceView {
     }
 
     fn set_status(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_status_tone(msg, false, cx);
+    }
+
+    /// Echo-area message in the error tone (dictionary problems,
+    /// failed saves of language choices).
+    fn set_status_error(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_status_tone(msg, true, cx);
+    }
+
+    fn set_status_tone(&mut self, msg: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+        self.status_error = error;
         self.status = Some(msg.into());
         self.status_gen += 1;
         let generation = self.status_gen;
@@ -2011,15 +2069,467 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    // -- spellcheck state ----------------------------------------------------
+
+    fn build_spell_state(
+        &self,
+        settings: &orgpaper_core::spell::FileLanguageSettings,
+        override_languages: Option<Vec<LanguageId>>,
+        enabled: bool,
+    ) -> BufferSpellState {
+        let user_defaults = self.service.config().spell_languages.clone();
+        let (requested, source) =
+            resolve_requested(override_languages.as_deref(), settings, &user_defaults);
+        let resolved = self.service.spell_resolve(&requested, source);
+        BufferSpellState {
+            enabled,
+            override_languages,
+            resolved,
+        }
+    }
+
+    fn spell_editor_for_buffer(
+        &self,
+        bid: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorView>> {
+        self.all_editor_entities()
+            .into_iter()
+            .find(|e| e.read(cx).buffer.id == bid)
+    }
+
+    fn sync_spell_to_editors(&self, bid: usize, cx: &mut Context<Self>, st: &BufferSpellState) {
+        for ed in self.all_editor_entities() {
+            if ed.read(cx).buffer.id == bid {
+                let langs = st.resolved.active.clone();
+                let enabled = st.enabled;
+                ed.update(cx, |e, _| e.set_spell(enabled, langs));
+            }
+        }
+    }
+
+    /// State for `ed`'s buffer, resolved on first use and pushed
+    /// into the editor. Called all over (render included) — cheap
+    /// once the entry exists.
+    fn ensure_spell_state(
+        &mut self,
+        ed: &Entity<EditorView>,
+        cx: &mut Context<Self>,
+    ) -> BufferSpellState {
+        let bid = ed.read(cx).buffer.id;
+        if let Some(st) = self.spell_states.get(&bid).cloned() {
+            let langs = st.resolved.active.clone();
+            ed.update(cx, |e, _| e.set_spell(st.enabled, langs));
+            return st;
+        }
+        let settings = ed.update(cx, |e, _| e.spell_file_settings());
+        let st = self.build_spell_state(&settings, None, true);
+        self.spell_states.insert(bid, st.clone());
+        let langs = st.resolved.active.clone();
+        ed.update(cx, |e, _| e.set_spell(st.enabled, langs));
+        st
+    }
+
+    /// Re-resolve one editor's buffer from its current text
+    /// (open/save/revert/init-reload). The per-buffer override and
+    /// the enabled flag survive, unless `drop_override_if_file`
+    /// and the file now carries its own settings.
+    fn refresh_spell_state(
+        &mut self,
+        ed: &Entity<EditorView>,
+        cx: &mut Context<Self>,
+        drop_override_if_file: bool,
+    ) {
+        let bid = ed.read(cx).buffer.id;
+        let prev = self.spell_states.get(&bid).cloned();
+        let settings = ed.update(cx, |e, _| e.spell_file_settings());
+        let mut override_languages = prev.as_ref().and_then(|s| s.override_languages.clone());
+        if drop_override_if_file && settings.effective().is_some() {
+            override_languages = None;
+        }
+        let enabled = prev.map(|s| s.enabled).unwrap_or(true);
+        let st = self.build_spell_state(&settings, override_languages, enabled);
+        self.spell_states.insert(bid, st.clone());
+        self.sync_spell_to_editors(bid, cx, &st);
+    }
+
+    fn refresh_spell_for_buffer(
+        &mut self,
+        bid: usize,
+        cx: &mut Context<Self>,
+        drop_override_if_file: bool,
+    ) {
+        if let Some(ed) = self.spell_editor_for_buffer(bid, cx) {
+            self.refresh_spell_state(&ed, cx, drop_override_if_file);
+        }
+    }
+
+    /// Re-resolve every known buffer (init.org changed the user
+    /// defaults / dictionaries).
+    fn refresh_all_spell_states(&mut self, cx: &mut Context<Self>) {
+        let mut seen: HashSet<usize> = HashSet::new();
+        for ed in self.all_editor_entities() {
+            let bid = ed.read(cx).buffer.id;
+            if seen.insert(bid) {
+                if self.spell_states.contains_key(&bid) {
+                    self.refresh_spell_state(&ed, cx, false);
+                } else {
+                    self.ensure_spell_state(&ed, cx);
+                }
+            }
+        }
+    }
+
+    /// Per-frame cheap sync: ensure a state per buffer and push it
+    /// to every pane showing that buffer.
+    fn sync_all_spell_states(&mut self, cx: &mut Context<Self>) {
+        for ed in self.all_editor_entities() {
+            self.ensure_spell_state(&ed, cx);
+        }
+    }
+
+    /// Echo dictionary problems (bad explicit `spell_path`, load
+    /// failures) in the error tone. No-op when all is well.
+    fn echo_spell_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let errs: Vec<String> = self
+            .service
+            .spell_diagnostics()
+            .into_iter()
+            .filter(|d| d.error)
+            .map(|d| d.message)
+            .collect();
+        if !errs.is_empty() {
+            self.set_status_error(errs.join("; "), cx);
+        }
+    }
+
+    fn toggle_spellcheck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ed = self.focused_editor();
+        let st = self.ensure_spell_state(&ed, cx);
+        if !st.available() {
+            self.open_change_languages(&ed, window, cx);
+            return;
+        }
+        let bid = ed.read(cx).buffer.id;
+        let mut st = st;
+        st.enabled = !st.enabled;
+        self.spell_states.insert(bid, st.clone());
+        self.sync_spell_to_editors(bid, cx, &st);
+        cx.notify();
+    }
+
+    /// Every available language plus informational rows for the
+    /// currently requested-but-missing ones. Which rows are
+    /// visible is the minibuffer's business: it hides languages
+    /// already written as complete segments, so an emptied line
+    /// shows everything.
+    fn spell_candidate_rows(&self, st: &BufferSpellState) -> Vec<Candidate> {
+        let mut rows = Vec::new();
+        for id in self.service.spell_available_languages() {
+            let ann = self.service.spell_source_annotation(&id);
+            rows.push(Candidate::new(
+                id.to_string(),
+                ann,
+                Payload::SpellLanguage(id),
+            ));
+        }
+        for id in &st.resolved.missing {
+            rows.push(Candidate::new(
+                id.to_string(),
+                "no dictionary found",
+                Payload::SpellUnavailable(id.clone()),
+            ));
+        }
+        for id in &st.resolved.ambiguous {
+            rows.push(Candidate::new(
+                id.to_string(),
+                "multiple dictionaries — pick one above",
+                Payload::SpellUnavailable(id.clone()),
+            ));
+        }
+        rows
+    }
+
+    /// Open the Jinx-style multi-select for `ed`'s buffer. The
+    /// input starts with the currently requested codes.
+    fn open_change_languages(
+        &mut self,
+        ed: &Entity<EditorView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let st = self.ensure_spell_state(ed, cx);
+        let bid = ed.read(cx).buffer.id;
+        let chosen = st.resolved.requested.clone();
+        let mut input = chosen
+            .iter()
+            .map(|l| l.as_str().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !input.is_empty() {
+            input.push_str(", ");
+        }
+        let cands = self.spell_candidate_rows(&st);
+        self.minibuffer.update(cx, |mb, mcx| {
+            mb.open_with_input(
+                MiniMode::SpellLanguages,
+                "Languages: ",
+                input,
+                cands,
+                false,
+                window,
+                mcx,
+            );
+            mb.state.spell_chosen = chosen;
+            mb.state.spell_buffer_id = Some(bid);
+        });
+    }
+
+    /// RET in the language chooser: confirm the whole line.
+    /// The input is a comma-separated list (`en_US, uk_UA`); every
+    /// segment must resolve to an available dictionary. A trailing
+    /// partial segment is completed from the highlighted candidate
+    /// (Tab does the same without applying). An empty line clears
+    /// the buffer's languages. On any invalid segment: red echo,
+    /// minibuffer stays open, nothing is applied.
+    fn spell_languages_apply_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (input, bid, selected) = {
+            let mb = self.minibuffer.read(cx);
+            (
+                mb.state.input.clone(),
+                mb.state.spell_buffer_id,
+                mb.state.selected_candidate().map(|c| c.payload.clone()),
+            )
+        };
+        let Some(bid) = bid else {
+            self.close_minibuffer(window, cx);
+            self.set_status_error("Buffer gone", cx);
+            return;
+        };
+        let mut segments: Vec<String> = input.split(',').map(|s| s.trim().to_string()).collect();
+        while segments.last().map(|s| s.is_empty()).unwrap_or(false) {
+            segments.pop();
+        }
+        let last_idx = segments.len().saturating_sub(1);
+        let mut chosen: Vec<LanguageId> = Vec::new();
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.is_empty() {
+                continue;
+            }
+            let push = |chosen: &mut Vec<LanguageId>, id: LanguageId| {
+                if !chosen.contains(&id) {
+                    chosen.push(id);
+                }
+            };
+            let highlight_language = || match &selected {
+                Some(Payload::SpellLanguage(id)) => Some(id.clone()),
+                _ => None,
+            };
+            match LanguageId::parse(seg) {
+                Some(id) => {
+                    let resolved = self
+                        .service
+                        .spell_resolve(&[id.clone()], LanguageSource::UserDefaults);
+                    if !resolved.active.is_empty() {
+                        push(&mut chosen, id);
+                        continue;
+                    }
+                    if idx == last_idx
+                        && let Some(cid) = highlight_language()
+                    {
+                        push(&mut chosen, cid);
+                        continue;
+                    }
+                    let why = if resolved.ambiguous.is_empty() {
+                        format!("{id}: no dictionary found. See init.org spell_path.")
+                    } else {
+                        format!("{id}: multiple dictionaries — pick one from the list")
+                    };
+                    self.set_status_error(why, cx);
+                    return;
+                }
+                None => {
+                    if idx == last_idx
+                        && let Some(cid) = highlight_language()
+                    {
+                        push(&mut chosen, cid);
+                        continue;
+                    }
+                    self.set_status_error(format!("{seg} is not a language code (try uk_UA)"), cx);
+                    return;
+                }
+            }
+        }
+        self.apply_spell_languages(bid, chosen, window, cx);
+    }
+
+    /// Apply a finished language choice: set the buffer override,
+    /// then (per `spell_save_languages`) ask / always / never
+    /// write it to the file.
+    fn apply_spell_languages(
+        &mut self,
+        bid: usize,
+        chosen: Vec<LanguageId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_minibuffer(window, cx);
+        let Some(ed) = self.spell_editor_for_buffer(bid, cx) else {
+            self.set_status_error("Buffer gone", cx);
+            return;
+        };
+        let enabled = self
+            .spell_states
+            .get(&bid)
+            .map(|s| s.enabled)
+            .unwrap_or(true);
+        let settings = ed.update(cx, |e, _| e.spell_file_settings());
+        let st = self.build_spell_state(&settings, Some(chosen.clone()), enabled);
+        self.spell_states.insert(bid, st.clone());
+        self.sync_spell_to_editors(bid, cx, &st);
+        let save_mode = self.service.config().spell_save_languages;
+        match save_mode {
+            SpellSaveLanguages::Always => {
+                self.save_spell_languages_to_file(bid, &chosen, cx);
+            }
+            SpellSaveLanguages::Ask => {
+                let cands = vec![
+                    Candidate::new("This buffer only", "", Payload::SpellBufferOnly),
+                    Candidate::new("Save to file", "", Payload::SpellSaveToFile),
+                ];
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.open(
+                        MiniMode::SpellLanguagesSave,
+                        "Save languages to this file? ",
+                        cands,
+                        window,
+                        mcx,
+                    );
+                    mb.state.spell_chosen = chosen;
+                    mb.state.spell_buffer_id = Some(bid);
+                });
+            }
+            SpellSaveLanguages::Never => {
+                self.set_status("Spell languages set for this buffer", cx);
+            }
+        }
+    }
+
+    fn save_spell_languages_to_file(
+        &mut self,
+        bid: usize,
+        langs: &[LanguageId],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ed) = self.spell_editor_for_buffer(bid, cx) else {
+            self.set_status_error("Buffer gone", cx);
+            return;
+        };
+        if ed.read(cx).buffer.path.is_none() {
+            self.set_status_error(
+                "Save to file needs a file-backed buffer — languages apply to this buffer only",
+                cx,
+            );
+            return;
+        }
+        match ed.update(cx, |e, ecx| e.set_spell_languages_directive(langs, ecx)) {
+            Ok(()) => {
+                self.refresh_spell_for_buffer(bid, cx, true);
+                self.set_status("Languages written to the file header", cx);
+            }
+            Err(e) => self.set_status_error(e, cx),
+        }
+    }
+
+    /// Right-click menu for the modeline spell button. Built from
+    /// the same item model as the editor menu, so the native
+    /// macOS popup and the GPUI popup share it.
+    fn open_modeline_spell_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        parent_bounds: gpui::Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let ed = self.focused_editor();
+        let st = self.ensure_spell_state(&ed, cx);
+        let act =
+            |label: String, action: EditorMenuAction| EditorMenuItem::Action { label, action };
+        let mut items: Vec<EditorMenuItem> = Vec::new();
+        if st.available() {
+            items.push(act(
+                if st.enabled {
+                    "Turn spellcheck off".into()
+                } else {
+                    "Turn spellcheck on".into()
+                },
+                EditorMenuAction::SpellToggle,
+            ));
+        } else {
+            items.push(act(
+                "Spellcheck unavailable — choose languages…".into(),
+                EditorMenuAction::SpellChangeLanguages,
+            ));
+        }
+        items.push(EditorMenuItem::Separator);
+        items.push(act(
+            "Change languages…".into(),
+            EditorMenuAction::SpellChangeLanguages,
+        ));
+        for m in &st.resolved.missing {
+            items.push(act(
+                format!("{m} — no dictionary found"),
+                EditorMenuAction::SpellChangeLanguages,
+            ));
+        }
+        for a in &st.resolved.ambiguous {
+            items.push(act(
+                format!("{a} — multiple dictionaries, pick one above"),
+                EditorMenuAction::SpellChangeLanguages,
+            ));
+        }
+        items.push(EditorMenuItem::Separator);
+        items.push(act(
+            "Open settings (init.org)".into(),
+            EditorMenuAction::SpellOpenSettings,
+        ));
+        let mut actions: Vec<NativeAction> = Vec::new();
+        let entries = Self::editor_items_to_native(&items, &[], &mut actions);
+        if self.spawn_native_menu(entries, actions, cx) {
+            return;
+        }
+        self.context_popup_custom = true;
+        let bid = ed.read(cx).buffer.id;
+        self.editor_menu_ctx = Some((pos, bid));
+        self.try_open_context_popup(PopupModel::Editor(items), pos, parent_bounds, cx);
+        cx.notify();
+    }
+
     fn saved_path_is_init(&self, path: &Path) -> bool {
         canon_or(path.to_path_buf()) == canon_or(self.service.locations().init_file.clone())
     }
 
     /// When the saved buffer is the settings file, reload config and
-    /// re-apply theme/core/pinned live. Other paths are a no-op here.
+    /// re-apply theme/core/pinned live. For any other file, re-resolve
+    /// that buffer's spell languages from its (now saved) header.
     fn after_saved_path(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
         let Some(path) = path else { return };
         if !self.saved_path_is_init(path) {
+            let canon = canon_or(path.to_path_buf());
+            let bid = self
+                .editors
+                .iter()
+                .find(|e| {
+                    e.read(cx)
+                        .buffer
+                        .path
+                        .as_deref()
+                        .map(|p| canon_or(p.to_path_buf()) == canon)
+                        .unwrap_or(false)
+                })
+                .map(|e| e.read(cx).buffer.id);
+            if let Some(bid) = bid {
+                self.refresh_spell_for_buffer(bid, cx, true);
+            }
             return;
         }
         match self.service.reload_config() {
@@ -2051,6 +2561,10 @@ impl WorkspaceView {
                 self.refresh_files();
                 self.refresh_stats();
                 self.set_status("Settings applied", cx);
+                // New defaults/dictionaries apply to every buffer;
+                // bad spell_path entries echo in the error tone.
+                self.refresh_all_spell_states(cx);
+                self.echo_spell_diagnostics(cx);
             }
             Err(e) => self.set_status(format!("Settings error: {e}"), cx),
         }
@@ -4249,6 +4763,7 @@ impl WorkspaceView {
                     ecx.notify();
                 });
                 self.sync_buffer_text(bid, text_clone, cx);
+                self.refresh_spell_for_buffer(bid, cx, true);
                 self.set_status(format!("Reverted {}", path.display()), cx);
             }
             Err(e) => self.set_status(e, cx),
@@ -4370,6 +4885,29 @@ impl WorkspaceView {
                 "c".to_string()
             };
             self.dispatch_confirm_answer(&answer, window, cx);
+            return;
+        }
+        if mode == MiniMode::SpellLanguages {
+            // RET confirms the whole comma-separated line.
+            self.spell_languages_apply_from_input(window, cx);
+            return;
+        }
+        if mode == MiniMode::SpellLanguagesSave {
+            let (chosen, bid, payload) = {
+                let mb = self.minibuffer.read(cx);
+                (
+                    mb.state.spell_chosen.clone(),
+                    mb.state.spell_buffer_id,
+                    mb.state.accept(),
+                )
+            };
+            self.close_minibuffer(window, cx);
+            match (payload, bid) {
+                (Some(Payload::SpellSaveToFile), Some(bid)) => {
+                    self.save_spell_languages_to_file(bid, &chosen, cx)
+                }
+                _ => self.set_status("Spell languages set for this buffer", cx),
+            }
             return;
         }
         if mode == MiniMode::TextPrompt {
@@ -4640,6 +5178,16 @@ impl WorkspaceView {
                 self.focus_editor_view(window, cx);
             }
             Some(Payload::TextInput) => {
+                self.close_minibuffer(window, cx);
+            }
+            Some(
+                Payload::SpellLanguage(_)
+                | Payload::SpellUnavailable(_)
+                | Payload::SpellBufferOnly
+                | Payload::SpellSaveToFile,
+            ) => {
+                // Handled by the SpellLanguages modes above; reaching
+                // here means a stale minibuffer — just close it.
                 self.close_minibuffer(window, cx);
             }
             None => {
@@ -5359,6 +5907,7 @@ impl WorkspaceView {
                 self.win_focus = w;
             }
         }
+        self.context_popup_custom = false;
         self.editor_menu_ctx = Some((pos, buffer_id));
         if self.try_native_editor_menu(shift, cx) {
             cx.notify();
@@ -5399,7 +5948,7 @@ impl WorkspaceView {
                 }
                 EditorMenuItem::Action { label, action } => {
                     let tag = actions.len() as i32;
-                    actions.push(NativeAction::Editor(*action));
+                    actions.push(NativeAction::Editor(action.clone()));
                     out.push(NativeMenuEntry::new(label.clone(), tag));
                     if let Some(EditorMenuItem::Action {
                         label: al,
@@ -5408,7 +5957,7 @@ impl WorkspaceView {
                     {
                         if al != label || aa != action {
                             let atag = actions.len() as i32;
-                            actions.push(NativeAction::Editor(*aa));
+                            actions.push(NativeAction::Editor(aa.clone()));
                             let mut ae = NativeMenuEntry::new(al.clone(), atag);
                             ae.alternate = true;
                             out.push(ae);
@@ -5419,7 +5968,7 @@ impl WorkspaceView {
                     let mut children = Vec::new();
                     for (l, a) in items {
                         let tag = actions.len() as i32;
-                        actions.push(NativeAction::Editor(*a));
+                        actions.push(NativeAction::Editor(a.clone()));
                         children.push(NativeMenuEntry::new(l.clone(), tag));
                     }
                     let mut e = NativeMenuEntry::new(label.clone(), -1);
@@ -5434,6 +5983,12 @@ impl WorkspaceView {
     /// Try the native OS menu for the editor context menu.
     /// True when handled (shown, chosen, or dismissed natively).
     fn try_native_editor_menu(&mut self, shift: bool, cx: &mut Context<Self>) -> bool {
+        // Building the item lists is the expensive part (spell
+        // suggestions live inside); don't build cur+alt just to
+        // discover the platform has no native popup.
+        if !self.service.native_menu_supported() {
+            return false;
+        }
         let cur = self.build_editor_menu_items(shift, cx);
         let alt = self.build_editor_menu_items(!shift, cx);
         let mut actions: Vec<NativeAction> = Vec::new();
@@ -5570,6 +6125,9 @@ impl WorkspaceView {
     }
 
     fn try_native_files_menu(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        if !self.service.native_menu_supported() {
+            return false;
+        }
         let (entries, actions) = self.native_files_entries(path);
         self.spawn_native_menu(entries, actions, cx)
     }
@@ -5617,10 +6175,7 @@ impl WorkspaceView {
             let _ = main.update(cx, |view, win, cx| {
                 if let Ok(ent) = view.downcast::<WorkspaceView>() {
                     ent.update(cx, |ws, cx| match &act {
-                        NativeAction::Editor(a) => {
-                            let a = *a;
-                            ws.exec_editor_menu_action(a, win, cx)
-                        }
+                        NativeAction::Editor(a) => ws.exec_editor_menu_action(a.clone(), win, cx),
                         NativeAction::Files(a, p) => ws.exec_files_menu_action(a, p, win, cx),
                     });
                 }
@@ -5743,6 +6298,7 @@ impl WorkspaceView {
         parent_bounds: gpui::Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.context_popup_custom = false;
         self.files_selected = Some(path.clone());
         self.files_menu_ctx = Some((path.clone(), pos));
         self.context_menu = Some((path.clone(), pos));
@@ -5800,6 +6356,9 @@ impl WorkspaceView {
     }
 
     fn refresh_context_popup(&mut self, cx: &mut Context<Self>) {
+        if self.context_popup_custom {
+            return;
+        }
         let Some(ent) = self.context_popup.clone() else {
             return;
         };
@@ -6121,7 +6680,47 @@ impl WorkspaceView {
                 ],
             });
         }
+        // Spelling submenu on a misspelling (plain text and
+        // headings; never inside tables/formulas/selections).
+        if !has_sel && !in_table && !on_formula_line {
+            if let Some(item) = self.spell_submenu_item(cx) {
+                items.push(EditorMenuItem::Separator);
+                items.push(item);
+            }
+        }
         items
+    }
+
+    /// `Spelling ›` submenu items for the misspelling at the
+    /// caret: corrections (union across active dictionaries),
+    /// dictionary management, and per-language add-word.
+    fn spell_submenu_item(&mut self, cx: &mut Context<Self>) -> Option<EditorMenuItem> {
+        let ed = self.focused_editor();
+        let m = ed.update(cx, |e, _| e.misspelling_at_caret())?;
+        let st = self.ensure_spell_state(&ed, cx);
+        if !st.enabled || !st.available() {
+            return None;
+        }
+        let langs = st.resolved.active.clone();
+        let sugg = self.service.spell_suggest(&m.word, &langs);
+        let mut sub: Vec<(String, EditorMenuAction)> = Vec::new();
+        for s in sugg.iter().take(7) {
+            sub.push((s.clone(), EditorMenuAction::SpellReplace(s.clone())));
+        }
+        sub.push((
+            "Manage dictionaries…".into(),
+            EditorMenuAction::SpellManageDictionaries,
+        ));
+        for lang in &langs {
+            sub.push((
+                format!("Add to dictionary ({lang})"),
+                EditorMenuAction::SpellAddWord(lang.clone()),
+            ));
+        }
+        Some(EditorMenuItem::Submenu {
+            label: "Spelling".into(),
+            items: sub,
+        })
     }
 
     fn exec_editor_menu_action(
@@ -6829,6 +7428,45 @@ impl WorkspaceView {
             EditorMenuAction::Cut => ed.update(cx, |e, ecx| e.cut_selection(window, ecx)),
             EditorMenuAction::Copy => ed.update(cx, |e, ecx| e.copy_selection(window, ecx)),
             EditorMenuAction::Paste => ed.update(cx, |e, ecx| e.paste_from_clipboard(window, ecx)),
+            EditorMenuAction::SpellReplace(replacement) => {
+                let replacement = replacement.clone();
+                ed.update(cx, |e, ecx| {
+                    if let Some(m) = e.misspelling_at_caret() {
+                        e.replace_misspelling(&m, &replacement, ecx);
+                    }
+                    ecx.notify();
+                });
+            }
+            EditorMenuAction::SpellAddWord(lang) => {
+                let lang = lang.clone();
+                let word = ed.update(cx, |e, _| e.misspelling_at_caret().map(|m| m.word));
+                match word {
+                    Some(word) => match self.service.spell_add_word(&word, &lang) {
+                        Ok(true) => {
+                            ed.update(cx, |e, ecx| {
+                                e.force_spell_recheck();
+                                ecx.notify();
+                            });
+                            self.set_status(format!("Added {word} to dictionary ({lang})"), cx);
+                        }
+                        Ok(false) => {
+                            self.set_status(format!("{word} is already in dictionary ({lang})"), cx)
+                        }
+                        Err(e) => self.set_status_error(e, cx),
+                    },
+                    None => self.set_status("No misspelling at point", cx),
+                }
+            }
+            EditorMenuAction::SpellManageDictionaries | EditorMenuAction::SpellChangeLanguages => {
+                let ed2 = ed.clone();
+                self.open_change_languages(&ed2, window, cx);
+            }
+            EditorMenuAction::SpellToggle => self.toggle_spellcheck(window, cx),
+            EditorMenuAction::SpellOpenSettings => {
+                let init = self.service.locations().init_file.clone();
+                self.open_file_replace(&init, None, cx);
+                self.focus_editor_view(window, cx);
+            }
         }
         cx.notify();
     }
@@ -6872,6 +7510,7 @@ impl WorkspaceView {
                 }
             }
             let is_file = self.minibuffer.read(cx).state.is_file_mode();
+            let is_spell_lang = self.minibuffer.read(cx).state.mode == MiniMode::SpellLanguages;
             let move_sel = |ws: &mut Self, delta: i32, cx: &mut Context<Self>| {
                 ws.minibuffer.update(cx, |mb, mcx| {
                     if mb.state.is_file_mode() {
@@ -6900,6 +7539,17 @@ impl WorkspaceView {
                 }
                 "down" => {
                     move_sel(self, 1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "tab" if is_spell_lang && !ks.modifiers.control && !ks.modifiers.alt => {
+                    // Complete the segment being typed with the
+                    // highlighted language (RET then applies the
+                    // whole line).
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.spell_complete_selected();
+                        mcx.notify();
+                    });
                     cx.stop_propagation();
                     return;
                 }
@@ -10034,7 +10684,7 @@ impl WorkspaceView {
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_color(t.muted)
+                        .text_color(if self.status_error { t.error } else { t.muted })
                         .child(msg.clone()),
                 )
                 .child(
@@ -10057,6 +10707,7 @@ impl WorkspaceView {
                                         this.update(cx, |ws, cx| {
                                             ws.status_gen += 1;
                                             ws.status = None;
+                                            ws.status_error = false;
                                             ws.status_since = None;
                                             cx.notify();
                                         });
@@ -10394,28 +11045,134 @@ impl WorkspaceView {
             );
         }
         bar = bar.child(div().flex_1());
-        // Spell indicator (display only): icon + enabled dictionaries
-        // + error count or an OK mark.
-        let spell_langs = self.service.spell_languages();
-        let spell_errors = ed.read(cx).spell_error_count();
-        let langs_label = if spell_langs.is_empty() {
-            "—".to_string()
+        // Spell button: check glyph + mono language codes of the
+        // focused buffer. Left-click toggles (or opens the language
+        // chooser when no dictionary is available); right-click
+        // opens its menu. Quiet in all states — unavailable is not
+        // an error and gets no red, no slash, no exclamation.
+        let spell_st = self.ensure_spell_state(&ed, cx);
+        let spell_errors = if spell_st.enabled {
+            ed.read(cx).spell_error_count()
         } else {
-            spell_langs
-                .iter()
-                .map(|l| l.to_uppercase())
-                .collect::<Vec<_>>()
-                .join("+")
+            0
         };
-        let spell_tip = format!(
-            "Spellcheck: {}{}",
-            langs_label,
-            if spell_errors > 0 {
-                format!(" ({spell_errors} errors)")
-            } else {
-                String::new()
+        let spell_available = spell_st.available();
+        let spell_on = spell_st.enabled && spell_available;
+        let display_langs: Vec<LanguageId> = if spell_available {
+            spell_st.resolved.active.clone()
+        } else {
+            spell_st.resolved.requested.clone()
+        };
+        let mut langs_label = display_langs
+            .iter()
+            .take(2)
+            .map(|l| l.as_str().to_string())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let spell_extra = display_langs.len().saturating_sub(2);
+        if spell_extra > 0 {
+            langs_label.push_str(&format!(" · +{spell_extra}"));
+        }
+        let spell_tip = if !spell_available {
+            let mut lines = vec!["Spell checking unavailable".to_string()];
+            if spell_st.resolved.requested.is_empty()
+                && spell_st.resolved.missing.is_empty()
+                && spell_st.resolved.ambiguous.is_empty()
+            {
+                lines.push("No dictionaries configured.".to_string());
             }
-        );
+            for m in &spell_st.resolved.missing {
+                lines.push(format!("{m} — no dictionary found"));
+            }
+            for a in &spell_st.resolved.ambiguous {
+                lines.push(format!("{a} — multiple dictionaries, pick one above"));
+            }
+            lines.push("Right-click to configure.".to_string());
+            lines.join("\n")
+        } else {
+            let mut lines = vec![if spell_st.enabled {
+                "Spellcheck on".to_string()
+            } else {
+                "Spellcheck off".to_string()
+            }];
+            let requested = if spell_st.resolved.requested.is_empty() {
+                "none configured".to_string()
+            } else {
+                spell_st
+                    .resolved
+                    .requested
+                    .iter()
+                    .map(|l| l.as_str().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            lines.push(format!(
+                "Languages: {requested} · {}",
+                spell_st.resolved.source.label()
+            ));
+            for m in &spell_st.resolved.missing {
+                lines.push(format!("{m} — no dictionary found"));
+            }
+            for a in &spell_st.resolved.ambiguous {
+                lines.push(format!("{a} — multiple dictionaries, pick one above"));
+            }
+            if spell_errors == 1 {
+                lines.push("1 misspelling".to_string());
+            } else if spell_errors > 1 {
+                lines.push(format!("{spell_errors} misspellings"));
+            }
+            lines.push(if spell_st.enabled {
+                "Left-click to turn off · right-click for options".to_string()
+            } else {
+                "Left-click to turn on · right-click for options".to_string()
+            });
+            lines.join("\n")
+        };
+        let spell_color = if spell_on { t.muted } else { t.faint };
+        let this_spell = this.clone();
+        let this_spell_r = this.clone();
+        let spell_btn = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(space(2.0)))
+            .px(px(space(2.0)))
+            .py(px(2.0))
+            .rounded_sm()
+            .cursor_pointer()
+            .id("spell-btn")
+            .tooltip(tip(&spell_tip, t))
+            .hover(|s| s.bg(t.chip_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                    this_spell.update(cx, |ws, cx| ws.toggle_spellcheck(window, cx));
+                    cx.stop_propagation();
+                },
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                    let pos = ev.position;
+                    let bounds = window.bounds();
+                    this_spell_r.update(cx, |ws, cx| ws.open_modeline_spell_menu(pos, bounds, cx));
+                    cx.stop_propagation();
+                },
+            )
+            .child(spell_icon(spell_color))
+            .child(if spell_available {
+                div()
+                    .font_family(crate::theme::MONO_FONT)
+                    .text_color(spell_color)
+                    .child(langs_label)
+            } else {
+                div().text_color(spell_color).child("Spell")
+            })
+            .child(if spell_on && spell_errors > 0 {
+                div().text_color(t.error).child(format!("· {spell_errors}"))
+            } else {
+                div()
+            });
         bar = bar
             .child(if clock_running {
                 div().text_color(t.accent).child("clock")
@@ -10472,25 +11229,7 @@ impl WorkspaceView {
                             .child(div().w(px(1.0)).h(px(10.0)).bg(t.faint)),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(space(1.5)))
-                    .id("spell-indicator")
-                    .tooltip(tip(&spell_tip, t))
-                    .child(div().text_color(t.muted).child(langs_label))
-                    .child(if spell_errors > 0 {
-                        div()
-                            .text_color(t.error)
-                            .text_size(px(12.0))
-                            .child(format!("!{spell_errors}"))
-                    } else {
-                        div().text_color(t.todo_done).text_size(px(12.0)).child("✓")
-                    }),
-            )
+            .child(spell_btn)
             .child(
                 div()
                     .flex()
@@ -10547,6 +11286,7 @@ impl WorkspaceView {
 
     fn render_panes(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         self.ensure_pane_editors(cx);
+        self.sync_all_spell_states(cx);
         self.apply_line_numbers(cx);
         let tree = self.win_tree.clone();
         self.render_win_node(&tree, cx)
@@ -10681,8 +11421,9 @@ impl WorkspaceView {
                 .on_mouse_down(
                     MouseButton::Left,
                     move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                        let a = action.clone();
                         ws.update(cx, |ws, cx| {
-                            ws.exec_editor_menu_action(action, window, cx);
+                            ws.exec_editor_menu_action(a, window, cx);
                         });
                         cx.stop_propagation();
                     },
@@ -10785,8 +11526,9 @@ impl WorkspaceView {
                             d = d.cursor_pointer().hover(|s| s.bg(t.chip_bg)).on_mouse_down(
                                 MouseButton::Left,
                                 move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                                    let a = action.clone();
                                     ws.update(cx, |ws, cx| {
-                                        ws.exec_editor_menu_action(action, window, cx)
+                                        ws.exec_editor_menu_action(a, window, cx)
                                     });
                                     cx.stop_propagation();
                                 },
@@ -11367,7 +12109,9 @@ struct TextTooltip {
 impl Render for TextTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        div()
+        let mut col = div()
+            .flex()
+            .flex_col()
             .px(px(space(2.0)))
             .py(px(2.0))
             .rounded_sm()
@@ -11375,8 +12119,14 @@ impl Render for TextTooltip {
             .border_1()
             .border_color(t.border)
             .text_size(px(11.0))
-            .text_color(t.ink)
-            .child(self.text.clone())
+            .text_color(t.ink);
+        for line in self.text.lines() {
+            col = col.child(div().child(line.to_string()));
+        }
+        if self.text.is_empty() {
+            col = col.child(div().child(String::new()));
+        }
+        col
     }
 }
 
@@ -11390,6 +12140,43 @@ fn tip(text: &str, t: Theme) -> impl Fn(&mut Window, &mut App) -> AnyView + 'sta
         })
         .into()
     }
+}
+
+/// Spellcheck glyph (16×16), stroked on a canvas like `root_icon`:
+/// a capital A over a wavy underline, with a check at lower right —
+/// the conventional spellcheck mark, drawn as clean line strokes.
+fn spell_icon(col: gpui::Hsla) -> gpui::Canvas<()> {
+    gpui::canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds, (), window, _cx| {
+            let o = bounds.origin;
+            let pts = |x: f32, y: f32| gpui::point(o.x + px(x), o.y + px(y));
+            let mut pb = gpui::PathBuilder::stroke(px(1.4));
+            // Capital A: two legs and the crossbar.
+            pb.move_to(pts(5.5, 3.0));
+            pb.line_to(pts(2.5, 12.5));
+            pb.move_to(pts(5.5, 3.0));
+            pb.line_to(pts(8.5, 12.5));
+            pb.move_to(pts(4.0, 9.5));
+            pb.line_to(pts(7.0, 9.5));
+            // Check at lower right.
+            pb.move_to(pts(9.5, 11.0));
+            pb.line_to(pts(11.5, 13.0));
+            pb.line_to(pts(15.0, 7.0));
+            // Wavy underline beneath the A.
+            pb.move_to(pts(2.5, 14.8));
+            pb.line_to(pts(4.5, 14.0));
+            pb.line_to(pts(6.5, 14.8));
+            pb.line_to(pts(8.5, 14.0));
+            pb.line_to(pts(10.5, 14.8));
+            if let Ok(path) = pb.build() {
+                let _ = window.paint_path(path, col);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+    .flex_none()
 }
 
 /// Sliders icon for Settings: three rails with knobs (16×12).

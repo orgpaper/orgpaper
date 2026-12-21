@@ -111,6 +111,15 @@ impl Platform for LinuxPlatform {
         ));
         // NixOS system profile even when XDG_DATA_DIRS is unset/minimal.
         dirs.push(PathBuf::from("/run/current-system/sw/share/hunspell"));
+        // Per-user installs (nix profile, local/share).
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(home.join(".nix-profile/share/hunspell"));
+            let data_home = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/share"));
+            dirs.push(data_home.join("hunspell"));
+            dirs.push(home.join(".local/share/hunspell"));
+        }
         dirs
     }
 }

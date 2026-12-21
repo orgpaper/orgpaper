@@ -15,6 +15,8 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use orgpaper_core::spell::LanguageId;
+
 use crate::theme::Theme;
 
 actions!(
@@ -58,6 +60,14 @@ pub enum Payload {
     CaptureKey(String),
     SearchEntry(PathBuf, usize),
     TextInput,
+    /// A dictionary chosen in the spell-language multi-select.
+    SpellLanguage(LanguageId),
+    /// A requested language with no dictionary (informational row).
+    SpellUnavailable(LanguageId),
+    /// Spell-language confirm step: keep the choice buffer-only.
+    SpellBufferOnly,
+    /// Spell-language confirm step: write `#+SPELL_LANGUAGES`.
+    SpellSaveToFile,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +102,11 @@ pub enum MiniMode {
     Capture,
     Confirm,
     TextPrompt,
+    /// Jinx-style `completing-read-multiple` for spell languages:
+    /// the input holds chosen codes plus the segment being typed.
+    SpellLanguages,
+    /// "This buffer only / Save to file" after SpellLanguages.
+    SpellLanguagesSave,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +121,11 @@ pub struct MiniState {
     /// at open and after Tab-ing into a directory). Moving down enters
     /// the list; moving up from the first candidate returns here.
     pub input_selected: bool,
+    /// SpellLanguages only: codes committed so far (mirrors the
+    /// comma-separated prefix of `input`, plus any requested codes
+    /// that have no dictionary) and the buffer they apply to.
+    pub spell_chosen: Vec<LanguageId>,
+    pub spell_buffer_id: Option<usize>,
 }
 
 /// Fuzzy subsequence score: consecutive runs and word-start hits score
@@ -156,6 +176,8 @@ impl MiniState {
             filtered: Vec::new(),
             selected: 0,
             input_selected: false,
+            spell_chosen: Vec::new(),
+            spell_buffer_id: None,
         }
     }
 
@@ -166,6 +188,8 @@ impl MiniState {
     pub fn open(&mut self, mode: MiniMode, prompt: impl Into<String>, candidates: Vec<Candidate>) {
         self.mode = mode;
         self.prompt = prompt.into();
+        self.spell_chosen.clear();
+        self.spell_buffer_id = None;
         self.input.clear();
         self.candidates = candidates;
         self.selected = 0;
@@ -184,6 +208,8 @@ impl MiniState {
     ) {
         self.mode = mode;
         self.prompt = prompt.into();
+        self.spell_chosen.clear();
+        self.spell_buffer_id = None;
         self.input = input;
         self.candidates = candidates;
         self.selected = 0;
@@ -203,18 +229,75 @@ impl MiniState {
                 Some(i) => &self.input[i + 1..],
                 None => &self.input,
             }
+        } else if self.mode == MiniMode::SpellLanguages {
+            // Only the segment being typed filters: earlier
+            // segments are the committed choices (`uk_UA, en`).
+            match self.input.rfind(',') {
+                Some(i) => self.input[i + 1..].trim_start(),
+                None => &self.input,
+            }
         } else {
             &self.input
         }
     }
 
+    /// SpellLanguages segments before the last one (the committed
+    /// codes in `uk_UA, en`), parsed.
+    pub fn spell_committed(&self) -> Vec<LanguageId> {
+        if self.mode != MiniMode::SpellLanguages {
+            return Vec::new();
+        }
+        let mut parts: Vec<&str> = self.input.split(',').collect();
+        parts.pop(); // the segment being typed
+        parts
+            .iter()
+            .filter_map(|s| LanguageId::parse(s.trim()))
+            .collect()
+    }
+
+    /// Replace the segment being typed with a completion.
+    pub fn spell_replace_last_segment(&mut self, id: &LanguageId) {
+        let prefix_end = self.input.rfind(',').map(|i| i + 1).unwrap_or(0);
+        let mut text = self.input[..prefix_end].to_string();
+        if !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+        }
+        text.push_str(id.as_str());
+        self.input = text;
+        self.selected = 0;
+        self.input_selected = false;
+        self.refilter();
+    }
+
     pub fn refilter(&mut self) {
         let query = self.filter_query().to_string();
+        let committed = self.spell_committed();
+        let is_spell = self.mode == MiniMode::SpellLanguages;
         let mut scored: Vec<(usize, i32)> = self
             .candidates
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| fuzzy_score(&query, &c.title).map(|s| (i, s)))
+            .filter_map(|(i, c)| {
+                // SpellLanguages: languages already written as
+                // complete segments leave the candidate list (an
+                // emptied line therefore shows every language).
+                if is_spell {
+                    let cand_id = match &c.payload {
+                        Payload::SpellLanguage(id) | Payload::SpellUnavailable(id) => {
+                            Some(id.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(cid) = cand_id
+                        && committed
+                            .iter()
+                            .any(|t| t == &cid || (t.is_bare() && cid.language() == t.language()))
+                    {
+                        return None;
+                    }
+                }
+                fuzzy_score(&query, &c.title).map(|s| (i, s))
+            })
             .collect();
         if self.is_file_mode() {
             // Keep the service's dirs-first order (stable for equal scores).
@@ -452,6 +535,21 @@ impl MinibufferView {
         self.state.input_selected = select_input_row;
     }
 
+    /// SpellLanguages Tab/click completion: replace the segment
+    /// being typed with the highlighted language code.
+    pub fn spell_complete_selected(&mut self) -> bool {
+        let Some(cand) = self.state.selected_candidate().cloned() else {
+            return false;
+        };
+        let Payload::SpellLanguage(id) = cand.payload else {
+            return false;
+        };
+        let mut st = self.state.clone();
+        st.spell_replace_last_segment(&id);
+        self.set_input_text(st.input, false);
+        true
+    }
+
     /// Swap in fresh candidates (directory re-listed) keeping input.
     pub fn refresh_candidates(&mut self, candidates: Vec<Candidate>) {
         self.state.candidates = candidates;
@@ -469,6 +567,37 @@ impl MinibufferView {
     }
 
     fn on_backspace(&mut self, _: &MbBackspace, window: &mut Window, cx: &mut Context<Self>) {
+        // SpellLanguages: Backspace on an empty segment (input ends
+        // with ", ") removes the last committed language whole.
+        if self.state.mode == MiniMode::SpellLanguages
+            && self.anchor == self.head
+            && self.head == self.state.input.len()
+            && self.state.input.trim_end().ends_with(',')
+        {
+            let input = self
+                .state
+                .input
+                .trim_end()
+                .trim_end_matches(',')
+                .trim_end()
+                .to_string();
+            let cut = match input.rfind(',') {
+                Some(i) => {
+                    let kept = &input[..i];
+                    // Stay on a fresh empty segment so typing and
+                    // Tab continue the list instead of appending to
+                    // (or replacing) the last kept language.
+                    format!("{kept}, ")
+                }
+                None => String::new(),
+            };
+            self.state.spell_chosen.pop();
+            let caret = cut.len();
+            self.set_input(cut, caret);
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+            return;
+        }
         let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
         if a == b {
             if self.head > 0 {
@@ -868,6 +997,7 @@ impl Render for MinibufferView {
                 | MiniMode::Buffers
                 | MiniMode::SearchEntries
                 | MiniMode::Capture
+                | MiniMode::SpellLanguages
         ) {
             if total == 0 {
                 "*/0".to_string()
@@ -955,6 +1085,12 @@ impl Render for MinibufferView {
                                 entity2.update(cx, |view, cx| {
                                     view.state.selected = _wi;
                                     view.state.input_selected = false;
+                                    // SpellLanguages: clicking a row
+                                    // completes the current segment
+                                    // with it (same as Tab).
+                                    if view.state.mode == MiniMode::SpellLanguages {
+                                        view.spell_complete_selected();
+                                    }
                                     cx.notify();
                                 });
                             });
@@ -1345,5 +1481,57 @@ mod tests {
             st.selected_candidate().unwrap().title,
             "agenda.org · Agenda"
         );
+    }
+
+    #[test]
+    fn spell_languages_filter_uses_last_segment() {
+        let lid = |s: &str| LanguageId::parse(s).unwrap();
+        let mut st = MiniState::hidden();
+        st.open(
+            MiniMode::SpellLanguages,
+            "Languages: ",
+            vec![
+                Candidate::new("en_US", "Hunspell", Payload::SpellLanguage(lid("en_US"))),
+                Candidate::new("en_GB", "Hunspell", Payload::SpellLanguage(lid("en_GB"))),
+                Candidate::new("uk_UA", "Hunspell", Payload::SpellLanguage(lid("uk_UA"))),
+            ],
+        );
+        // Committed prefix does not filter; the typed segment does.
+        st.input = "uk_UA, en".into();
+        st.refilter();
+        let titles: Vec<&str> = st
+            .filtered
+            .iter()
+            .map(|&i| st.candidates[i].title.as_str())
+            .collect();
+        assert!(titles.contains(&"en_US"), "{titles:?}");
+        assert!(titles.contains(&"en_GB"), "{titles:?}");
+        assert!(!titles.contains(&"uk_UA"), "{titles:?}");
+        // Empty segment after a committed code hides only that code.
+        st.input = "uk_UA, ".into();
+        st.refilter();
+        assert_eq!(st.filtered.len(), 2);
+        // Fully emptied line shows every language again.
+        st.input.clear();
+        st.refilter();
+        assert_eq!(st.filtered.len(), 3);
+        // Bare committed code hides its concrete dictionary.
+        st.input = "uk, en".into();
+        st.refilter();
+        let titles: Vec<&str> = st
+            .filtered
+            .iter()
+            .map(|&i| st.candidates[i].title.as_str())
+            .collect();
+        assert!(!titles.contains(&"uk_UA"), "{titles:?}");
+        // Completion replaces the last segment.
+        st.input = "uk_UA, en".into();
+        st.refilter();
+        st.spell_replace_last_segment(&lid("en_US"));
+        assert_eq!(st.input, "uk_UA, en_US");
+        // Accept returns the highlighted language payload.
+        st.input = "uk".into();
+        st.refilter();
+        assert_eq!(st.accept(), Some(Payload::SpellLanguage(lid("uk_UA"))));
     }
 }

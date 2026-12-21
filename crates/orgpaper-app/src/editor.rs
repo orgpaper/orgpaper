@@ -24,7 +24,7 @@ use gpui::{
 use orgcst::{AstNode as OrgAstNode, Document, HasParts as _, MarkupKind, Object};
 use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::Date;
-use orgpaper_core::spell::Misspelling;
+use orgpaper_core::spell::{LanguageId, Misspelling};
 use orgpaper_service::OrgService;
 use unicode_width::UnicodeWidthStr;
 
@@ -1271,6 +1271,12 @@ pub struct EditorView {
     /// ranges even if text/caret/selection are unchanged (set by
     /// the quiet-period timer when it expires).
     spell_force: bool,
+    /// Whether this buffer checks spelling at all (per-buffer
+    /// toggle in the modeline; the workspace owns the state and
+    /// pushes it here via `set_spell`).
+    spell_enabled: bool,
+    /// Concrete active dictionary ids for this buffer.
+    spell_languages: Vec<LanguageId>,
     shape_cache: HashMap<(u64, u64, u32), ShapeEntry>,
     last_caret: usize,
     last_sel: (usize, usize),
@@ -1358,6 +1364,8 @@ impl EditorView {
             // flags its misspellings immediately.
             spell_quiet_until: Instant::now() - SPELL_QUIET,
             spell_force: false,
+            spell_enabled: true,
+            spell_languages: Vec::new(),
             shape_cache: HashMap::new(),
             scroll_y: 0.0,
             last_layout: None,
@@ -1589,16 +1597,27 @@ impl EditorView {
         let known: HashSet<usize> = dec.folds.iter().map(|f| f.key).collect();
         self.folds.retain(|k| known.contains(k));
         let quiet = Instant::now() < self.spell_quiet_until;
-        if self.spell_stale && !quiet {
+        if !self.spell_enabled {
+            self.spell_raw = Vec::new();
+            self.spell_stale = false;
+        } else if self.spell_stale && !quiet {
             // Whole-document check over the just-parsed document:
             // coverage is always the full text. This only defers the
             // re-run until typing pauses (the SPELL_QUIET timer sets
             // spell_force, which lands here with the quiet period
             // expired) instead of rechecking every keystroke.
-            self.spell_raw = self.service.spellcheck_document(&self.buffer.text, &doc_rc);
+            self.spell_raw = self.service.spellcheck_document(
+                &self.buffer.text,
+                &doc_rc,
+                &self.spell_languages.clone(),
+            );
             self.spell_stale = false;
         }
-        self.spell = spell_visible(self.spell_raw.clone(), caret, quiet);
+        self.spell = if self.spell_enabled {
+            spell_visible(self.spell_raw.clone(), caret, quiet)
+        } else {
+            Vec::new()
+        };
         self.spell_force = false;
         if text_changed {
             self.image_lines = self.compute_image_lines(&doc_rc, &dec);
@@ -1895,6 +1914,116 @@ impl EditorView {
 
     pub fn spell_error_count(&self) -> usize {
         self.spell.len()
+    }
+
+    /// Push the buffer's spell state (enabled + active languages)
+    /// from the workspace. No-op when nothing changed.
+    pub fn set_spell(&mut self, enabled: bool, langs: Vec<LanguageId>) {
+        if self.spell_enabled == enabled && self.spell_languages == langs {
+            return;
+        }
+        self.spell_enabled = enabled;
+        self.spell_languages = langs;
+        self.spell_stale = true;
+        self.spell_force = true;
+        if !enabled {
+            self.spell_raw = Vec::new();
+            self.spell = Vec::new();
+        }
+    }
+
+    /// Force an immediate spell recheck on the next render
+    /// (language change, dictionary edit, revert…).
+    pub fn force_spell_recheck(&mut self) {
+        self.spell_stale = true;
+        self.spell_force = true;
+        self.spell_quiet_until = Instant::now() - SPELL_QUIET;
+    }
+
+    /// File-level language settings of this buffer's current text,
+    /// from the last parsed document when available.
+    pub fn spell_file_settings(&self) -> orgpaper_core::spell::FileLanguageSettings {
+        match &self.document {
+            Some(doc) if doc.source() == self.buffer.text.as_str() => {
+                orgpaper_core::spell::file_language_settings(doc)
+            }
+            _ => orgpaper_core::spell::file_language_settings_from_text(&self.buffer.text),
+        }
+    }
+
+    /// The misspelling at the caret (raw list, so it also answers
+    /// during the quiet period for the context menu).
+    pub fn misspelling_at_caret(&self) -> Option<Misspelling> {
+        let caret = self.buffer.cursor();
+        self.spell_raw
+            .iter()
+            .find(|m| m.start <= caret && caret <= m.end)
+            .cloned()
+    }
+
+    /// Replace a misspelling with a chosen correction and recheck.
+    pub fn replace_misspelling(
+        &mut self,
+        m: &Misspelling,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let start = m.start.min(self.buffer.text.len());
+        let end = m.end.min(self.buffer.text.len()).max(start);
+        self.buffer
+            .replace_range(start, end, replacement, Group::New);
+        self.force_spell_recheck();
+        self.after_text_change(cx);
+    }
+
+    /// Write `#+SPELL_LANGUAGES: <langs>` into the buffer's header
+    /// cluster (replacing the first existing directive and dropping
+    /// duplicates; inserting after the last leading `#+KEY:` line,
+    /// else at the top). One undoable edit; caret/selection are
+    /// mapped through it. The file is not saved here — the next
+    /// save both persists and re-resolves from the directive.
+    pub fn set_spell_languages_directive(
+        &mut self,
+        langs: &[LanguageId],
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if langs.is_empty() {
+            return Err("no languages to save".into());
+        }
+        let line = format!(
+            "#+SPELL_LANGUAGES: {}",
+            langs
+                .iter()
+                .map(|l| l.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let text = self.buffer.text.clone();
+        let (start, end, replacement) = spell_directive_edit(&text, &line);
+        if text[start..end] == replacement {
+            return Ok(());
+        }
+        let old_anchor = self.buffer.anchor;
+        let old_head = self.buffer.head;
+        let delta = replacement.len() as i64 - (end - start) as i64;
+        let map = |off: usize| -> usize {
+            if off >= end {
+                (off as i64 + delta).max(0) as usize
+            } else if off > start {
+                start + replacement.len()
+            } else {
+                off
+            }
+        };
+        let new_anchor = map(old_anchor);
+        let new_head = map(old_head);
+        self.buffer
+            .replace_range(start, end, &replacement, Group::New);
+        self.buffer.anchor = crate::buffer::clamp_boundary(&self.buffer.text, new_anchor);
+        self.buffer.head = crate::buffer::clamp_boundary(&self.buffer.text, new_head);
+        self.force_spell_recheck();
+        self.after_text_change(cx);
+        Ok(())
     }
 
     pub fn set_search_highlight(
@@ -6506,6 +6635,87 @@ fn spell_visible(spell: Vec<Misspelling>, caret: usize, quiet: bool) -> Vec<Miss
         .collect()
 }
 
+/// Byte edit `(start, end, replacement)` that puts `line` into the
+/// header cluster of `text`: replaces the first `#+SPELL_LANGUAGES:`
+/// before the first heading (dropping duplicates via a whole-text
+/// rewrite), or inserts after the last leading `#+KEY:` line, or at
+/// offset 0 when there is none.
+fn spell_directive_edit(text: &str, line: &str) -> (usize, usize, String) {
+    // (start, end-without-newline, next-start) per line.
+    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+    let mut off = 0usize;
+    for piece in text.split_inclusive('\n') {
+        let content_end = off + piece.len() - usize::from(piece.ends_with('\n'));
+        lines.push((off, content_end, off + piece.len()));
+        off += piece.len();
+    }
+    if text.is_empty() {
+        lines.push((0, 0, 0));
+    }
+    let is_heading = |s: &str| s.starts_with("* ") || s.starts_with("*\t") || s.trim_end() == "*";
+    let preamble_end = lines
+        .iter()
+        .find(|&&(s, e, _)| is_heading(&text[s..e]))
+        .map(|&(s, _, _)| s)
+        .unwrap_or(text.len());
+    let spell_key = |s: &str| -> bool {
+        let t = s.trim_start();
+        let Some(rest) = t.strip_prefix("#+") else {
+            return false;
+        };
+        match rest.split_once(':') {
+            Some((k, _)) => k.trim().eq_ignore_ascii_case("SPELL_LANGUAGES"),
+            None => false,
+        }
+    };
+    let mut spell_lines: Vec<usize> = Vec::new();
+    for (i, &(s, e, _)) in lines.iter().enumerate() {
+        if e <= preamble_end && spell_key(&text[s..e]) {
+            spell_lines.push(i);
+        }
+    }
+    if spell_lines.len() == 1 {
+        let (s, e, _) = lines[spell_lines[0]];
+        return (s, e, line.to_string());
+    }
+    if spell_lines.len() > 1 {
+        // Rare: rewrite the preamble, first directive replaced,
+        // the rest dropped.
+        let mut out = String::new();
+        for (i, &(s, e, next)) in lines.iter().enumerate() {
+            if spell_lines.contains(&i) {
+                if i == spell_lines[0] {
+                    out.push_str(line);
+                    if next > e {
+                        out.push('\n');
+                    }
+                }
+                continue;
+            }
+            out.push_str(&text[s..next]);
+        }
+        return (0, text.len(), out);
+    }
+    // Insert after the last leading keyword line in the preamble.
+    let mut insert_at = 0usize;
+    for &(s, e, next) in &lines {
+        if e > preamble_end {
+            break;
+        }
+        let t = text[s..e].trim_start();
+        if t.starts_with("#+") && t.contains(':') {
+            insert_at = next;
+        }
+    }
+    if insert_at == 0 {
+        (0, 0, format!("{line}\n"))
+    } else if text[..insert_at].ends_with('\n') {
+        (insert_at, insert_at, format!("{line}\n"))
+    } else {
+        (insert_at, insert_at, format!("\n{line}\n"))
+    }
+}
+
 fn spell_splits(seg: &Seg, ranges: &[(usize, usize)]) -> Vec<(usize, usize, bool)> {
     // Overlapping source ranges for this segment, clamped to it.
     // Non-empty means the caller must take the byte-accurate
@@ -9531,7 +9741,6 @@ mod tests {
             start,
             end,
             word: word.to_string(),
-            lang: "en".to_string(),
         };
         let all = || vec![m(0, 4, "helo"), m(6, 11, "wrld")];
         // Quiet (just typed): caret inside/at end of "helo" hides only it.
@@ -9542,6 +9751,37 @@ mod tests {
         assert_eq!(spell_visible(all(), 5, true).len(), 2);
         // Not quiet (input finished): everything shows.
         assert_eq!(spell_visible(all(), 2, false).len(), 2);
+    }
+
+    #[test]
+    fn spell_directive_edit_places_and_replaces() {
+        let line = "#+SPELL_LANGUAGES: uk_UA en_US";
+        let apply = |text: &str| -> String {
+            let (s, e, r) = spell_directive_edit(text, line);
+            format!("{}{}{}", &text[..s], r, &text[e..])
+        };
+        // After the last leading keyword line.
+        assert_eq!(
+            apply("#+TITLE: T\n#+LANGUAGE: uk\n\n* H\n"),
+            "#+TITLE: T\n#+LANGUAGE: uk\n#+SPELL_LANGUAGES: uk_UA en_US\n\n* H\n"
+        );
+        // No keywords: very top.
+        assert_eq!(
+            apply("* H\nbody\n"),
+            "#+SPELL_LANGUAGES: uk_UA en_US\n* H\nbody\n"
+        );
+        // Replaces an existing directive in place.
+        assert_eq!(
+            apply("#+SPELL_LANGUAGES: en\n\n* H\n"),
+            "#+SPELL_LANGUAGES: uk_UA en_US\n\n* H\n"
+        );
+        // Duplicates collapse into the first.
+        assert_eq!(
+            apply("#+SPELL_LANGUAGES: en\n#+SPELL_LANGUAGES: de\n\n* H\n"),
+            "#+SPELL_LANGUAGES: uk_UA en_US\n\n* H\n"
+        );
+        // Empty document.
+        assert_eq!(apply(""), "#+SPELL_LANGUAGES: uk_UA en_US\n");
     }
 
     #[test]
