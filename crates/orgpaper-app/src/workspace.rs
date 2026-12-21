@@ -1262,6 +1262,122 @@ fn balance_node(node: &mut WinNode) {
     }
 }
 
+/// Children of the split at `path` (child indices from the root),
+/// for mouse-dragging a divider.
+fn split_children_mut<'a>(
+    node: &'a mut WinNode,
+    path: &[usize],
+) -> Option<&'a mut Vec<(WinNode, f32)>> {
+    if path.is_empty() {
+        return match node {
+            WinNode::Split { children, .. } => Some(children),
+            WinNode::Leaf { .. } => None,
+        };
+    }
+    match node {
+        WinNode::Split { children, .. } => {
+            let (child, _) = children.get_mut(path[0])?;
+            split_children_mut(child, &path[1..])
+        }
+        WinNode::Leaf { .. } => None,
+    }
+}
+
+/// New weight of the left/top pair member after dragging a divider
+/// by `delta_w` (in flex-weight units), keeping the pair sum and a
+/// minimum weight on both sides (same floor as `resize_path`).
+fn dragged_prev_weight(w_prev: f32, w_next: f32, delta_w: f32) -> f32 {
+    let lo = 0.12;
+    let hi = (w_prev + w_next - lo).max(lo);
+    (w_prev + delta_w).clamp(lo, hi)
+}
+
+#[cfg(test)]
+mod split_drag_tests {
+    use super::*;
+
+    fn leaf(id: usize) -> WinNode {
+        WinNode::Leaf { id, buf: id }
+    }
+
+    #[test]
+    fn dragged_prev_weight_moves_and_clamps() {
+        // Pair (1, 1): no move, grow prev, shrink prev.
+        assert_eq!(dragged_prev_weight(1.0, 1.0, 0.0), 1.0);
+        assert_eq!(dragged_prev_weight(1.0, 1.0, 0.5), 1.5);
+        assert_eq!(dragged_prev_weight(1.0, 1.0, -0.5), 0.5);
+        // Clamped at the 0.12 floor on both sides, pair sum kept.
+        assert_eq!(dragged_prev_weight(1.0, 1.0, -10.0), 0.12);
+        assert_eq!(dragged_prev_weight(1.0, 1.0, 10.0), 1.88);
+        // Tiny pair: floor collapses to the midpoint-ish max.
+        assert_eq!(dragged_prev_weight(0.1, 0.1, 5.0), 0.12);
+    }
+
+    #[test]
+    fn split_children_mut_follows_path() {
+        let mut tree = WinNode::Split {
+            horizontal: true,
+            children: vec![
+                (leaf(0), 1.0),
+                (
+                    WinNode::Split {
+                        horizontal: false,
+                        children: vec![(leaf(1), 2.0), (leaf(2), 3.0)],
+                    },
+                    1.0,
+                ),
+            ],
+        };
+        // Root path.
+        let root = split_children_mut(&mut tree, &[]).unwrap();
+        assert_eq!(root.len(), 2);
+        root[0].1 = 4.0;
+        // Nested path [1] reaches the inner split.
+        let inner = split_children_mut(&mut tree, &[1]).unwrap();
+        assert_eq!(inner.len(), 2);
+        inner[1].1 = 5.0;
+        // Out-of-range and leaf paths miss.
+        assert!(split_children_mut(&mut tree, &[2]).is_none());
+        assert!(split_children_mut(&mut tree, &[0]).is_none());
+        // Sibling weights untouched by the inner edit.
+        match &tree {
+            WinNode::Split { children, .. } => {
+                assert_eq!(children[0].1, 4.0);
+                match &children[1].0 {
+                    WinNode::Split {
+                        children: inner, ..
+                    } => {
+                        assert_eq!(inner[0].1, 2.0);
+                        assert_eq!(inner[1].1, 5.0);
+                    }
+                    _ => panic!("inner split expected"),
+                }
+            }
+            _ => panic!("root split expected"),
+        }
+    }
+}
+
+/// In-progress mouse drag of a split divider.
+#[derive(Debug, Clone)]
+struct SplitDrag {
+    /// Child-index path of the split node being resized.
+    path: Vec<usize>,
+    /// Divider between children `index - 1` and `index`.
+    index: usize,
+    /// Side-by-side split (divider dragged along x)?
+    horizontal: bool,
+    /// Pointer coordinate along the split axis at drag start.
+    start: f32,
+    /// Pair weights at drag start.
+    w_prev: f32,
+    w_next: f32,
+    /// Sum of all child weights at drag start (px ↔ weight scale).
+    total_weight: f32,
+    /// Split container length along the axis, in px, at drag start.
+    container_len: f32,
+}
+
 /// Adjust the weight of the child on the path to leaf `id`, at the
 /// nearest ancestor split with the target orientation.
 fn resize_path(node: &mut WinNode, id: usize, horizontal: bool, delta: f32) -> bool {
@@ -1358,6 +1474,13 @@ pub struct WorkspaceView {
     buffer_row_bounds: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
     files_row_bounds: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
     files_visual_rows: Vec<FilesRowKind>,
+    /// Split-container bounds by window-tree path, from the last
+    /// paint; converts divider drags from px to flex weights.
+    split_bounds: std::rc::Rc<
+        std::cell::RefCell<std::collections::HashMap<Vec<usize>, gpui::Bounds<Pixels>>>,
+    >,
+    /// Active split-divider mouse drag, if any.
+    split_drag: Option<SplitDrag>,
     next_buffer_id: usize,
     sidebar_open: bool,
     sidebar_width: f32,
@@ -1584,6 +1707,8 @@ impl WorkspaceView {
             buffer_row_bounds: Default::default(),
             files_row_bounds: Default::default(),
             files_visual_rows: Vec::new(),
+            split_bounds: Default::default(),
+            split_drag: None,
             next_buffer_id: 1,
             sidebar_open: true,
             sidebar_width: 264.0,
@@ -3322,6 +3447,45 @@ impl WorkspaceView {
             }
         }
         Ok(())
+    }
+
+    /// Start dragging the divider between children `index - 1` and
+    /// `index` of the split at `path`. Weights and the container's
+    /// pixel length are snapshotted from the last paint so the drag
+    /// math stays stable while the layout moves under the pointer.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_split_drag(
+        &mut self,
+        path: Vec<usize>,
+        index: usize,
+        horizontal: bool,
+        w_prev: f32,
+        w_next: f32,
+        total_weight: f32,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.split_bounds.borrow().get(&path).cloned();
+        let Some(bounds) = bounds else { return };
+        let (start, container_len) = if horizontal {
+            (f32::from(pos.x), f32::from(bounds.size.width))
+        } else {
+            (f32::from(pos.y), f32::from(bounds.size.height))
+        };
+        if container_len <= 0.0 {
+            return;
+        }
+        self.split_drag = Some(SplitDrag {
+            path,
+            index,
+            horizontal,
+            start,
+            w_prev,
+            w_next,
+            total_weight,
+            container_len,
+        });
+        cx.notify();
     }
 
     fn resize_focused(&mut self, vertical: bool, delta: i32, cx: &mut Context<Self>) {
@@ -8406,6 +8570,28 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.set_shift_held(ev.modifiers.shift, cx);
+        // Split-divider drag (mouse equivalent of the resize
+        // hotkeys/repeat-map): convert pointer px to flex weights
+        // against the container length snapshot from drag start.
+        if let Some(sd) = self.split_drag.clone() {
+            let pos = if sd.horizontal {
+                f32::from(ev.position.x)
+            } else {
+                f32::from(ev.position.y)
+            };
+            let delta_w = (pos - sd.start) / sd.container_len * sd.total_weight;
+            let new_prev = dragged_prev_weight(sd.w_prev, sd.w_next, delta_w);
+            let pair = sd.w_prev + sd.w_next;
+            if let Some(children) = split_children_mut(&mut self.win_tree, &sd.path)
+                && sd.index >= 1
+                && sd.index < children.len()
+            {
+                children[sd.index - 1].1 = new_prev;
+                children[sd.index].1 = pair - new_prev;
+            }
+            cx.notify();
+            return;
+        }
         let Some(drag) = self.drag else { return };
         let pos = ev.position;
         if let Some(start) = self.drag_start {
@@ -8440,6 +8626,7 @@ impl WorkspaceView {
     }
 
     fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        self.split_drag = None;
         if !self.drag_moved {
             match self.drag {
                 Some(DragKind::Sidebar) => self.sidebar_open = !self.sidebar_open,
@@ -11392,11 +11579,18 @@ impl WorkspaceView {
         self.ensure_pane_editors(cx);
         self.sync_all_spell_states(cx);
         self.apply_line_numbers(cx);
+        // Refreshed by prepaint below during this frame's paint.
+        self.split_bounds.borrow_mut().clear();
         let tree = self.win_tree.clone();
-        self.render_win_node(&tree, cx)
+        self.render_win_node(&tree, &[], cx)
     }
 
-    fn render_win_node(&self, node: &WinNode, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_win_node(
+        &self,
+        node: &WinNode,
+        path: &[usize],
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let t = self.theme;
         match node {
             WinNode::Leaf { id, .. } => {
@@ -11451,14 +11645,100 @@ impl WorkspaceView {
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                 };
+                // Container bounds (union of child bounds) for
+                // divider-drag px→weight conversion.
+                let bounds_cell = self.split_bounds.clone();
+                let path_prepaint = path.to_vec();
+                container = container.on_children_prepainted(move |bounds, _w, _cx| {
+                    if let Some(first) = bounds.first() {
+                        let (mut min_x, mut min_y) = (first.origin.x, first.origin.y);
+                        let (mut max_x, mut max_y) = (
+                            first.origin.x + first.size.width,
+                            first.origin.y + first.size.height,
+                        );
+                        for b in &bounds[1..] {
+                            min_x = min_x.min(b.origin.x);
+                            min_y = min_y.min(b.origin.y);
+                            max_x = max_x.max(b.origin.x + b.size.width);
+                            max_y = max_y.max(b.origin.y + b.size.height);
+                        }
+                        let union = gpui::Bounds::from_corners(
+                            gpui::point(min_x, min_y),
+                            gpui::point(max_x, max_y),
+                        );
+                        bounds_cell
+                            .borrow_mut()
+                            .insert(path_prepaint.clone(), union);
+                    }
+                });
+                let total_weight: f32 = children.iter().map(|(_, w)| *w).sum();
+                let this = cx.entity();
                 for (i, (child, weight)) in children.iter().enumerate() {
                     if i > 0 {
-                        container = container.child(if *horizontal {
-                            div().w(px(1.0)).bg(t.border)
+                        // Draggable divider: a 9px hit strip with
+                        // negative margins (net 1px layout) around
+                        // the visible 1px rule; hover accents it.
+                        let group = format!("split-divider-{path:?}-{i}");
+                        let div_path = path.to_vec();
+                        let w_prev = children[i - 1].1;
+                        let w_next = *weight;
+                        let horiz = *horizontal;
+                        let on_down = {
+                            let this_d = this.clone();
+                            move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                this_d.update(cx, |ws, cx| {
+                                    ws.begin_split_drag(
+                                        div_path.clone(),
+                                        i,
+                                        horiz,
+                                        w_prev,
+                                        w_next,
+                                        total_weight,
+                                        ev.position,
+                                        cx,
+                                    )
+                                });
+                            }
+                        };
+                        let strip = if horiz {
+                            div()
+                                .w(px(9.0))
+                                .mx(px(-4.0))
+                                .flex_none()
+                                .cursor_ew_resize()
+                                .group(group.clone())
+                                .hover(|s| s.bg(t.chip_bg))
+                                .on_mouse_down(MouseButton::Left, on_down)
+                                .child(
+                                    div()
+                                        .w(px(1.0))
+                                        .h_full()
+                                        .ml(px(4.0))
+                                        .bg(t.border)
+                                        .group_hover(group.clone(), |s| s.bg(t.accent)),
+                                )
                         } else {
-                            div().h(px(1.0)).bg(t.border)
-                        });
+                            div()
+                                .h(px(9.0))
+                                .my(px(-4.0))
+                                .flex_none()
+                                .cursor_ns_resize()
+                                .group(group.clone())
+                                .hover(|s| s.bg(t.chip_bg))
+                                .on_mouse_down(MouseButton::Left, on_down)
+                                .child(
+                                    div()
+                                        .h(px(1.0))
+                                        .w_full()
+                                        .mt(px(4.0))
+                                        .bg(t.border)
+                                        .group_hover(group.clone(), |s| s.bg(t.accent)),
+                                )
+                        };
+                        container = container.child(strip);
                     }
+                    let mut child_path = path.to_vec();
+                    child_path.push(i);
                     container = container.child(
                         div()
                             .flex()
@@ -11467,7 +11747,7 @@ impl WorkspaceView {
                             .flex_basis(px(0.0))
                             .min_w(px(0.0))
                             .min_h(px(0.0))
-                            .child(self.render_win_node(child, cx)),
+                            .child(self.render_win_node(child, &child_path, cx)),
                     );
                 }
                 container.into_any_element()
