@@ -53,10 +53,18 @@ impl SbKind {
 
 fn make_keymap(service: &OrgService) -> Keymap {
     let cfg = service.config();
+    // Opt-in keys only: an unset sidebar/inspector/agenda key means
+    // no keybinding (modeline buttons and M-x still work).
     Keymap::new_with_keys(
-        crate::keymap::parse_key_seq(&cfg.agenda_key),
-        crate::keymap::parse_key_seq(&cfg.sidebar_key),
-        crate::keymap::parse_key_seq(&cfg.inspector_key),
+        cfg.agenda_key
+            .as_deref()
+            .and_then(crate::keymap::parse_key_seq),
+        cfg.sidebar_key
+            .as_deref()
+            .and_then(crate::keymap::parse_key_seq),
+        cfg.inspector_key
+            .as_deref()
+            .and_then(crate::keymap::parse_key_seq),
     )
 }
 
@@ -86,6 +94,24 @@ fn contextual_c_c_completions(ctx: Option<TableContext>) -> Vec<(Vec<Chord>, Cmd
         Some(_) => vec![(vec![Chord::ctrl("c"), star], Cmd::TableRecalculate)],
         None => vec![(vec![Chord::ctrl("c"), star], Cmd::ToggleHeading)],
     }
+}
+
+/// Commands that always appear in the `M-x` palette even when they
+/// have no keybinding (the line-number toggles never do; the
+/// agenda/sidebar/inspector toggles only when explicitly configured
+/// — in that case they already appear from the bindings list, with
+/// their keys, and are filtered out here by `seen`).
+fn palette_always_commands(seen: &[Cmd]) -> Vec<Cmd> {
+    [
+        Cmd::LineNumberMode,
+        Cmd::GlobalLineNumberMode,
+        Cmd::AgendaToggle,
+        Cmd::SidebarToggle,
+        Cmd::InspectorToggle,
+    ]
+    .into_iter()
+    .filter(|c| !seen.contains(c))
+    .collect()
 }
 
 #[cfg(test)]
@@ -136,6 +162,26 @@ mod contextual_completions_tests {
             crate::keymap::cmd_info(formula[0].1).0,
             "org-table-calc-current-TBLFM"
         );
+    }
+
+    #[test]
+    fn palette_always_lists_unbound_toggles() {
+        // Nothing bound (no explicit *_key in init.org): all three
+        // toggles still listed for M-x, without a keybinding.
+        let cmds = palette_always_commands(&[]);
+        for cmd in [Cmd::AgendaToggle, Cmd::SidebarToggle, Cmd::InspectorToggle] {
+            assert!(cmds.contains(&cmd), "{cmd:?} missing from M-x palette");
+        }
+        // One explicitly bound: it is already in the bindings list
+        // (seen) and must not be duplicated; the rest remain.
+        let cmds = palette_always_commands(&[Cmd::SidebarToggle]);
+        assert!(!cmds.contains(&Cmd::SidebarToggle));
+        assert!(cmds.contains(&Cmd::AgendaToggle));
+        assert!(cmds.contains(&Cmd::InspectorToggle));
+        // All three bound: none duplicated, line-numbers still there.
+        let cmds =
+            palette_always_commands(&[Cmd::AgendaToggle, Cmd::SidebarToggle, Cmd::InspectorToggle]);
+        assert_eq!(cmds, vec![Cmd::LineNumberMode, Cmd::GlobalLineNumberMode]);
     }
 }
 
@@ -1627,7 +1673,10 @@ impl WorkspaceView {
         let core_cfg = service.core_config().clone();
         let startup_path: Option<PathBuf> = initial_file
             .clone()
-            .or_else(|| service.config().startup_doc.clone());
+            .or_else(|| service.config().startup_doc.clone())
+            // First run (this launch created init.org): open the
+            // pinned welcome document instead of the scratch buffer.
+            .or_else(|| service.first_run_welcome());
         let scratch = match &startup_path {
             Some(p) if p.is_file() => match service.read_file(p) {
                 Ok((text, hash)) => Buffer::from_file(0, canon_or(p.clone()), text, hash),
@@ -1772,7 +1821,8 @@ impl WorkspaceView {
             find_base_dir: dirs_home(),
             find_base_shared: Arc::new(std::sync::Mutex::new(dirs_home())),
             org_display_root: lex_abs(&service.config().org_dir),
-            pinned: service.config().pinned_docs.clone(),
+            // Effective pins: init.org list merged with pinned.txt.
+            pinned: service.pinned_docs(),
             recent: Vec::new(),
             // Buffers (like Pinned) start expanded.
             buffers_open: true,
@@ -2701,6 +2751,21 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Pin/unpin one file. The change is persisted in `pinned.txt`
+    /// (one path per line, merged after the `pinned_docs` list from
+    /// `init.org`, which is never rewritten by pinning), so pins
+    /// survive restarts.
+    fn toggle_pin(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let pinned = !self.pinned.contains(&path);
+        match self.service.set_pin(&path, pinned) {
+            Ok(effective) => {
+                self.pinned = effective;
+                cx.notify();
+            }
+            Err(e) => self.set_status(e, cx),
+        }
+    }
+
     fn saved_path_is_init(&self, path: &Path) -> bool {
         canon_or(path.to_path_buf()) == canon_or(self.service.locations().init_file.clone())
     }
@@ -2747,14 +2812,10 @@ impl WorkspaceView {
                     mb.set_theme(theme);
                     mcx.notify();
                 });
-                self.pinned = cfg.pinned_docs.clone();
+                self.pinned = self.service.pinned_docs();
                 self.line_numbers_global = cfg.line_numbers;
                 self.apply_line_numbers(cx);
-                self.keymap = Keymap::new_with_keys(
-                    crate::keymap::parse_key_seq(&cfg.agenda_key),
-                    crate::keymap::parse_key_seq(&cfg.sidebar_key),
-                    crate::keymap::parse_key_seq(&cfg.inspector_key),
-                );
+                self.keymap = make_keymap(&self.service);
                 self.refresh_files();
                 self.refresh_stats();
                 self.set_status("Settings applied", cx);
@@ -3973,6 +4034,29 @@ impl WorkspaceView {
         self.refresh_find_candidates_now(cx);
     }
 
+    /// `M-x org-paper-show-init-example`: show a freshly rendered
+    /// example settings document in a split to the right. It is a
+    /// scratch-like buffer with no file: saving it prompts for a
+    /// file (write-file), like any other scratch buffer.
+    fn show_init_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.service.config().clone();
+        let text = orgpaper_service::config::render_init_org(&cfg);
+        let id = self.next_buffer_id;
+        self.next_buffer_id += 1;
+        let buffer = Buffer::new_named_scratch(id, "init.org (example)".to_string(), text);
+        let entity = self.make_editor(buffer, cx);
+        self.editors.push(entity);
+        let idx = self.editors.len() - 1;
+        if self.split_focused_with(true, idx, cx).is_none() {
+            let win = self.focused_leaf();
+            self.set_leaf_buffer(win, idx);
+            self.win_focus = win;
+            self.ensure_pane_editors(cx);
+        }
+        self.focus_editor_view(window, cx);
+        cx.notify();
+    }
+
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Emacs-style: title is the command name (find-file), the
         // annotation carries the description and its keybinding.
@@ -4068,7 +4152,18 @@ impl WorkspaceView {
             "Search entries by heading",
             Payload::Command("search-entries".to_string()),
         ));
-        for cmd in [Cmd::LineNumberMode, Cmd::GlobalLineNumberMode] {
+        cands.push(Candidate::new(
+            "org-paper-show-init-example",
+            "Show example settings (init.org) in a split",
+            Payload::Command("org-paper-show-init-example".to_string()),
+        ));
+        // Commands with no keybinding still belong in M-x: the
+        // line-number toggles never have one, and the
+        // agenda/sidebar/inspector toggles have one only when the
+        // user set agenda_key/sidebar_key/inspector_key explicitly
+        // (then they already appear above, with their keys, and are
+        // not duplicated here).
+        for cmd in palette_always_commands(&seen) {
             let (name, desc) = cmd_info(cmd);
             cands.push(Candidate::new(
                 name,
@@ -4656,6 +4751,7 @@ impl WorkspaceView {
                 self.repeat_cmd = None;
                 self.repeat_kind = None;
             }
+            Cmd::ShowInitExample => self.show_init_example(window, cx),
             Cmd::LineNumberMode => {
                 let win = self.focused_leaf();
                 let cur = self.line_numbers_local.get(&win).copied().unwrap_or(false);
@@ -4738,6 +4834,7 @@ impl WorkspaceView {
             "enlarge-window-horizontally" => Some(Cmd::EnlargeWindowHorizontally),
             "shrink-window-horizontally" => Some(Cmd::ShrinkWindowHorizontally),
             "balance-windows" => Some(Cmd::BalanceWindows),
+            "org-paper-show-init-example" | "org-paper-show-example" => Some(Cmd::ShowInitExample),
             "line-number-mode" => Some(Cmd::LineNumberMode),
             "global-line-number-mode" => Some(Cmd::GlobalLineNumberMode),
             "rename-file" => {
@@ -9210,8 +9307,7 @@ impl WorkspaceView {
                                     MouseButton::Left,
                                     move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                                         this_unpin.update(cx, |ws, cx| {
-                                            ws.pinned.retain(|x| x != &p_unpin);
-                                            cx.notify();
+                                            ws.toggle_pin(p_unpin.clone(), cx);
                                         });
                                         cx.stop_propagation();
                                     },
@@ -10263,13 +10359,7 @@ impl WorkspaceView {
                                                           _w: &mut Window,
                                                           cx: &mut App| {
                                                         this_pin.update(cx, |ws, cx| {
-                                                            if ws.pinned.contains(&path_pin) {
-                                                                ws.pinned
-                                                                    .retain(|x| x != &path_pin);
-                                                            } else {
-                                                                ws.pinned.push(path_pin.clone());
-                                                            }
-                                                            cx.notify();
+                                                            ws.toggle_pin(path_pin.clone(), cx);
                                                         });
                                                         cx.stop_propagation();
                                                     },

@@ -274,6 +274,9 @@ pub enum Cmd {
     BalanceWindows,
     LineNumberMode,
     GlobalLineNumberMode,
+    /// `M-x org-paper-show-init-example`: open a generated example
+    /// settings buffer in a split (no keybinding, M-x only).
+    ShowInitExample,
     /// The actions the contextual C-c sequences run, by caret
     /// context (C-c * recalculates the row in a table, toggles the
     /// heading on a plain line; C-c C-c / C-c * on a formula line
@@ -330,6 +333,10 @@ pub fn cmd_info(cmd: Cmd) -> (&'static str, &'static str) {
         Cmd::GlobalLineNumberMode => (
             "global-line-number-mode",
             "Toggle line numbers in all windows",
+        ),
+        Cmd::ShowInitExample => (
+            "org-paper-show-init-example",
+            "Show example settings (init.org) in a split",
         ),
         Cmd::TableRecalculate => ("org-table-recalculate", "Recalculate current row"),
         Cmd::CalcCurrentTblfm => ("org-table-calc-current-TBLFM", "Apply this #+TBLFM line"),
@@ -493,8 +500,9 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         ),
         (vec![C::ctrl("x"), C::new("v")], Cmd::ShrinkWindow),
         (vec![C::ctrl("x"), C::shift("+")], Cmd::BalanceWindows),
-        // Default agenda/sidebar/inspector keys; Workspace overrides
-        // all three from config (agenda_key/sidebar_key/inspector_key).
+        // Agenda/sidebar/inspector keys for Keymap::new(); the
+        // workspace builds via new_with_keys, which binds these
+        // only when explicitly set in config.
         (vec![C::ctrl("c"), C::new("a")], Cmd::AgendaToggle),
         (vec![C::ctrl("c"), C::new("s")], Cmd::SidebarToggle),
         (vec![C::ctrl("c"), C::new("i")], Cmd::InspectorToggle),
@@ -580,8 +588,11 @@ impl Keymap {
         Keymap::build(emacs_bindings())
     }
 
-    /// As above, plus sidebar/inspector toggle sequences from
-    /// config (defaults C-c s / C-c i).
+    /// As above, plus sidebar/inspector/agenda toggle sequences from
+    /// config — bound *only* when the user set them explicitly in
+    /// `init.org` (`sidebar_key` / `inspector_key` / `agenda_key`).
+    /// With no explicit setting there is no keybinding at all (the
+    /// toggles remain available from the modeline and `M-x`).
     pub fn new_with_keys(
         agenda_seq: Option<Vec<Chord>>,
         sidebar_seq: Option<Vec<Chord>>,
@@ -596,18 +607,15 @@ impl Keymap {
                 )
             })
             .collect();
-        bindings.push((
-            agenda_seq.unwrap_or_else(|| vec![Chord::ctrl("c"), Chord::new("a")]),
-            Cmd::AgendaToggle,
-        ));
-        bindings.push((
-            sidebar_seq.unwrap_or_else(|| vec![Chord::ctrl("c"), Chord::new("s")]),
-            Cmd::SidebarToggle,
-        ));
-        bindings.push((
-            inspector_seq.unwrap_or_else(|| vec![Chord::ctrl("c"), Chord::new("i")]),
-            Cmd::InspectorToggle,
-        ));
+        if let Some(seq) = agenda_seq {
+            bindings.push((seq, Cmd::AgendaToggle));
+        }
+        if let Some(seq) = sidebar_seq {
+            bindings.push((seq, Cmd::SidebarToggle));
+        }
+        if let Some(seq) = inspector_seq {
+            bindings.push((seq, Cmd::InspectorToggle));
+        }
         Keymap::build(bindings)
     }
 
@@ -726,6 +734,23 @@ mod tests {
         );
         // Unknown chord unhandled.
         assert_eq!(km.feed(Chord::ctrl("z")), KeyOutcome::Unhandled);
+    }
+
+    #[test]
+    fn toggle_keys_bound_only_when_explicit() {
+        // No explicit config: C-c a/s/i must not toggle anything.
+        let mut km = Keymap::new_with_keys(None, None, None);
+        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
+        assert_eq!(km.feed(Chord::new("s")), KeyOutcome::Unhandled);
+        // Explicit sidebar key binds; the others stay unbound.
+        let mut km = Keymap::new_with_keys(None, parse_key_seq("C-c s"), None);
+        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
+        assert_eq!(
+            km.feed(Chord::new("s")),
+            KeyOutcome::Command(Cmd::SidebarToggle)
+        );
+        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
+        assert_eq!(km.feed(Chord::new("a")), KeyOutcome::Unhandled);
     }
 
     #[test]

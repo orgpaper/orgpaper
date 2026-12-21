@@ -48,9 +48,44 @@ This changelog is written in Org syntax, like the rest of the project's document
   emoji (Apple Color Emoji / JoyPixels / Noto Color Emoji) and
   CJK fonts (PingFang / Noto Sans CJK / …). Total embedded size
   is ~4.3 MB; regeneration via =scripts/subset-fonts.py=.
+- First run (no =init.org= yet) now also writes a pinned
+  =welcome.org= next to the settings file and opens it. Pins made
+  in the UI persist across restarts: they are stored one path per
+  line in =pinned.txt= next to =init.org= and merged after the
+  =pinned_docs= list from =init.org= (init pins first, then file
+  pins; a =- path= line in =pinned.txt= removes an init pin).
+- =M-x org-paper-show-init-example= shows a freshly rendered
+  example settings document in a split to the right (a scratch-like
+  buffer with no file; saving it prompts for a file).
+- =spell_path= also accepts plain path(s): a directory scanned for
+  dictionaries (=spell_path = "/path/to/dicts/"=) or a single
+  =.dic= file, besides the per-language map form.
+- Word/paragraph keyboard motion: =Ctrl+Left/Right= (word;
+  =Ctrl+Shift= extends the selection) and =Ctrl+Up/Down=
+  (paragraph), in the editor and the minibuffer.
 
 *** Fixed
 
+- =sidebar_key=, =inspector_key= and =agenda_key= are opt-in now:
+  they have no keybinding unless set explicitly in =init.org=
+  (the generated template shows them commented out). The toggles
+  remain available from the modeline and =M-x=.
+- Generated =init.org= uses the new sectioned template
+  (Appearance/Files/Editor/Sidebar/Keybindings/Spelling/Agenda/
+  TODOs/Behavior/Capture), renders =$HOME= defaults as =~/...=,
+  and says =C-x C-s= (was =C-c C-s=).
+- Backspace/Delete with Shift held now work as the plain keys;
+  =Ctrl+Backspace/Delete= delete by word and
+  =Ctrl+Shift+Backspace/Delete= clear the whole logical line
+  (leaving the empty line in place).
+- After a list, a paragraph back at the normal level no longer
+  inherits the list item's indentation on RET: only lines indented
+  past the item marker count as continuations.
+- Caret painting no longer lands one character short on long
+  lines: the source->display mapping is now the exact inverse of
+  the shape-time table instead of a float interpolation that
+  truncated (e.g. 1/49*49 to 0, 55/107*107 to 54). Home/Ctrl-A on
+  a list continuation line also paints at the left margin.
 - In raw (source) mode, clicking a checkbox no longer toggles
   it: widget clicks (checkbox, TODO/priority badges, TBLFM
   recalc button, footnote jumps) are WYSIWYG-only, so in raw

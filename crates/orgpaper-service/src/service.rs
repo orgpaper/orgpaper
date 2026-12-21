@@ -119,12 +119,23 @@ pub struct OrgService {
     watcher_rx: Mutex<Option<mpsc::Receiver<Vec<PathBuf>>>>,
     _watcher: Mutex<Option<WatcherHandle>>,
     known_dirty: Mutex<HashSet<PathBuf>>,
+    /// Set only when this launch created `init.org` (first run):
+    /// the welcome document written next to it, to open at startup.
+    first_run_welcome: Option<PathBuf>,
 }
 
 impl OrgService {
     pub fn new(locations: Locations) -> Result<OrgService, String> {
+        // A run that finds no init.org is the first run: load_config
+        // generates it, and we add + pin + open welcome.org next to it.
+        let first_run = !locations.init_file.exists();
         let config = load_config(&locations)?;
         locations.ensure_dirs()?;
+        let first_run_welcome = if first_run {
+            Some(crate::config::ensure_first_run_files(&locations, &config)?)
+        } else {
+            None
+        };
         let index = Arc::new(Index::open(&locations.index_db)?);
         let platform = orgpaper_platform::platform();
         let spell = SpellService::load(
@@ -143,6 +154,7 @@ impl OrgService {
             watcher_rx: Mutex::new(None),
             _watcher: Mutex::new(None),
             known_dirty: Mutex::new(HashSet::new()),
+            first_run_welcome,
         })
     }
 
@@ -181,6 +193,27 @@ impl OrgService {
 
     pub fn locations(&self) -> &Locations {
         &self.locations
+    }
+
+    /// Welcome document to open when this launch was the first run
+    /// (it created `init.org`), else `None`.
+    pub fn first_run_welcome(&self) -> Option<PathBuf> {
+        self.first_run_welcome.clone()
+    }
+
+    /// Effective pinned files: `pinned_docs` from `init.org` first
+    /// (in their written order), then the runtime list in
+    /// `pinned.txt`, minus `- ` exclusions from that file.
+    pub fn pinned_docs(&self) -> Vec<PathBuf> {
+        crate::config::effective_pinned_docs(&self.locations, &self.config().pinned_docs)
+    }
+
+    /// Pin/unpin one file in the runtime pinned list (`pinned.txt`,
+    /// one path per line; `init.org` is never rewritten). Returns
+    /// the new effective pinned list.
+    pub fn set_pin(&self, path: &Path, pinned: bool) -> Result<Vec<PathBuf>, String> {
+        let init_pins = self.config().pinned_docs.clone();
+        crate::config::set_pin(&self.locations, &init_pins, path, pinned)
     }
 
     pub fn platform_name(&self) -> &'static str {
@@ -1400,6 +1433,8 @@ mod tests {
             user_dictionary: cfg_base.join("user-dictionary.txt"),
             spell_personal_dir: cfg_base.join("spell"),
             enchant_dir: cfg_base.join("enchant"),
+            welcome_file: cfg_base.join("welcome.org"),
+            pinned_file: cfg_base.join("pinned.txt"),
         };
         crate::config::save_init_org(&loc, &cfg).unwrap();
         OrgService::new(loc).unwrap()
@@ -1410,6 +1445,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn first_run_creates_welcome_and_pins_survive_restart() {
+        let dir = tempdir("first-run");
+        let cfg_base = dir.with_extension("cfg");
+        let _ = std::fs::remove_dir_all(&cfg_base);
+        let loc = Locations {
+            config_file: cfg_base.join("config.toml"),
+            init_file: cfg_base.join("init.org"),
+            index_db: cfg_base.join("index.sqlite"),
+            user_dictionary: cfg_base.join("user-dictionary.txt"),
+            spell_personal_dir: cfg_base.join("spell"),
+            enchant_dir: cfg_base.join("enchant"),
+            welcome_file: cfg_base.join("welcome.org"),
+            pinned_file: cfg_base.join("pinned.txt"),
+        };
+        // First run: init.org absent -> generated, welcome.org
+        // written next to it, pinned, and reported for opening.
+        let svc = OrgService::new(loc.clone()).unwrap();
+        let welcome = cfg_base.join("welcome.org");
+        assert_eq!(svc.first_run_welcome(), Some(welcome.clone()));
+        assert!(welcome.exists());
+        assert!(loc.init_file.exists());
+        assert_eq!(svc.pinned_docs(), vec![welcome.clone()]);
+        // pinned.txt is one path per line.
+        let pinned_text = std::fs::read_to_string(&loc.pinned_file).unwrap();
+        let paths: Vec<&str> = pinned_text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+            .collect();
+        assert_eq!(paths, vec![welcome.display().to_string().as_str()]);
+        // Pinning another file appends its line; unpinning the
+        // welcome file removes the line. Both persist.
+        let other = dir.join("other.org");
+        std::fs::write(&other, "* Other\n").unwrap();
+        let merged = svc.set_pin(&other, true).unwrap();
+        assert_eq!(merged, vec![welcome.clone(), other.clone()]);
+        let merged = svc.set_pin(&welcome, false).unwrap();
+        assert_eq!(merged, vec![other.clone()]);
+        drop(svc);
+        // Restart: no longer first run, pins still there.
+        let svc = OrgService::new(loc.clone()).unwrap();
+        assert_eq!(svc.first_run_welcome(), None);
+        assert_eq!(svc.pinned_docs(), vec![other]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg_base);
     }
 
     #[test]
@@ -1590,6 +1672,8 @@ mod tests {
             user_dictionary: cfg_base.join("user-dictionary.txt"),
             spell_personal_dir: cfg_base.join("spell"),
             enchant_dir: cfg_base.join("enchant"),
+            welcome_file: cfg_base.join("welcome.org"),
+            pinned_file: cfg_base.join("pinned.txt"),
         };
         crate::config::save_init_org(&loc, &cfg).unwrap();
         let svc = OrgService::new(loc).unwrap();

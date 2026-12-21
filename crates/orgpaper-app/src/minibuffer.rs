@@ -21,7 +21,20 @@ use crate::theme::Theme;
 
 actions!(
     minibuffer,
-    [MbBackspace, MbDelete, MbLeft, MbRight, MbHome, MbEnd,]
+    [
+        MbBackspace,
+        MbDelete,
+        MbBackspaceWord,
+        MbDeleteWord,
+        MbLeft,
+        MbRight,
+        MbWordLeft,
+        MbWordRight,
+        MbSelectWordLeft,
+        MbSelectWordRight,
+        MbHome,
+        MbEnd,
+    ]
 );
 
 /// Window corner radius for the bottom corners, published by the
@@ -44,8 +57,17 @@ pub fn bind_minibuffer_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", MbBackspace, Some("Minibuffer")),
         KeyBinding::new("delete", MbDelete, Some("Minibuffer")),
+        // Shift+Backspace/Delete are the ordinary keys.
+        KeyBinding::new("shift-backspace", MbBackspace, Some("Minibuffer")),
+        KeyBinding::new("shift-delete", MbDelete, Some("Minibuffer")),
+        KeyBinding::new("ctrl-backspace", MbBackspaceWord, Some("Minibuffer")),
+        KeyBinding::new("ctrl-delete", MbDeleteWord, Some("Minibuffer")),
         KeyBinding::new("left", MbLeft, Some("Minibuffer")),
         KeyBinding::new("right", MbRight, Some("Minibuffer")),
+        KeyBinding::new("ctrl-left", MbWordLeft, Some("Minibuffer")),
+        KeyBinding::new("ctrl-right", MbWordRight, Some("Minibuffer")),
+        KeyBinding::new("ctrl-shift-left", MbSelectWordLeft, Some("Minibuffer")),
+        KeyBinding::new("ctrl-shift-right", MbSelectWordRight, Some("Minibuffer")),
         KeyBinding::new("home", MbHome, Some("Minibuffer")),
         KeyBinding::new("end", MbEnd, Some("Minibuffer")),
     ]);
@@ -594,6 +616,18 @@ impl MinibufferView {
         self.head = self.state.input.len();
     }
 
+    /// Ctrl+Shift+Left: extend the region to the previous word.
+    pub fn extend_word_left(&mut self) {
+        self.selection_active = true;
+        self.head = crate::editor::word_backward_pos(&self.state.input, self.head);
+    }
+
+    /// Ctrl+Shift+Right: extend the region to the next word.
+    pub fn extend_word_right(&mut self) {
+        self.selection_active = true;
+        self.head = crate::editor::word_forward_pos(&self.state.input, self.head);
+    }
+
     /// Current selection range (anchor..head, ordered).
     pub fn selection_range(&self) -> (usize, usize) {
         (self.anchor.min(self.head), self.anchor.max(self.head))
@@ -738,6 +772,73 @@ impl MinibufferView {
             self.replace(a, b, "");
         }
         window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_backspace_word(
+        &mut self,
+        _: &MbBackspaceWord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        if a != b {
+            self.replace(a, b, "");
+        } else {
+            let t = crate::editor::word_backward_pos(&self.state.input, self.head);
+            if t < self.head {
+                let head = self.head;
+                self.replace(t, head, "");
+            }
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_delete_word(&mut self, _: &MbDeleteWord, window: &mut Window, cx: &mut Context<Self>) {
+        let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        if a != b {
+            self.replace(a, b, "");
+        } else {
+            let t = crate::editor::word_forward_pos(&self.state.input, self.head);
+            if t > self.head {
+                let head = self.head;
+                self.replace(head, t, "");
+            }
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_word_left(&mut self, _: &MbWordLeft, _w: &mut Window, cx: &mut Context<Self>) {
+        let t = crate::editor::word_backward_pos(&self.state.input, self.head);
+        self.move_head(t);
+        cx.notify();
+    }
+
+    fn on_word_right(&mut self, _: &MbWordRight, _w: &mut Window, cx: &mut Context<Self>) {
+        let t = crate::editor::word_forward_pos(&self.state.input, self.head);
+        self.move_head(t);
+        cx.notify();
+    }
+
+    fn on_select_word_left(
+        &mut self,
+        _: &MbSelectWordLeft,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_word_left();
+        cx.notify();
+    }
+
+    fn on_select_word_right(
+        &mut self,
+        _: &MbSelectWordRight,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_word_right();
         cx.notify();
     }
 
@@ -1419,6 +1520,12 @@ impl Render for MinibufferView {
             .cursor(gpui::CursorStyle::IBeam)
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_backspace_word))
+            .on_action(cx.listener(Self::on_delete_word))
+            .on_action(cx.listener(Self::on_word_left))
+            .on_action(cx.listener(Self::on_word_right))
+            .on_action(cx.listener(Self::on_select_word_left))
+            .on_action(cx.listener(Self::on_select_word_right))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_home))

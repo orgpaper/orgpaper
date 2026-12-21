@@ -28,6 +28,9 @@ pub struct Buffer {
     pub id: usize,
     /// `None` = scratch/untitled (never prompted to save on quit).
     pub path: Option<PathBuf>,
+    /// Display name for path-less buffers other than `*scratch*`
+    /// (e.g. the generated init.org example buffer).
+    pub name_override: Option<String>,
     pub text: String,
     saved_text: String,
     pub saved_hash: Option<u64>,
@@ -45,8 +48,29 @@ impl Buffer {
         Buffer {
             id,
             path: None,
+            name_override: None,
             text: String::new(),
             saved_text: String::new(),
+            saved_hash: None,
+            anchor: 0,
+            head: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit: None,
+            break_next_group: true,
+        }
+    }
+
+    /// Path-less buffer with pre-filled text (saved state = the
+    /// text, so it starts clean; saving prompts for a file like any
+    /// scratch buffer).
+    pub fn new_named_scratch(id: usize, name: String, text: String) -> Buffer {
+        Buffer {
+            id,
+            path: None,
+            name_override: Some(name),
+            saved_text: text.clone(),
+            text,
             saved_hash: None,
             anchor: 0,
             head: 0,
@@ -61,6 +85,7 @@ impl Buffer {
         Buffer {
             id,
             path: Some(path),
+            name_override: None,
             saved_text: text.clone(),
             text,
             saved_hash: Some(hash),
@@ -79,7 +104,10 @@ impl Buffer {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string()),
-            None => "*scratch*".to_string(),
+            None => self
+                .name_override
+                .clone()
+                .unwrap_or_else(|| "*scratch*".to_string()),
         }
     }
 

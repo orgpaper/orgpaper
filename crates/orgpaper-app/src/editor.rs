@@ -40,10 +40,21 @@ actions!(
     [
         EditorBackspace,
         EditorDelete,
+        EditorBackspaceWord,
+        EditorDeleteWord,
+        EditorKillWholeLine,
         EditorLeft,
         EditorRight,
         EditorUp,
         EditorDown,
+        EditorWordLeft,
+        EditorWordRight,
+        EditorSelectWordLeft,
+        EditorSelectWordRight,
+        EditorPrevParagraph,
+        EditorNextParagraph,
+        EditorSelectPrevParagraph,
+        EditorSelectNextParagraph,
         EditorSelectLeft,
         EditorSelectRight,
         EditorSelectUp,
@@ -66,10 +77,30 @@ pub fn bind_editor_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", EditorBackspace, Some("Editor")),
         KeyBinding::new("delete", EditorDelete, Some("Editor")),
+        // Shift+Backspace/Delete are the ordinary keys (no wider
+        // match in GPUI otherwise: the chord falls through unbound).
+        KeyBinding::new("shift-backspace", EditorBackspace, Some("Editor")),
+        KeyBinding::new("shift-delete", EditorDelete, Some("Editor")),
+        // Ctrl+Backspace/Delete delete by word (like M-Backspace/M-d);
+        // Ctrl+Shift+Backspace/Delete clear the whole logical line,
+        // leaving the empty line (and its newline) in place.
+        KeyBinding::new("ctrl-backspace", EditorBackspaceWord, Some("Editor")),
+        KeyBinding::new("ctrl-delete", EditorDeleteWord, Some("Editor")),
+        KeyBinding::new("ctrl-shift-backspace", EditorKillWholeLine, Some("Editor")),
+        KeyBinding::new("ctrl-shift-delete", EditorKillWholeLine, Some("Editor")),
         KeyBinding::new("left", EditorLeft, Some("Editor")),
         KeyBinding::new("right", EditorRight, Some("Editor")),
         KeyBinding::new("up", EditorUp, Some("Editor")),
         KeyBinding::new("down", EditorDown, Some("Editor")),
+        // Word/paragraph motion (Shift extends the selection).
+        KeyBinding::new("ctrl-left", EditorWordLeft, Some("Editor")),
+        KeyBinding::new("ctrl-right", EditorWordRight, Some("Editor")),
+        KeyBinding::new("ctrl-shift-left", EditorSelectWordLeft, Some("Editor")),
+        KeyBinding::new("ctrl-shift-right", EditorSelectWordRight, Some("Editor")),
+        KeyBinding::new("ctrl-up", EditorPrevParagraph, Some("Editor")),
+        KeyBinding::new("ctrl-down", EditorNextParagraph, Some("Editor")),
+        KeyBinding::new("ctrl-shift-up", EditorSelectPrevParagraph, Some("Editor")),
+        KeyBinding::new("ctrl-shift-down", EditorSelectNextParagraph, Some("Editor")),
         KeyBinding::new("shift-left", EditorSelectLeft, Some("Editor")),
         KeyBinding::new("shift-right", EditorSelectRight, Some("Editor")),
         KeyBinding::new("shift-up", EditorSelectUp, Some("Editor")),
@@ -215,6 +246,11 @@ struct TextVisual {
     /// used for the caret on empty lines whose trimmed segments
     /// produce no rows at all.
     base_x_offset: f32,
+    /// List-continuation shift component of `base_x_offset` (0 when
+    /// the line is not a continuation). A caret inside the trimmed
+    /// leading whitespace paints at the left margin instead — see
+    /// `position_for_src`.
+    cont_px: f32,
 }
 
 impl TextVisual {
@@ -250,6 +286,21 @@ impl TextVisual {
             self.rows[last].width + self.rows[last].x_offset,
             last as f32 * self.line_height,
         )
+    }
+
+    /// Visual `(row_idx, x, y_local)` for a source byte offset.
+    /// Offsets inside the trimmed leading whitespace of a
+    /// continuation line (before the first painted segment) paint
+    /// at the left margin, so Home/Ctrl-A visibly reaches the
+    /// beginning of the line instead of the text column.
+    fn position_for_src(&self, src: usize) -> (usize, f32, f32) {
+        let disp = src_to_disp(self, src);
+        let (row, x, y) = self.position_for_disp(disp);
+        let first_src = self.disp_to_src.first().copied().unwrap_or(self.src_start);
+        if src < first_src && self.cont_px > 0.0 {
+            return (row, (x - self.cont_px).max(0.0), y);
+        }
+        (row, x, y)
     }
 
     /// Display byte index for a point in logical-line coordinates.
@@ -366,6 +417,7 @@ fn adjust_visual(
         block: line.block,
         caret_style,
         base_x_offset: template.base_x_offset,
+        cont_px: template.cont_px,
     })
 }
 
@@ -2796,8 +2848,7 @@ impl EditorView {
             let top = cache.y_tops[ei];
             match entry {
                 LayoutEntry::Text(t) if caret >= t.src_start && caret <= t.src_end => {
-                    let disp = src_to_disp(t, caret);
-                    let (_row, x, y_local) = t.position_for_disp(disp);
+                    let (_row, x, y_local) = t.position_for_src(caret);
                     let (x, y) = (x, top + y_local);
                     cur_pos = Some((x, y, t.line_height));
                     break;
@@ -3048,6 +3099,135 @@ impl EditorView {
         self.arm_goggle();
         self.buffer.delete_forward();
         self.after_text_change(cx);
+    }
+
+    /// Ctrl+Backspace: delete the word before the caret (the
+    /// selection, when there is one). Kill-ring semantics match
+    /// M-Backspace (`kill_word`).
+    fn on_backspace_word(
+        &mut self,
+        _: &EditorBackspaceWord,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.yank_span = None;
+        self.mark_mode = false;
+        if self.buffer.anchor != self.buffer.head && self.buffer.delete_selection(Group::New) {
+            self.last_was_kill = false;
+            self.after_text_change(cx);
+            return;
+        }
+        self.kill_word(false, cx);
+    }
+
+    /// Ctrl+Delete: delete the word after the caret.
+    fn on_delete_word(&mut self, _: &EditorDeleteWord, _w: &mut Window, cx: &mut Context<Self>) {
+        self.yank_span = None;
+        self.mark_mode = false;
+        if self.buffer.anchor != self.buffer.head && self.buffer.delete_selection(Group::New) {
+            self.last_was_kill = false;
+            self.after_text_change(cx);
+            return;
+        }
+        self.kill_word(true, cx);
+    }
+
+    /// Ctrl+Shift+Backspace/Delete: clear the whole logical line,
+    /// leaving an empty line behind (the newline itself stays, so
+    /// the following line is untouched) with the caret on it. In a
+    /// live table cell only the cell content is cleared.
+    fn on_kill_whole_line(
+        &mut self,
+        _: &EditorKillWholeLine,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.yank_span = None;
+        if !self.source_mode
+            && let Some((rs, re)) = self.table_cell_at_caret().map(|(_, _, _, range)| range)
+            && rs < re
+        {
+            self.kill_range(rs, re, cx);
+            return;
+        }
+        let caret = self.buffer.cursor();
+        let line_start = self.buffer.text[..caret]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let line_end = self.buffer.text[caret..]
+            .find('\n')
+            .map(|i| caret + i)
+            .unwrap_or(self.buffer.text.len());
+        if line_start < line_end {
+            self.kill_range(line_start, line_end, cx);
+        } else {
+            self.buffer.collapse(line_start);
+            self.mark_mode = false;
+            cx.notify();
+        }
+    }
+
+    fn on_word_left(&mut self, _: &EditorWordLeft, _w: &mut Window, cx: &mut Context<Self>) {
+        self.move_word_extend(false, false, cx);
+    }
+
+    fn on_word_right(&mut self, _: &EditorWordRight, _w: &mut Window, cx: &mut Context<Self>) {
+        self.move_word_extend(true, false, cx);
+    }
+
+    fn on_select_word_left(
+        &mut self,
+        _: &EditorSelectWordLeft,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_word_extend(false, true, cx);
+    }
+
+    fn on_select_word_right(
+        &mut self,
+        _: &EditorSelectWordRight,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_word_extend(true, true, cx);
+    }
+
+    fn on_prev_paragraph(
+        &mut self,
+        _: &EditorPrevParagraph,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_paragraph(false, false, cx);
+    }
+
+    fn on_next_paragraph(
+        &mut self,
+        _: &EditorNextParagraph,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_paragraph(true, false, cx);
+    }
+
+    fn on_select_prev_paragraph(
+        &mut self,
+        _: &EditorSelectPrevParagraph,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_paragraph(false, true, cx);
+    }
+
+    fn on_select_next_paragraph(
+        &mut self,
+        _: &EditorSelectNextParagraph,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_paragraph(true, true, cx);
     }
 
     fn on_left(&mut self, _: &EditorLeft, _w: &mut Window, cx: &mut Context<Self>) {
@@ -3705,17 +3885,54 @@ impl EditorView {
     }
 
     pub fn move_word(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.move_word_extend(forward, false, cx);
+    }
+
+    /// Word motion (M-f/M-b, Ctrl+Left/Right); `extend` (Ctrl+Shift)
+    /// keeps the anchor and moves the head, like mark mode.
+    pub fn move_word_extend(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
         let caret = self.buffer.cursor();
         let target = if forward {
             word_forward_pos(&self.buffer.text, caret)
         } else {
             word_backward_pos(&self.buffer.text, caret)
         };
-        if self.mark_mode {
+        if extend || self.mark_mode {
             self.buffer.set_head(target);
         } else {
             self.buffer.collapse(target);
         }
+        self.last_was_kill = false;
+        self.yank_span = None;
+        cx.notify();
+    }
+
+    /// Paragraph motion (Ctrl+Up/Down): to the start of the previous
+    /// paragraph (or of the current paragraph when already past its
+    /// start), resp. to the start of the next paragraph. Paragraphs
+    /// are separated by blank lines. `extend` keeps the anchor.
+    pub fn move_paragraph(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+        // Inside a live table cell, vertical widget motion wins
+        // (same column, adjacent row) over raw paragraph jumps.
+        if !extend
+            && !self.mark_mode
+            && self.buffer.anchor == self.buffer.head
+            && self.table_vertical(if forward { 1 } else { -1 }, cx)
+        {
+            return;
+        }
+        let caret = self.buffer.cursor();
+        let target = if forward {
+            next_paragraph_pos(&self.buffer.text, caret)
+        } else {
+            prev_paragraph_pos(&self.buffer.text, caret)
+        };
+        if extend || self.mark_mode {
+            self.buffer.set_head(target);
+        } else {
+            self.buffer.collapse(target);
+        }
+        self.table_nav = None;
         self.last_was_kill = false;
         self.yank_span = None;
         cx.notify();
@@ -6121,25 +6338,16 @@ impl EditorView {
         } else {
             0.0
         };
-        // Hanging-indent anchor (list item text column), interpolated
-        // over the segment breakpoints built above.
+        // Hanging-indent anchor (list item text column): the same
+        // exact inverse mapping caret painting uses (see src_to_disp).
         let hang_disp: Option<usize> = line.hang_src.map(|hs| {
-            let mut idx = 0usize;
-            for (i, (s, _)) in breakpoints.iter().enumerate() {
-                if *s <= hs {
-                    idx = i;
-                } else {
-                    break;
-                }
+            if disp_to_src.len() <= 1 {
+                0
+            } else {
+                disp_to_src
+                    .partition_point(|&s| s < hs)
+                    .min(disp_to_src.len() - 1)
             }
-            let (s0, d0) = breakpoints[idx];
-            if idx + 1 < breakpoints.len() {
-                let (s1, d1) = breakpoints[idx + 1];
-                if s1 > s0 && d1 >= d0 {
-                    return d0 + hs.saturating_sub(s0) * (d1 - d0) / (s1 - s0);
-                }
-            }
-            d0 + hs.saturating_sub(s0)
         });
         let rows: Vec<Rc<VisualRow>> = if display.is_empty() {
             Vec::new()
@@ -6255,6 +6463,7 @@ impl EditorView {
             block: line.block,
             caret_style,
             base_x_offset: indent_px + cont_px,
+            cont_px,
         });
         self.shape_cache.insert(
             cache_key,
@@ -6788,35 +6997,21 @@ fn spell_splits(seg: &Seg, ranges: &[(usize, usize)]) -> Vec<(usize, usize, bool
 }
 
 fn src_to_disp(t: &TextVisual, offset: usize) -> usize {
-    // Find segment breakpoint at or before offset, interpolate to next.
-    let bp = &t.breakpoints;
-    if bp.is_empty() {
+    // Exact inverse of the disp->src table built at shape time
+    // (per-char for plain segments, per-char proportional for
+    // transformed ones — the same mapping click handling uses, so
+    // caret, selection and clicks always agree). The previous
+    // breakpoint interpolation computed
+    // `(offset - s0) as f64 / (s1 - s0) * (d1 - d0)` and truncated
+    // to `usize`: whenever the float product lands just below an
+    // integer (e.g. 4/17*17 = 3.999…), the caret painted one
+    // character short of its true position.
+    let table = &t.disp_to_src;
+    if table.len() <= 1 {
         return 0;
     }
-    let mut idx = 0;
-    for (i, (s, _)) in bp.iter().enumerate() {
-        if *s <= offset {
-            idx = i;
-        } else {
-            break;
-        }
-    }
-    let (s0, d0) = bp[idx];
-    // Offset before the first breakpoint (list continuation lines
-    // have their leading spaces trimmed, so the first segment can
-    // start after the line start): clamp instead of underflowing.
-    if offset < s0 {
-        return d0;
-    }
-    if idx + 1 >= bp.len() {
-        return d0 + (offset - s0).min(t.disp_to_src.len());
-    }
-    let (s1, d1) = bp[idx + 1];
-    if s1 == s0 {
-        return d0;
-    }
-    let frac = (offset - s0) as f64 / (s1 - s0) as f64;
-    d0 + ((d1 - d0) as f64 * frac) as usize
+    let offset = offset.max(t.src_start);
+    table.partition_point(|&s| s < offset).min(table.len() - 1)
 }
 
 /// Everything follow-time link resolution needs about the link at
@@ -6953,7 +7148,18 @@ pub fn list_parent_item(text: &str, caret: usize) -> Option<ListInfo> {
             return None;
         }
         if let Some(info) = list_item_at(text, prev_start) {
-            return Some(info);
+            // The caret's line owns this item only when it is
+            // indented past the item's marker (a real continuation).
+            // At or left of the marker level the user has returned
+            // to the normal paragraph level after the list: RET
+            // there is a plain newline, not an indented
+            // continuation. Keep scanning upward so an outer item
+            // (nested lists) can still own the line.
+            if cur_indent > info.indent.len() {
+                return Some(info);
+            }
+            line_end = prev_start;
+            continue;
         }
         let indent = prev_line.len() - prev_line.trim_start_matches([' ', '\t']).len();
         if indent < cur_indent {
@@ -7108,6 +7314,93 @@ pub fn word_backward_pos(text: &str, pos: usize) -> usize {
         idx -= prev.len_utf8();
     }
     idx
+}
+
+/// `(line_start, line_end)` of the logical line containing `pos`
+/// (`line_end` excludes the newline).
+fn logical_line_bounds(text: &str, pos: usize) -> (usize, usize) {
+    let pos = pos.min(text.len());
+    let start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = text[pos..]
+        .find('\n')
+        .map(|i| pos + i)
+        .unwrap_or(text.len());
+    (start, end)
+}
+
+fn line_is_blank(text: &str, start: usize, end: usize) -> bool {
+    text[start..end].trim().is_empty()
+}
+
+/// Start of the blank-line-delimited paragraph containing `pos`.
+fn paragraph_start_before(text: &str, pos: usize) -> usize {
+    let (mut start, _) = logical_line_bounds(text, pos);
+    while start > 0 {
+        let prev_end = start - 1; // index of the '\n'
+        let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if line_is_blank(text, prev_start, prev_end) {
+            break;
+        }
+        start = prev_start;
+    }
+    start
+}
+
+/// Ctrl+Up target: paragraph start when past it, else the start of
+/// the previous paragraph (0 when there is none).
+pub fn prev_paragraph_pos(text: &str, caret: usize) -> usize {
+    let caret = caret.min(text.len());
+    let cur_start = paragraph_start_before(text, caret);
+    if caret > cur_start {
+        return cur_start;
+    }
+    let mut pos = cur_start;
+    while pos > 0 {
+        let prev_end = pos - 1;
+        let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if !line_is_blank(text, prev_start, prev_end) {
+            return paragraph_start_before(text, prev_start);
+        }
+        pos = prev_start;
+    }
+    0
+}
+
+/// Ctrl+Down target: start of the next paragraph (buffer end when
+/// there is none).
+pub fn next_paragraph_pos(text: &str, caret: usize) -> usize {
+    let caret = caret.min(text.len());
+    let (_, mut end) = logical_line_bounds(text, caret);
+    // Walk to the end of the current paragraph.
+    loop {
+        if end >= text.len() {
+            return text.len();
+        }
+        let next_start = end + 1;
+        let next_end = text[next_start..]
+            .find('\n')
+            .map(|i| next_start + i)
+            .unwrap_or(text.len());
+        if line_is_blank(text, next_start, next_end) {
+            break;
+        }
+        end = next_end;
+    }
+    // Skip blank lines to the next paragraph's first line.
+    let mut start = end + 1;
+    loop {
+        if start >= text.len() {
+            return text.len();
+        }
+        let le = text[start..]
+            .find('\n')
+            .map(|i| start + i)
+            .unwrap_or(text.len());
+        if !line_is_blank(text, start, le) {
+            return start;
+        }
+        start = le + 1;
+    }
 }
 
 /// Word range ending at or before `pos` (for transpose-words).
@@ -7944,6 +8237,7 @@ fn placeholder_text_visual(
         block: line.block,
         caret_style: None,
         base_x_offset: 0.0,
+        cont_px: 0.0,
     }
 }
 
@@ -8642,8 +8936,7 @@ fn paint_layout(
                 };
                 // Caret candidate (painted once after the loop).
                 if focused && caret_rect.is_none() && caret >= t.src_start && caret <= t.src_end {
-                    let disp = src_to_disp(t, caret);
-                    let (_row, x, y_local) = t.position_for_disp(disp);
+                    let (_row, x, y_local) = t.position_for_src(caret);
                     let quad = Bounds::new(
                         point(entry_origin.x + px(x), entry_origin.y + px(y_local)),
                         size(px(2.0), px(t.line_height)),
@@ -9417,6 +9710,17 @@ impl Render for EditorView {
             .size_full()
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_backspace_word))
+            .on_action(cx.listener(Self::on_delete_word))
+            .on_action(cx.listener(Self::on_kill_whole_line))
+            .on_action(cx.listener(Self::on_word_left))
+            .on_action(cx.listener(Self::on_word_right))
+            .on_action(cx.listener(Self::on_select_word_left))
+            .on_action(cx.listener(Self::on_select_word_right))
+            .on_action(cx.listener(Self::on_prev_paragraph))
+            .on_action(cx.listener(Self::on_next_paragraph))
+            .on_action(cx.listener(Self::on_select_prev_paragraph))
+            .on_action(cx.listener(Self::on_select_next_paragraph))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_up))
@@ -9691,9 +9995,8 @@ impl EditorView {
                     if end < t.src_start || start > t.src_end {
                         continue;
                     }
-                    let da = src_to_disp(t, start.max(t.src_start));
                     let db = src_to_disp(t, end.min(t.src_end));
-                    let (ra, xa, ya) = t.position_for_disp(da);
+                    let (ra, xa, ya) = t.position_for_src(start.max(t.src_start));
                     let (rb, xb, _) = t.position_for_disp(db);
                     let _ = (ra, rb);
                     return Some(Bounds::new(
@@ -9974,6 +10277,56 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_motion_positions() {
+        let t = "one two\nstill one\n\nthree\n\n\nfour five\n";
+        let three = t.find("three").unwrap();
+        let four = t.find("four").unwrap();
+        // Past the paragraph start: jump to it.
+        assert_eq!(prev_paragraph_pos(t, t.find("still").unwrap()), 0);
+        assert_eq!(prev_paragraph_pos(t, three + 2), three);
+        // At a paragraph start: jump to the previous paragraph.
+        assert_eq!(prev_paragraph_pos(t, three), 0);
+        assert_eq!(prev_paragraph_pos(t, four), three);
+        assert_eq!(prev_paragraph_pos(t, 0), 0);
+        // Down: start of the next paragraph.
+        assert_eq!(next_paragraph_pos(t, 0), three);
+        assert_eq!(next_paragraph_pos(t, three), four);
+        assert_eq!(next_paragraph_pos(t, four), t.len());
+    }
+
+    #[test]
+    fn src_to_disp_is_exact() {
+        // Regression: breakpoint float interpolation truncated
+        // 4/17*17 to 3, painting the caret one char short.
+        let plain = |src_start: usize, disp_to_src: Vec<usize>| TextVisual {
+            line_idx: 0,
+            rows: Vec::new(),
+            line_height: 20.0,
+            disp_to_src: Rc::new(disp_to_src),
+            breakpoints: Rc::new(Vec::new()),
+            src_start,
+            src_end: src_start + 17,
+            height: 20.0,
+            block: BlockClass::Body,
+            caret_style: None,
+            base_x_offset: 0.0,
+            cont_px: 0.0,
+        };
+        let identity: Vec<usize> = (100..=117).collect();
+        let t = plain(100, identity);
+        assert_eq!(src_to_disp(&t, 100), 0);
+        assert_eq!(src_to_disp(&t, 104), 4);
+        assert_eq!(src_to_disp(&t, 117), 17);
+        // Transformed segment (17 source bytes, 16 display bytes):
+        // per-char proportional points, inverted exactly.
+        let mut prop: Vec<usize> = (0..=16).map(|d| 100 + d * 17 / 16).collect();
+        *prop.last_mut().unwrap() = 117;
+        let t = plain(100, prop);
+        assert_eq!(src_to_disp(&t, 104), 4);
+        assert_eq!(src_to_disp(&t, 117), 16);
+    }
+
+    #[test]
     fn list_parent_stops_at_heading() {
         // Continuation line still finds its item…
         let t = "- apple\n  continued\n";
@@ -9983,6 +10336,16 @@ mod tests {
         assert!(list_parent_item(t2, t2.len() - 1).is_none());
         let t3 = "- apple\ncontinued\n* Gamma\nx\n";
         assert!(list_parent_item(t3, t3.len() - 1).is_none());
+        // A paragraph back at the normal level after a list is not
+        // a continuation of the last item (no spurious indent on
+        // the next RET), at any point on that paragraph line.
+        let t4 = "- a\n- b\n\nA paragraph at the normal level\n";
+        assert!(list_parent_item(t4, t4.len() - 1).is_none());
+        let t5 = "- =\nNext line here\n";
+        assert!(list_parent_item(t5, t5.find("Next").unwrap()).is_none());
+        // …while a genuinely indented continuation still belongs.
+        let t6 = "- apple\n  continued\n";
+        assert!(list_parent_item(t6, t6.len() - 1).is_some());
     }
 
     #[test]

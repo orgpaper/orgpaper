@@ -10,7 +10,9 @@ Status snapshot: 2026-12-19.
 
 * What the panel shows today
 
-Three tabs (keys in parentheses), =C-c a= toggles the panel:
+Three tabs (keys in parentheses); the panel toggles with the
+modeline button, =M-x org-agenda=, or an explicitly configured
+=agenda_key= in =init.org= (no default keybinding):
 
 | Tab (key)        | Core view                | Content                            |
 |------------------+--------------------------+------------------------------------|

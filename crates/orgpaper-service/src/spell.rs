@@ -79,13 +79,14 @@ impl DictionaryRegistry {
     /// discovered dictionary for the same language.
     pub fn discover(
         search_dirs: &[PathBuf],
-        explicit: &HashMap<String, PathBuf>,
+        explicit: &crate::config::SpellPathConfig,
     ) -> DictionaryRegistry {
         let mut infos: Vec<DictionaryInfo> = Vec::new();
         let mut diagnostics: Vec<DictionaryDiagnostic> = Vec::new();
         let mut seen: HashSet<LanguageId> = HashSet::new();
 
-        let mut explicit_sorted: Vec<(&String, &PathBuf)> = explicit.iter().collect();
+        let explicit_map = explicit.explicit_map();
+        let mut explicit_sorted: Vec<(&String, &PathBuf)> = explicit_map.iter().collect();
         explicit_sorted.sort_by(|a, b| a.0.cmp(b.0));
         for (key, raw_path) in explicit_sorted {
             let Some(id) = LanguageId::parse(key) else {
@@ -136,7 +137,80 @@ impl DictionaryRegistry {
             });
         }
 
-        for dir in search_dirs {
+        // Plain spell_path entries (string or list form): a directory
+        // is scanned for dictionaries (priority right after the map,
+        // before system dirs, marked explicit); a `.dic` file names
+        // its own language by stem; anything else is an error.
+        let mut spell_dirs: Vec<PathBuf> = Vec::new();
+        for raw_path in explicit.extra_paths() {
+            let path = expand_tilde(&raw_path);
+            if path.is_dir() {
+                spell_dirs.push(path);
+                continue;
+            }
+            let is_dic_file = path
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("dic") || e.eq_ignore_ascii_case("aff"))
+                .unwrap_or(false);
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let id = if is_dic_file {
+                LanguageId::from_dic_stem(stem)
+            } else {
+                None
+            };
+            let Some(id) = id else {
+                diagnostics.push(DictionaryDiagnostic {
+                    language: None,
+                    path: Some(path.clone()),
+                    message: format!(
+                        "spell_path {:?} is not a dictionary directory or .dic file",
+                        raw_path.display().to_string()
+                    ),
+                    error: true,
+                });
+                continue;
+            };
+            let dic_path = if path
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("aff"))
+                .unwrap_or(false)
+            {
+                path.with_extension("dic")
+            } else {
+                path.clone()
+            };
+            let aff_path = dic_path.with_extension("aff");
+            if !dic_path.is_file() || !aff_path.is_file() {
+                let missing = if !dic_path.is_file() {
+                    format!("dictionary not found at {}", dic_path.display())
+                } else {
+                    format!("affix file not found at {}", aff_path.display())
+                };
+                diagnostics.push(DictionaryDiagnostic {
+                    language: Some(id.clone()),
+                    path: Some(dic_path.clone()),
+                    message: format!("{id}: {missing} (spell_path)"),
+                    error: true,
+                });
+                seen.insert(id);
+                continue;
+            }
+            if seen.insert(id.clone()) {
+                infos.push(DictionaryInfo {
+                    id,
+                    dic_path,
+                    aff_path,
+                    explicit: true,
+                });
+            }
+        }
+
+        let scan_dirs: Vec<(PathBuf, bool)> = spell_dirs
+            .iter()
+            .map(|d| (d.clone(), true))
+            .chain(search_dirs.iter().map(|d| (d.clone(), false)))
+            .collect();
+        for (dir, dir_explicit) in &scan_dirs {
             let Ok(rd) = std::fs::read_dir(dir) else {
                 continue;
             };
@@ -175,7 +249,7 @@ impl DictionaryRegistry {
                     id,
                     dic_path: path,
                     aff_path,
-                    explicit: false,
+                    explicit: *dir_explicit,
                 });
             }
         }
@@ -455,7 +529,7 @@ pub struct SpellService {
 impl SpellService {
     pub fn load(
         search_dirs: &[PathBuf],
-        explicit: &HashMap<String, PathBuf>,
+        explicit: &crate::config::SpellPathConfig,
         enchant_dir: &Path,
         own_dir: &Path,
         legacy_path: Option<&Path>,
@@ -730,7 +804,7 @@ mod tests {
         std::fs::write(dir.join("legacy.txt"), "orgmode\n").unwrap();
         std::fs::write(dir.join("enchant/uk_UA.dic"), "енчант\n").unwrap();
 
-        let explicit: HashMap<String, PathBuf> = HashMap::new();
+        let explicit = crate::config::SpellPathConfig::default();
         let mut svc = SpellService::load(
             std::slice::from_ref(&dir),
             &explicit,
@@ -774,8 +848,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         write_dict(&dir, "en_US", &["hello"]);
-        let mut explicit: HashMap<String, PathBuf> = HashMap::new();
-        explicit.insert("en_US".into(), dir.join("nowhere.dic"));
+        let mut explicit_map: HashMap<String, PathBuf> = HashMap::new();
+        explicit_map.insert("en_US".into(), dir.join("nowhere.dic"));
+        let explicit = crate::config::SpellPathConfig::Map(explicit_map);
         let svc = SpellService::load(
             std::slice::from_ref(&dir),
             &explicit,
@@ -795,6 +870,36 @@ mod tests {
             !svc.languages().contains(&lid("en_US")),
             "{:?}",
             svc.languages()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spell_path_directory_and_file_paths_load() {
+        let dir = std::env::temp_dir().join(format!("orgpaper-spellpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dicts")).unwrap();
+        write_dict(&dir.join("dicts"), "en_US", &["hello"]);
+        write_dict(&dir.join("dicts"), "uk_UA", &["привіт"]);
+        write_dict(&dir, "de_DE", &["hallo"]);
+        // Directory form: every dictionary in it is available.
+        let by_dir = crate::config::SpellPathConfig::Paths(vec![dir.join("dicts")]);
+        let svc = SpellService::load(&[], &by_dir, &dir.join("enchant"), &dir.join("own"), None);
+        assert_eq!(svc.languages(), vec![lid("en_US"), lid("uk_UA")]);
+        assert!(svc.check("hello", &[lid("en_US")]));
+        assert!(svc.check("привіт", &[lid("uk_UA")]));
+        // Single-file form: only that dictionary, language from stem.
+        let by_file = crate::config::SpellPathConfig::Paths(vec![dir.join("de_DE.dic")]);
+        let svc = SpellService::load(&[], &by_file, &dir.join("enchant"), &dir.join("own"), None);
+        assert_eq!(svc.languages(), vec![lid("de_DE")]);
+        assert!(svc.check("hallo", &[lid("de_DE")]));
+        // A bogus path is an error diagnostic, not a silent skip.
+        let bogus = crate::config::SpellPathConfig::Paths(vec![dir.join("nope")]);
+        let svc = SpellService::load(&[], &bogus, &dir.join("enchant"), &dir.join("own"), None);
+        assert!(
+            svc.diagnostics().iter().any(|d| d.error),
+            "{:?}",
+            svc.diagnostics()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -822,7 +927,7 @@ mod tests {
         std::fs::write(dir.join("ru_RU.aff"), "SET KOI8-R\n").unwrap();
         let svc = SpellService::load(
             std::slice::from_ref(&dir),
-            &HashMap::new(),
+            &crate::config::SpellPathConfig::default(),
             &dir.join("enchant"),
             &dir.join("own"),
             None,
@@ -845,7 +950,7 @@ mod tests {
         write_dict(&dir, "uk_UA", &["привіт"]);
         let svc = SpellService::load(
             std::slice::from_ref(&dir),
-            &HashMap::new(),
+            &crate::config::SpellPathConfig::default(),
             &dir.join("enchant"),
             &dir.join("own"),
             None,
