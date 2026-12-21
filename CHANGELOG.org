@@ -11,6 +11,8 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+** [0.5.0] -- 2026-12-21
+
 *** Added
 
 - Per-buffer spellcheck languages with a real modeline button:
@@ -26,7 +28,14 @@ This changelog is written in Org syntax, like the rest of the project's document
   never in system dictionaries. Dictionaries for =en_US= and
   =en_GB= are distinct now, and a bad explicit =spell_path=
   entry is reported instead of silently replaced. =code= and
-  =verbatim= markup is no longer spellchecked.
+  =verbatim= markup is no longer spellchecked. The same
+  actions are available from =M-x= as =spell-change-languages=
+  and =spell-toggle=.
+- Split dividers can be dragged with the mouse: the 1px rule
+  between panes is a 9px hit strip with a resize cursor and
+  hover accent. The keyboard resize commands are unchanged.
+- Hovering a truncated file or folder name in Files shows
+  the full untruncated name in a tooltip.
 - Overlay scrollbars in the GNOME/macOS style: a thin thumb over the
   right edge of buffer panes, the agenda list, the editor/context
   menus and the minibuffer candidate list (=M-x=). The thumb appears
@@ -44,6 +53,14 @@ This changelog is written in Org syntax, like the rest of the project's document
   pill above the chevron (it read as a stray scrollbar thumb); the
   chevron, hover highlight, click-to-toggle and drag-to-resize are
   unchanged.
+- Pin =orgpaper-core= to =v0.4.0=.
+- Files context menu no longer offers "Open Containing
+  Folder in Files" (the folder is already on screen); the
+  Buffers menu offers the same action as "Open in Files".
+- Plain sidebar clicks (Files, Pinned, Recent) always
+  replace the window's buffer; Ctrl/Cmd+click still opens
+  a split. Previously a dirty current buffer turned the
+  click into a split instead.
 
 *** Fixed
 
@@ -51,6 +68,17 @@ This changelog is written in Org syntax, like the rest of the project's document
   the selected entry: the selected-row reveal now runs only after
   programmatic selection changes instead of on every render, which
   kept pulling the scroll offset back to the selected row.
+- Spell languages re-resolve on save: edits to
+  =#+SPELL_LANGUAGES:=, =#+LANGUAGE:= or Local Variables apply
+  immediately after saving instead of only after reopening.
+- Misspelling underlines track their words while typing above
+  or before them, instead of lagging until input pauses.
+- The editor context menu's Spelling/Insert submenu no longer
+  flashes and vanishes at the window edge: the popup resize on
+  drill-in is deferred to mouse-up.
+- Crash when shaping a continuation line of a list item whose
+  text starts on a later line than its bullet (empty bullet
+  line): the measured indent prefix contained a newline.
 
 ** [0.4.2] -- 2026-12-20
 
