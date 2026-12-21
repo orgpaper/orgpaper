@@ -415,6 +415,13 @@ impl OrgService {
         fsio::hash_file(path).ok()
     }
 
+    /// The parent directory of `path` when it does not exist yet
+    /// (see [`fsio::missing_parent_dir`]): the save prompt asks
+    /// whether to create it instead of failing the write.
+    pub fn missing_parent_dir(&self, path: &Path) -> Option<PathBuf> {
+        fsio::missing_parent_dir(path)
+    }
+
     pub fn read_file(&self, path: &Path) -> Result<(String, u64), String> {
         let text = fsio::read_text(path)?;
         Ok((text.clone(), fsio::hash_text(&text)))
@@ -456,6 +463,23 @@ impl OrgService {
             return Err(format!("already exists: {}", path.display()));
         }
         std::fs::create_dir_all(path).map_err(|e| format!("cannot create {}: {e}", path.display()))
+    }
+
+    /// Emacs `make-directory` with parents: create `path` and any
+    /// missing parents. Returns `Ok(true)` when `path` already was
+    /// a directory (no error, like Emacs), `Ok(false)` when it was
+    /// created. Errors when something non-directory is in the way
+    /// or creation fails.
+    pub fn make_directory(&self, path: &Path) -> Result<bool, String> {
+        if path.is_dir() {
+            return Ok(true);
+        }
+        if path.symlink_metadata().is_ok() {
+            return Err(format!("{} exists and is not a directory", path.display()));
+        }
+        std::fs::create_dir_all(path)
+            .map(|()| false)
+            .map_err(|e| format!("cannot create {}: {e}", path.display()))
     }
 
     // -- filesystem operations (rename/move/copy for Files) -------------------
@@ -1516,6 +1540,31 @@ mod tests {
         assert!(archived.contains(":ARCHIVE_TIME:"), "{archived}");
         let remaining = std::fs::read_to_string(&file).unwrap();
         assert!(!remaining.contains("Old"), "{remaining}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn make_directory_creates_parents_and_tolerates_existing() {
+        let dir = tempdir("mkdir");
+        let svc = test_service(&dir);
+        let nested = dir.join("a/b/c");
+        // Missing parents are created along with the directory.
+        assert_eq!(
+            svc.missing_parent_dir(&nested.join("f.org")),
+            Some(nested.clone())
+        );
+        assert!(!svc.make_directory(&nested).unwrap());
+        assert!(nested.is_dir());
+        assert_eq!(svc.missing_parent_dir(&nested.join("f.org")), None);
+        // Emacs: an already-existing directory is not an error.
+        assert!(svc.make_directory(&nested).unwrap());
+        // A regular file in the way is an error.
+        let file = dir.join("plain");
+        std::fs::write(&file, "*x*\n").unwrap();
+        let err = svc.make_directory(&file).unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+        // ...including as a missing intermediate component.
+        assert!(svc.make_directory(&file.join("sub")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

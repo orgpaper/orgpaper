@@ -11,6 +11,18 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+*** Added
+
+- Saving a buffer whose directory does not exist yet (e.g. =C-x C-f=
+  on a new file in a new directory) now asks =Directory ... does not
+  exist; create it?= instead of failing with an io error; answering
+  yes creates the directory and its parents, then completes the
+  save. The same prompt applies to =C-x C-w= (=write-file=).
+- =M-x make-directory= prompts for a directory name — prefilled
+  with the current buffer's directory, as in Emacs — and creates
+  it including any missing parents. An existing directory is not
+  an error.
+
 ** [0.5.1] -- 2026-12-21
 
 *** Fixed

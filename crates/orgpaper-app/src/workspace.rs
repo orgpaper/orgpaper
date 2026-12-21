@@ -1053,6 +1053,13 @@ enum ConfirmKind {
     RenameOverwrite { old: PathBuf, new: PathBuf },
     /// rename-file source changed/moved on disk externally: proceed?
     RenameChanged { old: PathBuf, new: PathBuf },
+    /// save-buffer target's directory is missing: create it (and
+    /// parents), then retry the save?
+    CreateDirForSave { bid: usize },
+    /// write-file target's directory is missing: create it (and
+    /// parents), then retry write-file? (The buffer is re-derived
+    /// from the focused editor on retry, like write-file itself.)
+    CreateDirForSaveAs { path: PathBuf },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1451,6 +1458,8 @@ pub struct WorkspaceView {
     /// resurrecting a stale menu.
     context_popup_gen: u64,
     pending_rename: Option<PathBuf>,
+    /// `M-x make-directory` text prompt is collecting a directory name.
+    pending_make_directory: bool,
     pending_structure_template: bool,
     pending_emphasize: bool,
     /// Files internal clipboard: (path, is_cut).
@@ -1692,6 +1701,7 @@ impl WorkspaceView {
             context_popup_handle: None,
             context_popup_gen: 0,
             pending_rename: None,
+            pending_make_directory: false,
             pending_structure_template: false,
             pending_emphasize: false,
             file_clipboard: None,
@@ -3552,6 +3562,25 @@ impl WorkspaceView {
                     .unwrap_or(false),
             )
         };
+        // Missing parent directory (e.g. C-x C-f on a new file in a
+        // directory that does not exist yet): offer to create it
+        // instead of failing the save with an io error (Emacs
+        // `basic-save-buffer` does the same).
+        if let Some(dir) = saved_path
+            .as_deref()
+            .and_then(|p| self.service.missing_parent_dir(p))
+        {
+            self.pending_confirm = Some(ConfirmKind::CreateDirForSave { bid });
+            self.open_confirm_yn(
+                &format!(
+                    "Directory {} does not exist; create it? (y or n) ",
+                    dir.display()
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
         // External-change confirmation (never silently overwrite),
         // whether or not this buffer has unsaved edits.
         if changed {
@@ -3649,6 +3678,7 @@ impl WorkspaceView {
         self.minibuffer.update(cx, |mb, mcx| mb.close(mcx));
         self.pending_inspector = None;
         self.pending_create = None;
+        self.pending_make_directory = false;
         self.pending_structure_template = false;
         self.pending_emphasize = false;
         self.confirm_help = false;
@@ -3943,6 +3973,11 @@ impl WorkspaceView {
             "rename-file",
             "Rename this buffer's file (disk + buffer)",
             Payload::Command("rename-file".into()),
+        ));
+        cands.push(Candidate::new(
+            "make-directory",
+            "Create directory (including parents)",
+            Payload::Command("make-directory".into()),
         ));
         for (name, desc) in [
             ("org-insert-heading", "Insert heading"),
@@ -4491,6 +4526,8 @@ impl WorkspaceView {
                     });
                     cx.notify();
                 } else if self.minibuffer.read(cx).is_open() {
+                    // Cancelling a prompt cancels its pending action too.
+                    self.pending_confirm = None;
                     self.close_minibuffer(window, cx);
                 } else {
                     let ed = self.focused_editor();
@@ -4682,6 +4719,10 @@ impl WorkspaceView {
                     Some(p) => self.prompt_rename(&p, window, cx),
                     None => self.set_status("Buffer has no file to rename", cx),
                 }
+                None
+            }
+            "make-directory" => {
+                self.prompt_make_directory(window, cx);
                 None
             }
             // Editor/menu commands (org-*): same cores as context menus.
@@ -4976,6 +5017,15 @@ impl WorkspaceView {
         }
     }
 
+    /// Create `path`'s parent directory (and parents) when it is
+    /// missing; a no-op when it already exists.
+    fn create_missing_parent_dir(&self, path: &Path) -> Result<(), String> {
+        match self.service.missing_parent_dir(path) {
+            Some(dir) => self.service.make_directory(&dir).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
     /// Revert buffer `bid` from disk (confirm "r").
     fn revert_buffer(&mut self, bid: usize, cx: &mut Context<Self>) {
         let Some(ed) = self
@@ -5072,6 +5122,40 @@ impl WorkspaceView {
                         self.set_status("Rename cancelled", cx);
                     }
                 }
+                ConfirmKind::CreateDirForSave { bid } => {
+                    if yes {
+                        let path = self
+                            .editors
+                            .iter()
+                            .find(|e| e.read(cx).buffer.id == bid)
+                            .and_then(|e| e.read(cx).buffer.path.clone());
+                        match path {
+                            Some(p) => match self.create_missing_parent_dir(&p) {
+                                Ok(()) => {
+                                    self.refresh_files();
+                                    self.save_buffer_by_id(bid, window, cx);
+                                }
+                                Err(e) => self.set_status(e, cx),
+                            },
+                            None => self.set_status("Buffer gone", cx),
+                        }
+                    } else {
+                        self.set_status("Save cancelled", cx);
+                    }
+                }
+                ConfirmKind::CreateDirForSaveAs { path } => {
+                    if yes {
+                        match self.create_missing_parent_dir(&path) {
+                            Ok(()) => {
+                                self.refresh_files();
+                                self.do_save_as(&path, window, cx);
+                            }
+                            Err(e) => self.set_status(e, cx),
+                        }
+                    } else {
+                        self.set_status("Save cancelled", cx);
+                    }
+                }
             }
             cx.notify();
             return;
@@ -5161,6 +5245,7 @@ impl WorkspaceView {
             // Take pending-create before close clears it.
             let create_parent = self.pending_create.take();
             let rename_old = self.pending_rename.take();
+            let make_directory_prompt = std::mem::take(&mut self.pending_make_directory);
             let structure_prompt = std::mem::take(&mut self.pending_structure_template);
             let emphasize_prompt = std::mem::take(&mut self.pending_emphasize);
             self.close_minibuffer(window, cx);
@@ -5235,6 +5320,10 @@ impl WorkspaceView {
             }
             if let Some(old) = rename_old {
                 self.finish_rename(&old, &input, window, cx);
+                return;
+            }
+            if make_directory_prompt {
+                self.finish_make_directory(&input, cx);
                 return;
             }
             if let Some(mut pc) = self.pending_capture.take() {
@@ -5494,6 +5583,52 @@ impl WorkspaceView {
             );
             mb.set_caret(caret_pos);
         });
+    }
+
+    /// `M-x make-directory`: prompt for a directory to create. Like
+    /// Emacs, the initial input is the current buffer's directory
+    /// (its file's parent — the missing directory itself when the
+    /// buffer visits a new file there), so RET RET creates it and
+    /// its parents; the text stays editable for any other path.
+    fn prompt_make_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_make_directory = true;
+        let start = self.find_start_dir(cx);
+        let input = Self::find_input_for_dir(&start);
+        self.minibuffer.update(cx, |mb, mcx| {
+            mb.open_with_input(
+                MiniMode::TextPrompt,
+                "Make directory: ",
+                input,
+                Vec::new(),
+                false,
+                window,
+                mcx,
+            );
+        });
+    }
+
+    /// Create the directory named in the `make-directory` prompt
+    /// (parents included, Emacs-style). Relative names resolve
+    /// against the focused buffer's directory.
+    fn finish_make_directory(&mut self, input: &str, cx: &mut Context<Self>) {
+        let typed = input.trim();
+        if typed.is_empty() {
+            return;
+        }
+        let base = self.find_start_dir(cx);
+        let dir = crate::nav::resolve_typed_path(typed, &base, &dirs_home());
+        match self.service.make_directory(&dir) {
+            Ok(already) => {
+                self.expand_dir_chain(&dir);
+                self.refresh_files();
+                if already {
+                    self.set_status(format!("Directory already exists: {}", dir.display()), cx);
+                } else {
+                    self.set_status(format!("Created directory {}", dir.display()), cx);
+                }
+            }
+            Err(e) => self.set_status(e, cx),
+        }
     }
 
     fn finish_rename(
@@ -6089,6 +6224,22 @@ impl WorkspaceView {
             let b = &ed.read(cx).buffer;
             (b.id, b.path.clone(), b.display_name())
         };
+        // Missing parent directory: offer to create it (and
+        // parents), then retry write-file — same as save-buffer.
+        if let Some(dir) = self.service.missing_parent_dir(&canon) {
+            self.pending_confirm = Some(ConfirmKind::CreateDirForSaveAs {
+                path: canon.clone(),
+            });
+            self.open_confirm_yn(
+                &format!(
+                    "Directory {} does not exist; create it? (y or n) ",
+                    dir.display()
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
         // Overwriting a *different* existing file: confirm first.
         if canon.exists() && current.as_deref() != Some(canon.as_path()) {
             self.pending_confirm = Some(ConfirmKind::SaveAsOverwrite {
@@ -7783,6 +7934,7 @@ impl WorkspaceView {
             };
             match ks.key.as_str() {
                 "escape" => {
+                    self.pending_confirm = None;
                     self.close_minibuffer(window, cx);
                     cx.stop_propagation();
                     return;
@@ -7828,6 +7980,7 @@ impl WorkspaceView {
             }
             if let Some(chord) = normalize(ks) {
                 if chord == Chord::ctrl("g") {
+                    self.pending_confirm = None;
                     self.close_minibuffer(window, cx);
                     cx.stop_propagation();
                     return;

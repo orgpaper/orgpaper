@@ -60,6 +60,24 @@ pub fn read_text(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
+/// The parent directory of `path` when it does not exist (the path
+/// has a non-empty parent that `exists()` reports missing), so a
+/// save into it would fail. Mirrors the Emacs `basic-save-buffer`
+/// check that prompts to create the directory before writing.
+/// `None` when the parent exists (even as a non-directory — the
+/// subsequent write reports that) or there is no parent to create.
+pub fn missing_parent_dir(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    if parent.exists() {
+        None
+    } else {
+        Some(parent.to_path_buf())
+    }
+}
+
 fn emacs_lock_for(path: &Path) -> Option<PathBuf> {
     let dir = path.parent()?;
     let name = path.file_name()?.to_string_lossy();
@@ -259,6 +277,26 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             assert_eq!(std::fs::metadata(&a).unwrap().ino(), inode_before);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_parent_dir_cases() {
+        let dir = tempdir("missingparent");
+        // Existing parent: nothing missing.
+        assert_eq!(missing_parent_dir(&dir.join("a.org")), None);
+        // Missing parent (and grandparent): the full parent path.
+        let nested = dir.join("new/sub/a.org");
+        assert_eq!(
+            missing_parent_dir(&nested),
+            Some(dir.join("new/sub")),
+            "{nested:?}"
+        );
+        std::fs::create_dir_all(dir.join("new/sub")).unwrap();
+        assert_eq!(missing_parent_dir(&nested), None);
+        // Bare file name and filesystem root have no directory to create.
+        assert_eq!(missing_parent_dir(Path::new("a.org")), None);
+        assert_eq!(missing_parent_dir(Path::new("/a.org")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
