@@ -1498,6 +1498,11 @@ impl EditorView {
                     }
                 })
                 .collect();
+            // Spell ranges are byte offsets into the old text too:
+            // shift them through the edit (or drop overlapped ones)
+            // so underlines track their words during the quiet
+            // period, instead of lagging until the recheck.
+            self.spell_raw = remap_misspellings(std::mem::take(&mut self.spell_raw), (s, oe, ne));
         }
         if text_changed {
             self.last_text = self.buffer.text.clone();
@@ -6635,6 +6640,32 @@ fn spell_visible(spell: Vec<Misspelling>, caret: usize, quiet: bool) -> Vec<Miss
         .collect()
 }
 
+/// Shift misspelling ranges (byte offsets into the pre-edit text)
+/// through one edit `(start, old_end, new_end)`: ranges ending at or
+/// before the edit stay, ranges starting at or after the old edit
+/// end shift by the length delta, and ranges overlapping the edit
+/// are dropped (the post-quiet recheck re-adds them if still wrong).
+/// An insertion exactly at a word's start shifts the word (typing
+/// before it); one exactly at its end leaves it unchanged.
+fn remap_misspellings(spell: Vec<Misspelling>, edit: (usize, usize, usize)) -> Vec<Misspelling> {
+    let (s, oe, ne) = edit;
+    let delta = ne as i64 - oe as i64;
+    spell
+        .into_iter()
+        .filter_map(|mut m| {
+            if m.end <= s {
+                Some(m)
+            } else if m.start >= oe {
+                m.start = (m.start as i64 + delta).max(0) as usize;
+                m.end = ((m.end as i64 + delta).max(m.start as i64)) as usize;
+                Some(m)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Byte edit `(start, end, replacement)` that puts `line` into the
 /// header cluster of `text`: replaces the first `#+SPELL_LANGUAGES:`
 /// before the first heading (dropping duplicates via a whole-text
@@ -9751,6 +9782,48 @@ mod tests {
         assert_eq!(spell_visible(all(), 5, true).len(), 2);
         // Not quiet (input finished): everything shows.
         assert_eq!(spell_visible(all(), 2, false).len(), 2);
+    }
+
+    #[test]
+    fn remap_misspellings_shifts_through_edits() {
+        let m = |start: usize, end: usize, word: &str| Misspelling {
+            start,
+            end,
+            word: word.to_string(),
+        };
+        let words = |v: &[Misspelling]| {
+            v.iter()
+                .map(|m| (m.start, m.end))
+                .collect::<Vec<(usize, usize)>>()
+        };
+        let all = || vec![m(0, 4, "helo"), m(6, 11, "wrld")];
+        // Insert 2 chars at 0 (typing before the first word): both shift.
+        assert_eq!(
+            words(&remap_misspellings(all(), (0, 0, 2))),
+            vec![(2, 6), (8, 13)]
+        );
+        // Insert exactly at the second word's start: it shifts, first stays.
+        assert_eq!(
+            words(&remap_misspellings(all(), (6, 6, 9))),
+            vec![(0, 4), (9, 14)]
+        );
+        // Insert exactly at the first word's end: no word moves or grows.
+        assert_eq!(
+            words(&remap_misspellings(all(), (4, 4, 5))),
+            vec![(0, 4), (7, 12)]
+        );
+        // Insert inside the first word: overlapped range drops.
+        assert_eq!(words(&remap_misspellings(all(), (2, 2, 3))), vec![(7, 12)]);
+        // Delete 6 chars covering the first word and the gap: the
+        // overlapped first word drops, the second shifts left.
+        assert_eq!(words(&remap_misspellings(all(), (0, 6, 0))), vec![(0, 5)]);
+        // Delete the second word itself: dropped, first stays.
+        assert_eq!(words(&remap_misspellings(all(), (6, 11, 6))), vec![(0, 4)]);
+        // Edit after both words: unchanged.
+        assert_eq!(
+            words(&remap_misspellings(all(), (20, 25, 22))),
+            vec![(0, 4), (6, 11)]
+        );
     }
 
     #[test]

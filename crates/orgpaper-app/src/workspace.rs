@@ -369,6 +369,16 @@ impl BufferSpellState {
     }
 }
 
+/// Where a Files-style context menu was opened from: the two
+/// surfaces share one menu model, but the Buffers variant carries
+/// an "Open in Files" item (reveal the buffer's folder) that makes
+/// no sense inside the Files tree itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilesMenuOrigin {
+    Files,
+    Buffers,
+}
+
 /// Files context-menu actions (also executed from the popup menu).
 #[derive(Debug, Clone, PartialEq)]
 enum FilesMenuAction {
@@ -450,6 +460,23 @@ fn popup_submenu_height(child_count: usize) -> f32 {
     10.0 + 36.0 + child_count as f32 * 33.0
 }
 
+/// Initial popup window height: tall enough for the base page
+/// *and* every drilled-in submenu page, so no page ever overflows
+/// the surface before its deferred resize lands. Drill-in/out
+/// resizes are deferred to mouse-up (`pending_height`) — resizing
+/// on mouse-down dismissed the grabbed popup (the drilled page
+/// flashed, then the whole menu vanished).
+fn popup_window_height(model: &PopupModel) -> f32 {
+    let base = popup_base_height(model);
+    match model {
+        PopupModel::Editor(items) => items.iter().fold(base, |h, it| match it {
+            EditorMenuItem::Submenu { items: sub, .. } => h.max(popup_submenu_height(sub.len())),
+            _ => h,
+        }),
+        PopupModel::Files(_, _) => base,
+    }
+}
+
 fn popup_model_width(model: &PopupModel) -> f32 {
     match model {
         PopupModel::Editor(_) => 248.0,
@@ -466,6 +493,11 @@ struct ContextPopupView {
     model: PopupModel,
     theme: Theme,
     open_submenu: Option<usize>,
+    /// Window height to apply on the next mouse-up after a
+    /// drill-in/out page swap. Resizing on mouse-down dismissed
+    /// the grabbed popup (page flashed, whole menu vanished);
+    /// deferring to mouse-up keeps the grab intact.
+    pending_height: Option<f32>,
     scroll: ScrollHandle,
     sb_vis: ScrollbarVis,
     sb_drag: Option<f32>,
@@ -486,6 +518,7 @@ impl ContextPopupView {
             model,
             theme,
             open_submenu: None,
+            pending_height: None,
             scroll: ScrollHandle::new(),
             sb_vis: ScrollbarVis::default(),
             sb_drag: None,
@@ -530,6 +563,7 @@ impl ContextPopupView {
     fn set_model(&mut self, model: PopupModel, cx: &mut Context<Self>) {
         self.model = model;
         self.open_submenu = None;
+        self.pending_height = None;
         cx.notify();
     }
 
@@ -593,6 +627,7 @@ impl Render for ContextPopupView {
         let t = self.theme;
         let ws = self.ws.clone();
         let model = self.model.clone();
+        let model_w = popup_model_width(&model);
         let open_sub = self.open_submenu;
         let this = cx.entity();
         let mut root = div()
@@ -706,16 +741,19 @@ impl Render for ContextPopupView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         move |_ev: &MouseDownEvent,
-                                              window: &mut Window,
+                                              _window: &mut Window,
                                               cx: &mut App| {
+                                            // Resize deferred to
+                                            // mouse-up (pending_height):
+                                            // resizing on mouse-down
+                                            // dismissed the grabbed
+                                            // popup.
                                             let ent2 = ent.clone();
-                                            ent2.update(cx, |v, _cx| {
+                                            ent2.update(cx, |v, cx| {
                                                 v.open_submenu = None;
-                                                let h = popup_base_height(&v.model);
-                                                window.resize(size(
-                                                    px(popup_model_width(&v.model)),
-                                                    px(h),
-                                                ));
+                                                v.pending_height =
+                                                    Some(popup_base_height(&v.model));
+                                                cx.notify();
                                             });
                                             cx.stop_propagation();
                                         },
@@ -796,7 +834,7 @@ impl Render for ContextPopupView {
                                 let n = sub_items.len();
                                 root = root.child(
                                     div()
-                                        .id("popup-submenu-row")
+                                        .id(format!("popup-submenu-row-{idx}"))
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -810,15 +848,20 @@ impl Render for ContextPopupView {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             move |_ev: &MouseDownEvent,
-                                                  window: &mut Window,
+                                                  _window: &mut Window,
                                                   cx: &mut App| {
+                                                // Resize deferred to
+                                                // mouse-up (pending_height):
+                                                // resizing on mouse-down
+                                                // dismissed the grabbed
+                                                // popup (page flashed,
+                                                // then the menu vanished).
                                                 let ent2 = ent.clone();
-                                                ent2.update(cx, |v, _cx| {
+                                                ent2.update(cx, |v, cx| {
                                                     v.open_submenu = Some(idx);
-                                                    window.resize(size(
-                                                        px(popup_model_width(&v.model)),
-                                                        px(popup_submenu_height(n)),
-                                                    ));
+                                                    v.pending_height =
+                                                        Some(popup_submenu_height(n));
+                                                    cx.notify();
                                                 });
                                                 cx.stop_propagation();
                                             },
@@ -909,14 +952,25 @@ impl Render for ContextPopupView {
             })
             .on_mouse_up(
                 MouseButton::Left,
-                move |_ev: &MouseUpEvent, _w: &mut Window, cx: &mut App| {
-                    this_up.update(cx, |v, cx| v.sb_end(cx));
+                move |_ev: &MouseUpEvent, window: &mut Window, cx: &mut App| {
+                    // Apply a deferred drill-in/out resize now that
+                    // the click is complete (see pending_height).
+                    let pending = this_up.update(cx, |v, cx| {
+                        v.sb_end(cx);
+                        v.pending_height.take()
+                    });
+                    if let Some(h) = pending {
+                        window.resize(size(px(model_w), px(h)));
+                    }
                 },
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 move |_ev: &MouseUpEvent, _w: &mut Window, cx: &mut App| {
-                    this_out.update(cx, |v, cx| v.sb_end(cx));
+                    this_out.update(cx, |v, cx| {
+                        v.sb_end(cx);
+                        v.pending_height = None;
+                    });
                 },
             );
         let now = Instant::now();
@@ -1382,6 +1436,9 @@ pub struct WorkspaceView {
     /// Shift state when the Files context menu was opened (drives
     /// Open/Open-externally and Copy/Duplicate variants).
     context_menu_shift: bool,
+    /// Origin of the current Files-style menu (Files tree vs
+    /// Buffers list); drives the Buffers-only "Open in Files" item.
+    files_menu_origin: FilesMenuOrigin,
     editor_menu: Option<(Point<Pixels>, Vec<EditorMenuItem>)>,
     /// Drilled-in submenu page of the in-window fallback editor
     /// menu (item index); reset when the fallback menu opens.
@@ -1584,6 +1641,7 @@ impl WorkspaceView {
             recent_open: false,
             context_menu: None,
             context_menu_shift: false,
+            files_menu_origin: FilesMenuOrigin::Files,
             editor_menu: None,
             editor_menu_submenu: None,
             last_window_title: "Org Paper".to_string(),
@@ -3016,8 +3074,10 @@ impl WorkspaceView {
     }
 
     /// Open a file by replacing the focused window's buffer (plain click /
-    /// FindFile semantics). The replaced buffer stays in the buffer list.
-    /// Falls back to a new window when the focused buffer is dirty.
+    /// FindFile semantics). The replaced buffer stays in the buffer list
+    /// (dirty or not), so replacing never loses unsaved edits — the user
+    /// reaches it again via Buffers / switch-to-buffer. Splits happen
+    /// only on explicit request (menu, M-x, window hotkeys).
     pub fn open_file_replace(
         &mut self,
         path: &Path,
@@ -3043,18 +3103,10 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let focused_dirty = {
-            let b = &self.editors[self.focused_buffer_idx()].read(cx).buffer;
-            b.is_dirty() && !b.is_scratch()
-        };
-        if focused_dirty {
-            self.display_buffer(buf_idx, cx);
-        } else {
-            let win = self.focused_leaf();
-            self.set_leaf_buffer(win, buf_idx);
-            self.win_focus = win;
-            self.ensure_pane_editors(cx);
-        }
+        let win = self.focused_leaf();
+        self.set_leaf_buffer(win, buf_idx);
+        self.win_focus = win;
+        self.ensure_pane_editors(cx);
         self.jump_to_search(&search, cx);
         self.expand_dirs_to(&canon);
         self.touch_recent(canon);
@@ -3352,13 +3404,15 @@ impl WorkspaceView {
                 if let Some(h) = hash {
                     self.sync_buffer_saved(bid, h, cx);
                 }
-                if saved_path
+                // Re-resolve spell languages from the now-saved header
+                // (and reload config when the saved file is init.org,
+                // which sets its own status).
+                let is_init = saved_path
                     .as_deref()
                     .map(|p| self.saved_path_is_init(p))
-                    .unwrap_or(false)
-                {
-                    self.after_saved_path(saved_path.as_deref(), cx);
-                } else {
+                    .unwrap_or(false);
+                self.after_saved_path(saved_path.as_deref(), cx);
+                if !is_init {
                     self.set_status("Saved", cx);
                 }
             }
@@ -3400,9 +3454,11 @@ impl WorkspaceView {
                 self.sync_buffer_saved(bid, hash, cx);
                 self.touch_recent(canon.clone());
                 self.refresh_files();
-                if self.saved_path_is_init(&canon) {
-                    self.after_saved_path(Some(&canon), cx);
-                } else {
+                // Re-resolve spell languages from the saved header
+                // (init.org reload inside sets its own status).
+                let is_init = self.saved_path_is_init(&canon);
+                self.after_saved_path(Some(&canon), cx);
+                if !is_init {
                     self.set_status(format!("Saved {}", canon.display()), cx);
                 }
             }
@@ -3760,6 +3816,11 @@ impl WorkspaceView {
             ("org-open-at-point", "Open link at point"),
             ("org-copy-link-address", "Copy link address"),
             ("org-cycle", "Fold/unfold at point (TAB)"),
+            (
+                "spell-change-languages",
+                "Change spellcheck languages for this buffer",
+            ),
+            ("spell-toggle", "Toggle spellcheck for this buffer"),
             ("files-open", "Open file in editor"),
             ("files-open-externally", "Open file externally"),
             ("files-open-in-split-below", "Open file in split below"),
@@ -4588,6 +4649,17 @@ impl WorkspaceView {
                 ed.update(cx, |e, ecx| e.org_cycle(ecx));
                 None
             }
+            // Spellcheck commands: same cores as the modeline
+            // spell button (left-click toggle, right-click menu).
+            "spell-change-languages" => {
+                let ed = self.focused_editor();
+                self.open_change_languages(&ed, window, cx);
+                None
+            }
+            "spell-toggle" => {
+                self.toggle_spellcheck(window, cx);
+                None
+            }
             // Files commands (files-*): context = files_selected or
             // the focused buffer's file (never a random object).
             "files-open" => {
@@ -4791,10 +4863,21 @@ impl WorkspaceView {
                             .iter()
                             .find(|e| e.read(cx).buffer.id == bid)
                             .cloned();
+                        let saved_path = ed.as_ref().and_then(|e| e.read(cx).buffer.path.clone());
                         match ed.map(|e| e.update(cx, |e, _| e.save_force())) {
                             Some(Ok(Some(h))) => {
                                 self.sync_buffer_saved(bid, h, cx);
-                                self.set_status("Saved", cx);
+                                // Re-resolve spell languages from the
+                                // now-saved header (init.org reload
+                                // inside sets its own status).
+                                let is_init = saved_path
+                                    .as_deref()
+                                    .map(|p| self.saved_path_is_init(p))
+                                    .unwrap_or(false);
+                                self.after_saved_path(saved_path.as_deref(), cx);
+                                if !is_init {
+                                    self.set_status("Saved", cx);
+                                }
                             }
                             Some(Ok(None)) => {}
                             Some(Err(e)) => self.set_status(e, cx),
@@ -6002,6 +6085,7 @@ impl WorkspaceView {
     fn native_files_entries(
         &self,
         path: &Path,
+        origin: FilesMenuOrigin,
     ) -> (Vec<orgpaper_platform::NativeMenuEntry>, Vec<NativeAction>) {
         use orgpaper_platform::NativeMenuEntry;
         let mut entries = Vec::new();
@@ -6056,13 +6140,17 @@ impl WorkspaceView {
                 &mut entries,
                 &mut actions,
             );
-            push(
-                "Open Containing Folder in Files",
-                FilesMenuAction::ContainingFolder,
-                None,
-                &mut entries,
-                &mut actions,
-            );
+            // Buffers only: inside the Files tree the containing
+            // folder is already on screen, so the item is noise.
+            if origin == FilesMenuOrigin::Buffers {
+                push(
+                    "Open in Files",
+                    FilesMenuAction::ContainingFolder,
+                    None,
+                    &mut entries,
+                    &mut actions,
+                );
+            }
         }
         push(
             "New file or directory…",
@@ -6128,7 +6216,7 @@ impl WorkspaceView {
         if !self.service.native_menu_supported() {
             return false;
         }
-        let (entries, actions) = self.native_files_entries(path);
+        let (entries, actions) = self.native_files_entries(path, self.files_menu_origin);
         self.spawn_native_menu(entries, actions, cx)
     }
 
@@ -6184,7 +6272,12 @@ impl WorkspaceView {
         });
     }
 
-    fn build_files_menu_items(&self, path: &Path, shift: bool) -> Vec<FilesMenuItem> {
+    fn build_files_menu_items(
+        &self,
+        path: &Path,
+        shift: bool,
+        origin: FilesMenuOrigin,
+    ) -> Vec<FilesMenuItem> {
         let parent = path
             .parent()
             .map(|d| d.to_path_buf())
@@ -6219,10 +6312,10 @@ impl WorkspaceView {
             }
             items.push(act("Open in split below", FilesMenuAction::SplitBelow));
             items.push(act("Open in split right", FilesMenuAction::SplitRight));
-            items.push(act(
-                "Open Containing Folder in Files",
-                FilesMenuAction::ContainingFolder,
-            ));
+            // Buffers only (see native_files_entries).
+            if origin == FilesMenuOrigin::Buffers {
+                items.push(act("Open in Files", FilesMenuAction::ContainingFolder));
+            }
             items.push(act("New file or directory…", FilesMenuAction::New));
             items.push(act("Rename…", FilesMenuAction::Rename));
             items.push(FilesMenuItem::ClipRow {
@@ -6296,6 +6389,7 @@ impl WorkspaceView {
         pos: Point<Pixels>,
         shift: bool,
         parent_bounds: gpui::Bounds<Pixels>,
+        origin: FilesMenuOrigin,
         cx: &mut Context<Self>,
     ) {
         self.context_popup_custom = false;
@@ -6303,12 +6397,13 @@ impl WorkspaceView {
         self.files_menu_ctx = Some((path.clone(), pos));
         self.context_menu = Some((path.clone(), pos));
         self.context_menu_shift = shift;
+        self.files_menu_origin = origin;
         if self.try_native_files_menu(&path.clone(), cx) {
             self.context_menu = None;
             cx.notify();
             return;
         }
-        let items = self.build_files_menu_items(&path, shift);
+        let items = self.build_files_menu_items(&path, shift, origin);
         let model = PopupModel::Files(items, path);
         self.try_open_context_popup(model, pos, parent_bounds, cx);
     }
@@ -6371,7 +6466,8 @@ impl WorkspaceView {
                 PopupModel::Editor(self.build_editor_menu_items(self.titlebar_shift, cx))
             }
             PopupModel::Files(_, path) => {
-                let items = self.build_files_menu_items(path, self.titlebar_shift);
+                let items =
+                    self.build_files_menu_items(path, self.titlebar_shift, self.files_menu_origin);
                 PopupModel::Files(items, path.clone())
             }
         };
@@ -6394,7 +6490,7 @@ impl WorkspaceView {
         // A previous popup must not linger.
         self.close_context_popup(cx);
         let popup_gen = self.context_popup_gen;
-        let (w, h) = (popup_model_width(&model), popup_base_height(&model));
+        let (w, h) = (popup_model_width(&model), popup_window_height(&model));
         // Screen-space origin for the plain PopUp attempt (macOS):
         // flip/clamp against the display so it stays on-screen but
         // may extend beyond the parent window.
@@ -8704,6 +8800,7 @@ impl WorkspaceView {
                                             ev.position,
                                             ev.modifiers.shift,
                                             pb,
+                                            FilesMenuOrigin::Buffers,
                                             cx,
                                         );
                                     }
@@ -8944,6 +9041,7 @@ impl WorkspaceView {
                                 ev.position,
                                 ev.modifiers.shift,
                                 window.bounds(),
+                                FilesMenuOrigin::Files,
                                 cx,
                             );
                         });
@@ -9289,6 +9387,7 @@ impl WorkspaceView {
                                                 ev.position,
                                                 ev.modifiers.shift,
                                                 window.bounds(),
+                                                FilesMenuOrigin::Files,
                                                 cx,
                                             );
                                         });
@@ -9420,6 +9519,8 @@ impl WorkspaceView {
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .truncate()
+                                        .id(format!("dir-name-{}", dir.display()))
+                                        .tooltip(tip(&name, t))
                                         .text_color(if self.files_source_is(&dir) { t.faint } else { t.muted })
                                         .child(name),
                                 )
@@ -9574,6 +9675,7 @@ impl WorkspaceView {
                                                 ev.position,
                                                 ev.modifiers.shift,
                                                 window.bounds(),
+                                                FilesMenuOrigin::Files,
                                                 cx,
                                             );
                                         });
@@ -9605,6 +9707,8 @@ impl WorkspaceView {
                                         .flex()
                                         .flex_row()
                                         .items_center()
+                                        .id(format!("file-name-{}", path.display()))
+                                        .tooltip(tip(&name, t))
                                         .text_color(if self.file_clipboard.as_ref().map(|(p, cut)| *cut && p == &path).unwrap_or(false) || self.files_source_is(&path) { t.faint } else if is_org { t.ink } else { t.muted })
                                         .child(
                                             div()
@@ -9778,7 +9882,7 @@ impl WorkspaceView {
                     t,
                     move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                         this2.update(cx, |ws, cx| {
-                            ws.open_file(&p, None, cx);
+                            ws.open_file_replace(&p, None, cx);
                             ws.focus_editor_view(window, cx);
                         });
                     },
@@ -11593,7 +11697,14 @@ impl WorkspaceView {
         };
         let is_dir = path.is_dir();
         // Flip near edges so the menu never opens half off-window.
-        let est_h = if is_dir { 274.0 } else { 373.0 };
+        // The Buffers variant carries one extra row ("Open in Files").
+        let est_h = if is_dir {
+            274.0
+        } else if self.files_menu_origin == FilesMenuOrigin::Buffers {
+            373.0
+        } else {
+            340.0
+        };
         let (menu_x, menu_y) = adjusted_menu_pos(pos, 240.0, est_h, viewport);
         let shift = self.context_menu_shift;
         let t = self.theme;
@@ -11807,9 +11918,11 @@ impl WorkspaceView {
                     true,
                     this.clone(),
                     |ws, p, _w, cx| ws.open_in_split(p, true, cx),
-                ))
-                .child(item(
-                    "Open Containing Folder in Files".into(),
+                ));
+            // Buffers only (see build_files_menu_items).
+            if self.files_menu_origin == FilesMenuOrigin::Buffers {
+                menu = menu.child(item(
+                    "Open in Files".into(),
                     true,
                     this.clone(),
                     |ws, p, _w, cx| {
@@ -11819,7 +11932,9 @@ impl WorkspaceView {
                             .unwrap_or_else(|| p.to_path_buf());
                         ws.show_dir_in_files(&parent, cx);
                     },
-                ))
+                ));
+            }
+            menu = menu
                 .child(item(
                     "New file or directory…".into(),
                     true,
