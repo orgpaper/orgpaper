@@ -49,6 +49,13 @@ This changelog is written in Org syntax, like the rest of the project's document
   CJK fonts (PingFang / Noto Sans CJK / …). Total embedded size
   is ~4.3 MB; regeneration via =scripts/subset-fonts.py=.
 
+*** Fixed
+
+- In raw (source) mode, clicking a checkbox no longer toggles
+  it: widget clicks (checkbox, TODO/priority badges, TBLFM
+  recalc button, footnote jumps) are WYSIWYG-only, so in raw
+  mode the click just places the caret in the raw text.
+
 ** [0.5.1] -- 2026-12-21
 
 *** Fixed

@@ -4849,7 +4849,19 @@ impl EditorView {
             self.toggle_fold_key(key, cx);
             return;
         }
-        if let Some(widget) = self.widget_at(ev.position) {
+        // Widget clicks (checkbox toggle, TODO/priority cycling,
+        // TBLFM recalc, footnote jump) are WYSIWYG-only: in raw
+        // (source) mode a click lands in the raw text like any
+        // other line, so e.g. clicking "[ ]" places the caret
+        // between the brackets instead of toggling the checkbox.
+        // Mirrors the source-mode guards on the link/table mouse
+        // paths below and on `clickable_at` (hover).
+        let widget_hit = if self.source_mode {
+            None
+        } else {
+            self.widget_at(ev.position)
+        };
+        if let Some(widget) = widget_hit {
             self.widget_action(&widget, ev.modifiers.shift, cx);
             return;
         }
