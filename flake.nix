@@ -131,6 +131,9 @@
                 dpkg
                 squashfs-tools
                 curl
+                # python3 + fontTools/pyftsubset for scripts/subset-fonts.py
+                # (regenerating the embedded subset fonts; not used by builds).
+                (python3.withPackages (ps: [ ps.fonttools ]))
               ]
               ++ p.linuxLibs;
 

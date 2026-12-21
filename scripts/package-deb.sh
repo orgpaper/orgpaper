@@ -65,6 +65,17 @@ License: Apache-2.0
  .
  On Debian systems, the complete text of the Apache License
  Version 2.0 can be found in /usr/share/common-licenses/Apache-2.0.
+
+Files: *
+Copyright: 2015-2026 Renzhi Li (aka. Belleve Invis)
+License: OFL-1.1
+ The binary embeds subsetted, renamed derivatives of Iosevka
+ 34.9.2 (families "OrgPaper Iosevka Aile" and "OrgPaper Iosevka
+ Term Curly"; the full OFL 1.1 text is in
+ crates/orgpaper-app/assets/fonts/LICENSE-OFL.txt in the source
+ distribution and applies to these faces). The OFL permits
+ bundling/embedding with software under its conditions; the
+ font software itself is not sold separately.
 EOF
   chmod 0644 "$copyright"
 }

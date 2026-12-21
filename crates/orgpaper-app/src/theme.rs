@@ -3,10 +3,59 @@
 
 use gpui::{Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, SharedString, rgb};
 
-pub const DOC_FONT: &str = "Iosevka Aile";
-pub const UI_FONT: &str = "Iosevka Aile";
-pub const MONO_FONT: &str = "Iosevka Term Curly";
-pub const MONO_FONT_ALT: &str = "Iosevka Curly";
+/// Embedded, subsetted Iosevka faces (assets/fonts/, registered in
+/// main.rs) — always used instead of any system-wide Iosevka, so
+/// rendering and metrics are identical on every machine. The
+/// families are renamed ("OrgPaper …") precisely so a system
+/// Iosevka installed under the original names can never shadow
+/// or be picked instead of the embedded faces.
+pub const DOC_FONT: &str = "OrgPaper Iosevka Aile";
+pub const UI_FONT: &str = DOC_FONT;
+pub const MONO_FONT: &str = "OrgPaper Iosevka Term Curly";
+
+/// Colour-emoji families, in search order. The embedded subsets
+/// deliberately contain no emoji glyphs, so emoji in documents
+/// render with the system colour emoji font instead of a
+/// monochrome outline face.
+const EMOJI_FALLBACKS: &[&str] = &["Apple Color Emoji", "JoyPixels", "Noto Color Emoji"];
+
+/// CJK families, macOS built-ins first, then the Noto families
+/// most Linux distributions ship, then Windows/legacy names.
+/// The embedded subsets contain no CJK ideographs (Iosevka has
+/// none to subset), so CJK text falls back to these.
+const CJK_FALLBACKS: &[&str] = &[
+    "PingFang SC",
+    "PingFang TC",
+    "PingFang HK",
+    "Hiragino Sans",
+    "Apple SD Gothic Neo",
+    "Noto Sans CJK SC",
+    "Noto Sans CJK TC",
+    "Noto Sans CJK HK",
+    "Noto Sans CJK JP",
+    "Noto Sans CJK KR",
+    "Noto Sans SC",
+    "Noto Sans TC",
+    "Noto Sans JP",
+    "Noto Sans KR",
+    "WenQuanYi Micro Hei",
+    "Microsoft YaHei",
+    "SimSun",
+];
+
+/// Shared fallback chain: emoji, then CJK, then the generic
+/// family (`generic` is "system-ui" for text, "monospace" for
+/// mono). Families absent on the platform are silently dropped
+/// by GPUI's family loader.
+fn font_fallbacks(generic: &str) -> FontFallbacks {
+    let mut fonts: Vec<String> = EMOJI_FALLBACKS
+        .iter()
+        .chain(CJK_FALLBACKS.iter())
+        .map(|s| s.to_string())
+        .collect();
+    fonts.push(generic.to_string());
+    FontFallbacks::from_fonts(fonts)
+}
 
 pub fn font(family: &str, weight: FontWeight) -> Font {
     Font {
@@ -14,11 +63,7 @@ pub fn font(family: &str, weight: FontWeight) -> Font {
         weight,
         style: FontStyle::Normal,
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec![
-            DOC_FONT.to_string(),
-            "Iosevka".to_string(),
-            "system-ui".to_string(),
-        ])),
+        fallbacks: Some(font_fallbacks("system-ui")),
     }
 }
 
@@ -28,11 +73,7 @@ pub fn mono_font(weight: FontWeight) -> Font {
         weight,
         style: FontStyle::Normal,
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec![
-            MONO_FONT_ALT.to_string(),
-            "Iosevka".to_string(),
-            "monospace".to_string(),
-        ])),
+        fallbacks: Some(font_fallbacks("monospace")),
     }
 }
 

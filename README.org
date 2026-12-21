@@ -30,7 +30,7 @@ cargo build -p orgpaper-app
 
 ** Fonts and dictionaries
 
-For the intended appearance, install Iosevka Aile and Iosevka Term Curly. If they are not available, the application falls back to system fonts.
+The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces (renamed =OrgPaper Iosevka Aile= / =OrgPaper Iosevka Term Curly=, see =crates/orgpaper-app/assets/fonts/LICENSE-OFL.txt=), so no font installation is required for the intended appearance on any platform. Emoji and CJK glyphs are not part of the subsets and render with the system colour-emoji / CJK fonts.
 
 Hunspell dictionaries are detected automatically in common system locations:
 

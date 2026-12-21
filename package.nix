@@ -56,6 +56,9 @@ rustPlatform.buildRustPackage (finalAttrs: {
     install -Dm644 assets/org.orgpaper.orgpaper.metainfo.xml \
       "$out/share/metainfo/org.orgpaper.orgpaper.metainfo.xml"
     install -Dm644 LICENSE "$out/share/licenses/orgpaper/LICENSE"
+    # Embedded subsetted Iosevka faces are OFL-1.1 (see the file).
+    install -Dm644 crates/orgpaper-app/assets/fonts/LICENSE-OFL.txt \
+      "$out/share/licenses/orgpaper/Iosevka-OFL.txt"
   ''
   + lib.optionalString stdenv.hostPlatform.isLinux ''
     wrapProgram "$out/bin/orgpaper" \

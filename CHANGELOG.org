@@ -25,6 +25,15 @@ This changelog is written in Org syntax, like the rest of the project's document
 - =C-x d= / =M-x dired= opens a directory in Files (external
   root) with the same minibuffer completion as =C-x C-f=: a
   directory opens itself, a file opens its containing directory.
+- Bundled fonts: subsetted Iosevka Aile / Iosevka Term Curly
+  faces (renamed =OrgPaper Iosevka Aile= / =OrgPaper Iosevka Term
+  Curly=, OFL 1.1) are embedded in the binary and registered on
+  every platform, so the intended appearance and text metrics no
+  longer depend on system-installed fonts. Emoji and CJK glyphs
+  are outside the subsets and fall back to the system colour
+  emoji (Apple Color Emoji / JoyPixels / Noto Color Emoji) and
+  CJK fonts (PingFang / Noto Sans CJK / …). Total embedded size
+  is ~4.3 MB; regeneration via =scripts/subset-fonts.py=.
 
 ** [0.5.1] -- 2026-12-21
 

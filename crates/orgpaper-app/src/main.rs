@@ -16,6 +16,23 @@ use orgpaper_service::OrgService;
 
 use workspace::{QuitApp, WorkspaceView};
 
+/// Embedded subsetted Iosevka faces (see scripts/subset-fonts.py
+/// and crates/orgpaper-app/assets/fonts/LICENSE-OFL.txt). Their
+/// families are renamed to the "OrgPaper Iosevka …" names the
+/// theme uses, and they are registered on every platform and run,
+/// so text rendering never depends on system-installed fonts.
+/// Glyphs the subsets deliberately omit (emoji, CJK) fall back
+/// to system fonts via the theme fallback chains.
+const EMBEDDED_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/OrgPaperIosevkaAile-Regular.ttf"),
+    include_bytes!("../assets/fonts/OrgPaperIosevkaAile-Italic.ttf"),
+    include_bytes!("../assets/fonts/OrgPaperIosevkaAile-Bold.ttf"),
+    include_bytes!("../assets/fonts/OrgPaperIosevkaAile-BoldItalic.ttf"),
+    include_bytes!("../assets/fonts/OrgPaperIosevkaAile-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/OrgPaperIosevkaTermCurly-Regular.ttf"),
+    include_bytes!("../assets/fonts/OrgPaperIosevkaTermCurly-Italic.ttf"),
+];
+
 fn main() {
     // First thing: panics from here on also land in a crash-*.log file.
     crash::install();
@@ -32,6 +49,18 @@ fn main() {
     let _ = service.start_watcher(300);
 
     gpui_platform::application().run(move |cx: &mut App| {
+        // Register the embedded fonts before any window/text is
+        // laid out. A failure only loses the exact metrics (the
+        // theme fallback chains still resolve family names), so
+        // log it instead of aborting startup.
+        if let Err(err) = cx.text_system().add_fonts(
+            EMBEDDED_FONTS
+                .iter()
+                .map(|bytes| std::borrow::Cow::Borrowed(*bytes))
+                .collect(),
+        ) {
+            eprintln!("orgpaper: failed to register embedded fonts: {err}");
+        }
         editor::bind_editor_keys(cx);
         minibuffer::bind_minibuffer_keys(cx);
         workspace::bind_app_keys(cx);
