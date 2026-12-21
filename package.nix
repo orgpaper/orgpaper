@@ -29,11 +29,11 @@ rustPlatform.buildRustPackage (finalAttrs: {
     owner = "orgpaper";
     repo = "orgpaper";
     tag = "v${finalAttrs.version}";
-    hash = lib.fakeHash;
+    hash = "sha256-tl33zbHdwfJrzmUcNkzGbjkoXLcR8jtUs6wKOS76VkM=";
   };
 
   useFetchCargoVendor = true;
-  cargoHash = lib.fakeHash;
+  cargoHash = "sha256-wY8LhFqjSz13lta91mJnOTrZAOQ2BHb8plpKo0uWmAA=";
 
   nativeBuildInputs = [
     makeWrapper
