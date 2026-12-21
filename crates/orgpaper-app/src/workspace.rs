@@ -1446,6 +1446,9 @@ pub struct WorkspaceView {
     line_numbers_local: HashMap<usize, bool>,
     pending_kill_buffer: Option<usize>,
     pending_confirm: Option<ConfirmKind>,
+    /// C-x pressed while the minibuffer is open, awaiting the
+    /// next key (C-x h selects the whole minibuffer input).
+    minibuffer_ctrl_x_pending: bool,
     confirm_help: bool,
     editor_menu_ctx: Option<(Point<Pixels>, usize)>,
     files_menu_ctx: Option<(PathBuf, Point<Pixels>)>,
@@ -1693,6 +1696,7 @@ impl WorkspaceView {
             line_numbers_local: HashMap::new(),
             pending_kill_buffer: None,
             pending_confirm: None,
+            minibuffer_ctrl_x_pending: false,
             confirm_help: false,
             editor_menu_ctx: None,
             files_menu_ctx: None,
@@ -3699,6 +3703,7 @@ impl WorkspaceView {
         self.pending_make_directory = false;
         self.pending_structure_template = false;
         self.pending_emphasize = false;
+        self.minibuffer_ctrl_x_pending = false;
         self.confirm_help = false;
         self.focus_editor_view(window, cx);
     }
@@ -8010,6 +8015,40 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
+                // Shift+motion extends the input region from the
+                // anchor (mark), like the editor's mark mode.
+                "left" if ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt => {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.extend_left();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" if ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt => {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.extend_right();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                "home" if ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt => {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.extend_home();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                "end" if ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt => {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.extend_end();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
                 "tab" if is_spell_lang && !ks.modifiers.control && !ks.modifiers.alt => {
                     // Complete the segment being typed with the
                     // highlighted language (RET then applies the
@@ -8034,7 +8073,45 @@ impl WorkspaceView {
                 }
                 _ => {}
             }
+            // C-x h in the minibuffer: select the whole input.
+            // The C-x prefix was recorded on the previous
+            // keystroke (below); any other key drops it and is
+            // then processed normally.
+            if self.minibuffer_ctrl_x_pending {
+                self.minibuffer_ctrl_x_pending = false;
+                if ks.key == "h"
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.select_all();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             if let Some(chord) = normalize(ks) {
+                // C-Space (set-mark, as in the editor): anchor the
+                // region at the caret; motion then extends it.
+                if ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                    && (ks.key == "space" || ks.key == " " || ks.key == "@")
+                {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.set_mark();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                if chord == Chord::ctrl("x") {
+                    self.minibuffer_ctrl_x_pending = true;
+                    cx.stop_propagation();
+                    return;
+                }
                 if chord == Chord::ctrl("g") {
                     self.pending_confirm = None;
                     self.close_minibuffer(window, cx);
@@ -13701,6 +13778,9 @@ impl Render for WorkspaceView {
                         ws.context_menu = None;
                         ws.editor_menu = None;
                         ws.close_context_popup(cx);
+                        // A mouse press cancels a pending minibuffer
+                        // C-x prefix (typing h afterwards inserts).
+                        ws.minibuffer_ctrl_x_pending = false;
                         cx.notify();
                     });
                 },

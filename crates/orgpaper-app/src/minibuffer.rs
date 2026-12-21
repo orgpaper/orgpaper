@@ -404,6 +404,15 @@ pub struct MinibufferView {
     pub theme: Theme,
     anchor: usize,
     head: usize,
+    /// Region selection is active (mark set at `anchor`): caret
+    /// motion extends the anchor..head region instead of
+    /// collapsing it. Set by C-Space, C-x h, Shift+motion and
+    /// mouse selection; cleared when text is replaced or the
+    /// caret is placed programmatically.
+    selection_active: bool,
+    /// A left-button drag that started on the input row is in
+    /// progress; mouse motion extends the region.
+    text_dragging: bool,
     marked: Option<(usize, usize)>,
     last_line: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
@@ -428,6 +437,8 @@ impl MinibufferView {
             theme,
             anchor: 0,
             head: 0,
+            selection_active: false,
+            text_dragging: false,
             marked: None,
             last_line: None,
             last_bounds: None,
@@ -458,6 +469,8 @@ impl MinibufferView {
         self.state.open(mode, prompt, candidates);
         self.anchor = 0;
         self.head = 0;
+        self.selection_active = false;
+        self.text_dragging = false;
         self.marked = None;
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -475,6 +488,8 @@ impl MinibufferView {
     ) {
         self.head = input.len();
         self.anchor = self.head;
+        self.selection_active = false;
+        self.text_dragging = false;
         self.state
             .open_with_input(mode, prompt, input, candidates, input_selected);
         self.marked = None;
@@ -484,6 +499,8 @@ impl MinibufferView {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.state = MiniState::hidden();
+        self.selection_active = false;
+        self.text_dragging = false;
         cx.notify();
     }
 
@@ -512,6 +529,7 @@ impl MinibufferView {
         self.state.input = text;
         self.anchor = caret;
         self.head = caret;
+        self.selection_active = false;
         self.state.selected = 0;
         // Typing selects the first available result (file modes).
         self.state.input_selected = false;
@@ -525,6 +543,55 @@ impl MinibufferView {
         let pos = crate::buffer::clamp_boundary(&self.state.input.clone(), pos);
         self.anchor = pos;
         self.head = pos;
+        self.selection_active = false;
+    }
+
+    /// C-Space (set-mark): anchor the region at the caret; caret
+    /// motion from here extends the region (Emacs semantics).
+    pub fn set_mark(&mut self) {
+        self.anchor = self.head;
+        self.selection_active = true;
+    }
+
+    /// C-x h: select the whole input text.
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.head = self.state.input.len();
+        self.selection_active = true;
+    }
+
+    /// Move the caret, collapsing the anchor onto it unless a
+    /// region selection is active.
+    fn move_head(&mut self, new_head: usize) {
+        self.head = new_head;
+        if !self.selection_active {
+            self.anchor = new_head;
+        }
+    }
+
+    /// Shift+Left: move the caret one grapheme left, extending
+    /// the region from the anchor.
+    pub fn extend_left(&mut self) {
+        self.selection_active = true;
+        self.head = prev_boundary(&self.state.input, self.head);
+    }
+
+    /// Shift+Right: extend the region one grapheme right.
+    pub fn extend_right(&mut self) {
+        self.selection_active = true;
+        self.head = next_boundary(&self.state.input, self.head);
+    }
+
+    /// Shift+Home: extend the region to the start of the input.
+    pub fn extend_home(&mut self) {
+        self.selection_active = true;
+        self.head = 0;
+    }
+
+    /// Shift+End: extend the region to the end of the input.
+    pub fn extend_end(&mut self) {
+        self.selection_active = true;
+        self.head = self.state.input.len();
     }
 
     /// Replace the input text programmatically (Tab completion,
@@ -534,6 +601,7 @@ impl MinibufferView {
         self.state.input = text;
         self.anchor = caret;
         self.head = caret;
+        self.selection_active = false;
         self.state.selected = 0;
         self.state.input_selected = select_input_row;
         self.state.refilter();
@@ -632,38 +700,70 @@ impl MinibufferView {
     }
 
     fn on_left(&mut self, _: &MbLeft, _w: &mut Window, cx: &mut Context<Self>) {
-        self.head = prev_boundary(&self.state.input, self.head);
-        self.anchor = self.head;
+        let next = prev_boundary(&self.state.input, self.head);
+        self.move_head(next);
         cx.notify();
     }
 
     fn on_right(&mut self, _: &MbRight, _w: &mut Window, cx: &mut Context<Self>) {
-        self.head = next_boundary(&self.state.input, self.head);
-        self.anchor = self.head;
+        let next = next_boundary(&self.state.input, self.head);
+        self.move_head(next);
         cx.notify();
     }
 
     fn on_home(&mut self, _: &MbHome, _w: &mut Window, cx: &mut Context<Self>) {
-        self.anchor = 0;
-        self.head = 0;
+        self.move_head(0);
         cx.notify();
     }
 
     fn on_end(&mut self, _: &MbEnd, _w: &mut Window, cx: &mut Context<Self>) {
-        self.head = self.state.input.len();
-        self.anchor = self.head;
+        let end = self.state.input.len();
+        self.move_head(end);
         cx.notify();
+    }
+
+    /// Byte index in the input under window x-coordinate `x`
+    /// (accounts for horizontal input scrolling).
+    fn index_at(&self, x: f32) -> Option<usize> {
+        let line = self.last_line.as_ref()?;
+        let bounds = self.last_bounds?;
+        let local = x - f32::from(bounds.left()) + self.input_scroll_dx;
+        Some(line.closest_index_for_x(px(local.max(0.0))))
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
-        if let (Some(line), Some(bounds)) = (&self.last_line, self.last_bounds) {
-            let x = f32::from(ev.position.x) - f32::from(bounds.left());
-            let idx = line.closest_index_for_x(px(x.max(0.0)));
+        let Some(bounds) = self.last_bounds else {
+            return;
+        };
+        let y = f32::from(ev.position.y);
+        let in_input = y >= f32::from(bounds.top()) && y < f32::from(bounds.bottom());
+        let Some(idx) = self.index_at(f32::from(ev.position.x)) else {
+            return;
+        };
+        if in_input && ev.click_count >= 3 {
+            // Triple-click: whole input.
+            self.select_all();
+        } else if in_input && ev.click_count == 2 {
+            // Double-click: the word at the cursor.
+            let (a, b) = word_bounds_at(&self.state.input, idx);
+            self.anchor = a;
+            self.head = b;
+            self.selection_active = true;
+        } else if in_input && ev.modifiers.shift {
+            // Shift-click: extend the region from the anchor.
+            self.selection_active = true;
+            self.head = idx;
+        } else {
             self.anchor = idx;
             self.head = idx;
-            cx.notify();
+            self.selection_active = false;
         }
+        // Only a press that started on the input row itself may
+        // become a drag; clicks on candidate rows (which bubble
+        // here) just place the caret as before.
+        self.text_dragging = in_input;
+        cx.notify();
     }
 
     fn poke_sb(&mut self, cx: &mut Context<Self>) {
@@ -709,6 +809,7 @@ impl MinibufferView {
     }
 
     fn on_sb_up(&mut self, _: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        self.text_dragging = false;
         if self.sb_drag.is_some() {
             self.sb_drag = None;
             self.sb_vis.set_dragging(false);
@@ -742,6 +843,18 @@ impl MinibufferView {
             self.poke_sb(cx);
             cx.notify();
             return;
+        }
+        // Text drag: a press that started on the input row keeps
+        // extending the region while the left button is held
+        // (the anchor stays where the press landed).
+        if self.text_dragging
+            && ev.pressed_button == Some(MouseButton::Left)
+            && let Some(idx) = self.index_at(f32::from(ev.position.x))
+            && idx != self.head
+        {
+            self.head = idx;
+            self.selection_active = true;
+            cx.notify();
         }
         self.poke_sb(cx);
     }
@@ -801,6 +914,27 @@ fn next_boundary(s: &str, off: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+/// Byte range of the word (alphanumeric + `_` run) at `idx`, for
+/// double-click selection. At a word boundary the word ending or
+/// starting there wins; on a separator the empty range at `idx`.
+fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+    let idx = idx.min(s.len());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let start = s[..idx]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_word(*c))
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(idx);
+    let end = s[idx..]
+        .char_indices()
+        .find(|(_, c)| !is_word(*c))
+        .map(|(i, _)| idx + i)
+        .unwrap_or(s.len());
+    (start, end)
+}
+
 impl Focusable for MinibufferView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -814,6 +948,9 @@ struct MbInputElement {
 struct MbPrepaint {
     line: Option<ShapedLine>,
     cursor_x: Option<f32>,
+    /// Selection range in line coordinates (x0, x1), when the
+    /// anchor..head region is non-empty.
+    selection: Option<(f32, f32)>,
     scroll_dx: f32,
 }
 
@@ -867,6 +1004,13 @@ impl Element for MbInputElement {
             .text_system()
             .shape_line(text, font_size, &[run], None);
         let cursor_x = Some(f32::from(line.x_for_index(view.cursor())));
+        let (sel_a, sel_b) = (view.anchor.min(view.head), view.anchor.max(view.head));
+        let selection = (sel_a != sel_b).then(|| {
+            (
+                f32::from(line.x_for_index(sel_a)),
+                f32::from(line.x_for_index(sel_b)),
+            )
+        });
         // Keep the caret visible: scroll long input horizontally.
         let avail = f32::from(bounds.right() - bounds.left());
         let scroll_dx = match cursor_x {
@@ -876,6 +1020,7 @@ impl Element for MbInputElement {
         MbPrepaint {
             line: Some(line),
             cursor_x,
+            selection,
             scroll_dx,
         }
     }
@@ -897,6 +1042,17 @@ impl Element for MbInputElement {
         );
         let scroll_dx = prepaint.scroll_dx;
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            // Region-selection highlight behind the text.
+            if let Some((x0, x1)) = prepaint.selection {
+                let theme = self.view.read(cx).theme;
+                window.paint_quad(gpui::fill(
+                    Bounds::new(
+                        point(bounds.left() + px(x0 - scroll_dx), bounds.top()),
+                        size(px((x1 - x0).max(0.0)), px(26.0)),
+                    ),
+                    theme.selection,
+                ));
+            }
             if let Some(line) = &prepaint.line {
                 let _ = line.paint(
                     point(bounds.origin.x - px(scroll_dx), bounds.origin.y),
@@ -1431,6 +1587,24 @@ impl EntityInputHandler for MinibufferView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_bounds_cases() {
+        // Middle and ends of a word.
+        assert_eq!(word_bounds_at("find file here", 6), (5, 9));
+        assert_eq!(word_bounds_at("find file here", 5), (5, 9));
+        assert_eq!(word_bounds_at("find file here", 8), (5, 9));
+        assert_eq!(word_bounds_at("find file here", 9), (5, 9));
+        assert_eq!(word_bounds_at("find file here", 10), (10, 14));
+        assert_eq!(word_bounds_at("find file here", 0), (0, 4));
+        assert_eq!(word_bounds_at("find file here", 14), (10, 14));
+        // Between separators: empty range at the offset.
+        assert_eq!(word_bounds_at("a  b", 2), (2, 2));
+        assert_eq!(word_bounds_at("", 0), (0, 0));
+        // Underscore and digits are word characters; paths split on '/'.
+        assert_eq!(word_bounds_at("~/org/my_file2.org", 9), (6, 14));
+        assert_eq!(word_bounds_at("~/org/my_file2.org", 15), (15, 18));
+    }
 
     #[test]
     fn fuzzy_and_state() {
