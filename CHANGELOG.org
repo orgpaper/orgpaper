@@ -11,6 +11,18 @@ This changelog is written in Org syntax, like the rest of the project's document
 
 ** [Unreleased]
 
+** [0.5.1] -- 2026-12-21
+
+*** Fixed
+
+- macOS release pipeline no longer builds on the Intel
+  =macos-26-intel= runner, where Homebrew has no bottles for
+  Tahoe: both =x86_64= and =arm64= dmgs now build on the
+  Apple-silicon =macos-26= runner (=x86_64= cross-targeted by
+  Apple's toolchain) with =setup-rust-toolchain@v2=. The
+  universal binary and the =app=/=zip= artifacts are dropped;
+  macOS releases ship =.dmg= files only.
+
 ** [0.5.0] -- 2026-12-21
 
 *** Added
