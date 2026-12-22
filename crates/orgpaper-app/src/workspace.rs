@@ -9398,6 +9398,7 @@ impl WorkspaceView {
                                 cell = cell.child(
                                     div()
                                         .flex_none()
+                                        .text_size(px(13.0))
                                         .text_color(t.muted)
                                         .child(format!("| {parent}")),
                                 );
@@ -9569,6 +9570,7 @@ impl WorkspaceView {
                                 cell = cell.child(
                                     div()
                                         .flex_none()
+                                        .text_size(px(13.0))
                                         .text_color(t.muted)
                                         .child(format!("| {parent}")),
                                 );
