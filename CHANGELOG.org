@@ -11,6 +11,10 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.7.0...HEAD][Unreleased]]
 
+*** Added
+
+- =keymap_profile = "system"= selects platform-convention shortcuts (Cmd on macOS, Ctrl elsewhere, =F11= for focus mode outside macOS) for users who want Org without Emacs-style keys. =emacs= stays the default. The full tables for both profiles are in =docs/keybindings.org=. The command palette now also matches command descriptions, not only command names, in either profile.
+
 *** Changed
 
 - Personal spell dictionaries are per-language word sets in =config_dir/enchant/<Lang>.dic= and =config_dir/orgpaper/spell/<Lang>.dic=. The shared =user-dictionary.txt= overlay is removed. The file stays on disk. Words stored only there are no longer recognized. Move them into a per-language file to keep them.

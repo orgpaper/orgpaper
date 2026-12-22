@@ -128,14 +128,13 @@ The following features are not planned for the first version:
 - LaTeX previews.
 - org-plot.
 - Clocktable and habits.
-- Alternative keymap profiles.
 - Windows support.
 
 * Documentation
 
 Topic references live in =docs/=:
 
-- This repo: =docs/editor.org= (rendering map), =docs/agenda.org= (agenda panel), =docs/roadmap.org= (known-gaps index), =docs/build-and-packaging.org= (source builds, packaging, Nix, releases).
+- This repo: =docs/editor.org= (rendering map), =docs/agenda.org= (agenda panel), =docs/roadmap.org= (known-gaps index), =docs/build-and-packaging.org= (source builds, packaging, Nix, releases), [[file:docs/keybindings.org][docs/keybindings.org]] (the Emacs and system keybinding tables; select with =keymap_profile= in =init.org=).
 - =orgpaper-core= repo: =docs/agenda.org=, =docs/table.org=, =docs/capture.org=, =docs/link.org=, =docs/semantics.org=.
 - =DEFERRED.org= in this repo lists the current known limitations.
 

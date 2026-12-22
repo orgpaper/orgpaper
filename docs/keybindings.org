@@ -1,0 +1,136 @@
+#+title: Keybindings
+#+language: en
+#+options: toc:nil num:nil
+
+The keyboard shortcuts are selected by =keymap_profile= in =init.org=:
+
+- =emacs= (the default) :: Emacs-style keys (=C-x C-f=, =M-x=, =C-c C-t=).
+- =system= :: platform-convention keys. On macOS the primary modifier is Cmd. On Linux and other platforms it is Ctrl; Super is never claimed there.
+
+Saving =init.org= applies a profile change immediately. The command palette (=M-x= in the Emacs profile, =Cmd+Shift+P= / =Ctrl+Shift+P= in the system profile) lists every command by its Emacs-command name, and matching considers the description too, so typing =open file= finds =find-file=. Commands with no key in the active profile stay available from the palette, the modeline buttons, and the context menus.
+
+In the tables below, =P= stands for the system primary modifier (Cmd on macOS, Ctrl elsewhere), and a dash means there is deliberately no keybinding in that profile.
+
+* Global commands
+
+| Command                    | Emacs profile   | System: macOS      | System: Linux / other |
+|----------------------------+-----------------+--------------------+-----------------------|
+| =find-file=                | =C-x C-f=       | =Cmd+O=            | =Ctrl+O=              |
+| =dired=                    | =C-x d=         | =Cmd+Shift+O=      | =Ctrl+Shift+O=        |
+| =switch-to-buffer=         | =C-x b=         | =Cmd+P=            | =Ctrl+P=              |
+| =kill-buffer=              | =C-x k=         | -                  | -                     |
+| =kill-emacs=               | =C-x C-c=       | =Cmd+Q=            | =Ctrl+Q=              |
+| =execute-extended-command= | =M-x=           | =Cmd+Shift+P=      | =Ctrl+Shift+P=        |
+| =save-buffer=              | =C-x C-s=, =C-s= | =Cmd+S=            | =Ctrl+S=              |
+| =write-file=               | =C-x C-w=       | =Cmd+Shift+S=      | =Ctrl+Shift+S=        |
+| =undo=                     | =C-x u=, =C-/=, =C-_= | =Cmd+Z=      | =Ctrl+Z=              |
+| =undo-redo=                | =C-M-_=, =C-?=  | =Cmd+Shift+Z=      | =Ctrl+Shift+Z=, =Ctrl+Y= |
+| =mark-whole-buffer=        | =C-x h=         | =Cmd+A=            | =Ctrl+A=              |
+| =keyboard-quit=            | =C-g=           | =Esc=              | =Esc=                 |
+| =next-buffer=              | =C-x <right>=   | =Ctrl+Tab=         | =Ctrl+Tab=            |
+| =previous-buffer=          | =C-x <left>=    | =Ctrl+Shift+Tab=   | =Ctrl+Shift+Tab=      |
+| =delete-window=            | =C-x 0=         | =Cmd+W=            | =Ctrl+W=              |
+| =split-window-right=       | =C-x 3=         | =Cmd+Backslash=    | =Ctrl+Backslash=      |
+| =split-window-below=       | =C-x 2=         | =Cmd+Shift+Backslash= | =Ctrl+Shift+Backslash= |
+| =other-window=             | =C-x o=, =M-o=  | =Cmd+Option+Right= | =Ctrl+Alt+Right=      |
+| =previous-window=          | =C-x O=, =M-O=  | =Cmd+Option+Left=  | =Ctrl+Alt+Left=       |
+| =focus-mode=               | =C-c C-f=       | -                  | =F11=                 |
+| =org-todo=                 | =C-c C-t=       | =Shift+Left/Right= on a heading (see below) | =Shift+Left/Right= on a heading |
+| =org-schedule=             | =C-c C-s=       | - (Inspector, palette) | - (Inspector, palette) |
+| =org-deadline=             | =C-c C-d=       | - (Inspector, palette) | - (Inspector, palette) |
+| =org-clock-in-out=         | =C-c C-x C-i=   | -                  | -                     |
+| =org-refile=               | =C-c C-r=       | -                  | -                     |
+| =org-archive-subtree=      | -               | -                  | -                     |
+| =org-capture=              | - (button, palette) | - (button, palette) | - (button, palette) |
+| =org-agenda=               | =agenda_key= (opt-in) | =agenda_key= (opt-in) | =agenda_key= (opt-in) |
+| =toggle-sidebar=           | =sidebar_key= (opt-in) | =sidebar_key= (opt-in) | =sidebar_key= (opt-in) |
+| =toggle-inspector=         | =inspector_key= (opt-in) | =inspector_key= (opt-in) | =inspector_key= (opt-in) |
+| =exchange-point-and-mark=  | =C-x C-x=       | -                  | -                     |
+| =delete-other-windows=     | =C-x 1=         | -                  | -                     |
+| =enlarge-window= / =shrink-window= | =C-x ^=, =C-x -=, =C-x v=, arrows | - | -                     |
+| =enlarge-window-horizontally= / =shrink-window-horizontally= | =C-x }=, =C-x {= | - | - |
+| =balance-windows=          | =C-x +=         | -                  | -                     |
+| =line-number-mode=, =global-line-number-mode= | - (palette) | - (palette) | - (palette) |
+
+The opt-in toggles (=sidebar_key=, =inspector_key=, =agenda_key= in =init.org=) have no keybinding unless set explicitly, in every profile. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere).
+
+Note on =org-archive-subtree=: it has no keybinding in any profile. It runs from the command palette (type =archive=) and the editor context menu.
+
+* Editor
+
+** Same in all profiles
+
+| Action                                   | Keys                                                       |
+|------------------------------------------+------------------------------------------------------------|
+| Move by character / line                 | Arrow keys                                                 |
+| Extend the selection                     | =Shift= + arrow keys                                       |
+| Word forward / back                      | =Ctrl+Left/Right= (system macOS: also =Option+Left/Right=) |
+| Extend selection by word                 | =Ctrl+Shift+Left/Right= (system macOS: =Option+Shift+Left/Right=) |
+| Paragraph up / down                      | =Ctrl+Up/Down= (system macOS: also =Option+Up/Down=)       |
+| Extend selection by paragraph            | =Ctrl+Shift+Up/Down= (system macOS: also =Option+Shift+Up/Down=) |
+| Line start / end                         | =Home= / =End= (system macOS: also =Cmd+Left/Right=)       |
+| Page up / down                           | =PageUp= / =PageDown=                                      |
+| Delete word backward / forward           | =Ctrl+Backspace= / =Ctrl+Delete= (system: also =Option+Backspace/Delete=) |
+| Clear the whole logical line             | =Ctrl+Shift+Backspace/Delete=                              |
+| Newline                                  | =Enter=, =Shift+Enter=                                     |
+| New list item                            | =Option/Alt+Enter=                                         |
+| New heading after the subtree            | =Ctrl+Enter= (system macOS: =Cmd+Enter=)                   |
+| Fold / unfold (=org-cycle=)              | =Tab= / =Shift+Tab= on a fold header line                  |
+| Table cell navigation                    | =Tab=, =Shift+Tab=, =Enter=, =Esc= in a live table         |
+| Cycle TODO on a heading (no selection)   | =Shift+Left= / =Shift+Right=                               |
+| Cycle priority on a heading (no selection) | =Shift+Up= / =Shift+Down=                                |
+| Follow a link                            | =Ctrl= or =Cmd= + click                                    |
+
+** Emacs profile only
+
+| Action                                   | Keys                          |
+|------------------------------------------+-------------------------------|
+| Character / line motion                  | =C-b=, =C-f=, =C-p=, =C-n=     |
+| Line start / end                         | =C-a=, =C-e=                    |
+| Delete character forward                 | =C-d=                           |
+| Page down / up                           | =C-v=, =M-v=                    |
+| Buffer start / end                       | =M-<=, =M->=                  |
+| Set mark / exchange with point           | =C-Space= (=C-@=), =C-x C-x=    |
+| Kill line / region, copy region          | =C-k=, =C-w=, =M-w=             |
+| Yank / yank-pop                          | =C-y=, =M-y=                    |
+| Kill / move by word                      | =M-d=, =M-Backspace=, =M-f=, =M-b= |
+| Transpose characters / words             | =C-t=, =M-t=                    |
+| Fill paragraph                           | =M-q=                           |
+| Center the caret                         | =C-l=                           |
+| Incremental search, next / previous      | =C-s= / =C-r= (in search: =C-s= / =C-r= again) |
+| Repeat-mode after window commands        | =^=, =-=, =v=, =}=, ={=, =o=, =O= |
+| Table / heading at point                 | =C-c *=, =C-c C-c= (contextual) |
+
+** System profile only
+
+| Action                                   | System: macOS              | System: Linux / other     |
+|------------------------------------------+----------------------------+---------------------------|
+| Copy / cut / paste                       | =Cmd+C/X/V=                | =Ctrl+C/X/V=              |
+| Select all                               | =Cmd+A=                    | =Ctrl+A=                  |
+| Jump to search                           | =Cmd+F=                    | =Ctrl+F=                  |
+| In search: next / previous match         | =Cmd+G= / =Cmd+Shift+G=, =F3= / =Shift+F3= | =Ctrl+G= / =Ctrl+Shift+G=, =F3= / =Shift+F3= |
+| Word motion                              | =Option+Left/Right=        | =Ctrl+Left/Right= (shared table above) |
+| Paragraph motion                         | =Option+Up/Down=           | =Ctrl+Up/Down= (shared table above) |
+| Delete word                              | =Option+Backspace/Delete=  | =Ctrl+Backspace/Delete= (shared) |
+| Line start / end                         | =Cmd+Left/Right=           | =Home= / =End= (shared)   |
+
+There is no kill-line, kill-region, yank, mark, transpose, or fill-paragraph key in the system profile, and =C-c C-c= / =C-c *= have no system equivalent; the same actions are one palette command away (=org-ctrl-c-ctrl-c=, =org-ctrl-c-star=, =org-table-recalculate=).
+
+* Minibuffer, agenda, and confirm prompts
+
+| Context            | Action                     | Emacs profile                          | System profile                              |
+|--------------------+----------------------------+----------------------------------------|---------------------------------------------|
+| Minibuffer         | Move in the list           | =Up/Down= and =C-n= / =C-p=            | =Up/Down= and =C-n= / =C-p=                 |
+| Minibuffer         | Accept / cancel            | =Enter= / =Esc=                        | =Enter= / =Esc=                             |
+| Minibuffer         | Caret motion               | =C-a/e/b/f=, arrows, =Home/End=        | arrows, =Home/End= (macOS: also =Cmd+Left/Right=, =Option+Left/Right= for words) |
+| Minibuffer         | Select all input           | =C-x h=                                | =Cmd+A= (macOS) / =Ctrl+A=                  |
+| Minibuffer         | Copy / cut / paste region  | =M-w= / =C-w= / =C-y=                  | =Cmd+C/X/V= / =Ctrl+C/X/V=                  |
+| Minibuffer         | Word delete / path kill    | =C-w=, =Ctrl+Backspace=                | =Ctrl+Backspace= (macOS: =Option+Backspace=) |
+| Agenda (focused)   | Tabs / open / close / date | =a=, =t=, =n=, =Enter=, =Tab=, =q= or =Esc=, =Shift+Left/Right= | same |
+| Confirm prompt     | Answer                     | =y=, =n=, =r=, =s=, =d=, =c=           | same                                        |
+| Confirm prompt     | Toggle the explanation     | =C-h= (or =Ctrl+Backspace=)            | =?=                                         |
+
+* See also
+
+- =keymap_profile=, =sidebar_key=, =inspector_key= and =agenda_key= in =init.org= (the settings buffer documents the notation).
+- [[file:roadmap.org][docs/roadmap.org]] for the remaining Org gaps.

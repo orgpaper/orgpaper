@@ -95,7 +95,7 @@ This is a useful note.
 
 Export to HTML/LaTeX/ODT/..., Babel execution and result refresh,
 Elisp and Calc evaluation (anywhere), LaTeX preview, org-plot,
-clocktable and habit graphs, alternative keymap profiles, Windows.
+clocktable and habit graphs, Windows. (Alternative keymap profiles shipped: =emacs= default and =system=, see docs/keybindings.org.)
 These are scope decisions, not backlogs - revisit only by changing
 the README list first.
 
