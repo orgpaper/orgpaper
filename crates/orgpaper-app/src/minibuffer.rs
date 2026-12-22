@@ -457,7 +457,7 @@ impl MiniState {
             return self.filtered.clone();
         }
         let start = self.win_start();
-        (start..start + max).collect()
+        self.filtered[start..start + max].to_vec()
     }
 }
 
@@ -2007,6 +2007,25 @@ mod tests {
             st.selected_candidate().unwrap().title,
             "agenda.org · Agenda"
         );
+    }
+
+    #[test]
+    fn visible_window_ranks_beyond_eight_rows() {
+        // Regression: with more than 8 matches the window must show
+        // the ranked `filtered` slice, not raw candidate indices
+        // (which look like the unranked construction order, e.g.
+        // the alphabetical M-x palette).
+        let mut st = MiniState::hidden();
+        st.frecency = HashMap::from([("cmd:cmd-9".to_string(), (5.0, 100))]);
+        let cands: Vec<Candidate> = (0..10)
+            .map(|i| Candidate::new(format!("cmd-{i}"), "", Payload::Command(format!("cmd-{i}"))))
+            .collect();
+        st.open(MiniMode::Palette, "M-x ", cands);
+        assert_eq!(st.filtered[0], 9); // most-used command leads
+        assert_eq!(st.visible_window(), vec![9, 0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(st.selected_candidate().unwrap().title, "cmd-9");
+        st.selected = 9;
+        assert_eq!(st.visible_window(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

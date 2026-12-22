@@ -19,6 +19,7 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 *** Fixed
 
+- Minibuffer ranking (=M-x= frecency/fuzzy order) now shows in the candidate list: with more than 8 matches the visible window painted raw candidate indices (the alphabetical construction order) instead of the ranked filtered order, so frequent commands never surfaced first. The window now slices the filtered list.
 - The caret no longer gets lost inside folded text. Right (and word/paragraph-forward, selection extending, End) from a folded heading's end now lands on the first visible line after the fold instead of stepping into the hidden body; Left lands back at the header line end. Vertical motion recovers from a caret already inside a fold, folding over the caret parks it at the header line end, and clicking the =…= chip at the header's end now unfolds like the chevron.
 - =next-buffer= / =previous-buffer= are bound to =C-x <right>= / =C-x <left>= as in Emacs (they were on =C-x n= / =C-x p=, which are free now), and they now switch between buffers in the buffer list instead of focusing window panes — =other-window= (=C-x o=) covers panes. Horizontal window resizing stays on =C-x }= / =C-x {=.
 - TAB / S-TAB fold toggling (=org-cycle=) now works only from a fold's own header line: the heading line for a subtree, the =#+begin_…= line for a block, the drawer opener for a drawer. In heading or block bodies TAB no longer toggles anything and the keystroke is left free for other uses.
