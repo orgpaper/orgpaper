@@ -3776,7 +3776,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let frecency = self.service.frecency_snapshot();
         self.minibuffer.update(cx, |mb, mcx| {
+            mb.set_frecency(frecency);
             mb.open(mode, prompt.to_string(), candidates, window, mcx);
         });
     }
@@ -3913,7 +3915,9 @@ impl WorkspaceView {
         self.set_find_base(start.clone());
         let input = Self::find_input_for_dir(&start);
         let cands = self.find_candidates_in(&start, "");
+        let frecency = self.service.frecency_snapshot();
         self.minibuffer.update(cx, |mb, mcx| {
+            mb.set_frecency(frecency);
             mb.open_with_input(mode, prompt.to_string(), input, cands, true, window, mcx);
         });
     }
@@ -5364,6 +5368,65 @@ impl WorkspaceView {
         self.show_dir_in_files_external(&dir, cx);
     }
 
+    /// Record one completed minibuffer choice in the frecency
+    /// stats (prescient-style): the selected command/file/dir or
+    /// buffer, or the typed path for find-file/dired accepts with
+    /// the input row selected. Keys match `payload_frecency_key`.
+    fn record_minibuffer_use(&mut self, mode: MiniMode, input: &str, cx: &mut Context<Self>) {
+        let (payload, input_selected) = {
+            let mb = self.minibuffer.read(cx);
+            (mb.state.accept(), mb.state.input_selected)
+        };
+        let dir_key = |p: &Path| {
+            let dir = if p.is_dir() {
+                Some(p.to_path_buf())
+            } else {
+                p.parent().map(|d| d.to_path_buf())
+            };
+            dir.map(|d| format!("dir:{}", d.display()))
+        };
+        let key = match &payload {
+            Some(Payload::Command(name)) => Some(format!("cmd:{name}")),
+            Some(Payload::FilePath(p)) if mode == MiniMode::FindDir => dir_key(p),
+            Some(Payload::FilePath(p)) => Some(format!("file:{}", p.display())),
+            Some(Payload::DirPath(p)) => Some(format!("dir:{}", p.display())),
+            Some(Payload::BufferId(id)) => {
+                let id = *id;
+                self.editors
+                    .iter()
+                    .find(|e| e.read(cx).buffer.id == id)
+                    .and_then(|e| e.read(cx).buffer.path.clone())
+                    .map(|p| format!("file:{}", p.display()))
+            }
+            _ if mode == MiniMode::FindDir => {
+                let p = crate::nav::resolve_typed_path(
+                    input,
+                    &self.find_base_dir.clone(),
+                    &dirs_home(),
+                );
+                dir_key(&p)
+            }
+            _ if matches!(mode, MiniMode::FindFile | MiniMode::SaveAs)
+                && (input_selected || payload.is_none()) =>
+            {
+                let p = crate::nav::resolve_typed_path(
+                    input,
+                    &self.find_base_dir.clone(),
+                    &dirs_home(),
+                );
+                Some(if p.is_dir() {
+                    format!("dir:{}", p.display())
+                } else {
+                    format!("file:{}", p.display())
+                })
+            }
+            _ => None,
+        };
+        if let Some(key) = key {
+            self.service.record_frecency(&key);
+        }
+    }
+
     fn handle_minibuffer_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.minibuffer.read(cx).state.mode;
         let input = self.minibuffer.read(cx).state.input.clone();
@@ -5546,6 +5609,9 @@ impl WorkspaceView {
             }
             return;
         }
+        // Frecency: record the choice before the branches below
+        // consume/close the minibuffer (typed paths included).
+        self.record_minibuffer_use(mode, &input, cx);
         // C-x d (`dired`): same minibuffer/completion/navigation
         // as find-file, but RET always lands on a directory shown
         // in Files (external root) — the typed/selected directory

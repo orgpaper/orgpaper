@@ -4,6 +4,7 @@
 //! The state machine ([`MiniState`]) is pure and unit-tested; the view
 //! renders it and implements a single-line `EntityInputHandler`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::{
@@ -151,6 +152,21 @@ pub struct MiniState {
     /// that have no dictionary) and the buffer they apply to.
     pub spell_chosen: Vec<LanguageId>,
     pub spell_buffer_id: Option<usize>,
+    /// Prescient-style frecency snapshot (key from
+    /// `payload_frecency_key` -> (decayed count, last-used unix)),
+    /// supplied by the workspace at open; drives candidate order.
+    pub frecency: HashMap<String, (f64, i64)>,
+}
+
+/// Frecency key for a candidate payload, shared by sorting here
+/// and recording on accept in the workspace.
+pub fn payload_frecency_key(payload: &Payload) -> Option<String> {
+    match payload {
+        Payload::Command(name) => Some(format!("cmd:{name}")),
+        Payload::FilePath(p) => Some(format!("file:{}", p.display())),
+        Payload::DirPath(p) => Some(format!("dir:{}", p.display())),
+        _ => None,
+    }
 }
 
 /// Fuzzy subsequence score: consecutive runs and word-start hits score
@@ -203,6 +219,7 @@ impl MiniState {
             input_selected: false,
             spell_chosen: Vec::new(),
             spell_buffer_id: None,
+            frecency: HashMap::new(),
         }
     }
 
@@ -327,11 +344,41 @@ impl MiniState {
                 fuzzy_score(&query, &c.title).map(|s| (i, s))
             })
             .collect();
+        // Prescient-style order among fuzzy matches: most-decayed-
+        // count first, then most recently used, then fuzzy score,
+        // then construction order. File modes keep directories
+        // before files (the service listing groups them that way
+        // and navigation expects it), frecency within each group.
+        let hist: Vec<(f64, i64)> = self
+            .candidates
+            .iter()
+            .map(|c| {
+                payload_frecency_key(&c.payload)
+                    .and_then(|k| self.frecency.get(&k).copied())
+                    .unwrap_or((0.0, 0))
+            })
+            .collect();
+        let by_frecency = |a: &(usize, i32), b: &(usize, i32), hist: &Vec<(f64, i64)>| {
+            hist[b.0]
+                .0
+                .partial_cmp(&hist[a.0].0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| hist[b.0].1.cmp(&hist[a.0].1))
+        };
         if self.is_file_mode() {
-            // Keep the service's dirs-first order (stable for equal scores).
-            scored.sort_by_key(|(i, _)| *i);
+            let is_dir = |i: usize| matches!(self.candidates[i].payload, Payload::DirPath(_));
+            scored.sort_by(|a, b| {
+                is_dir(b.0)
+                    .cmp(&is_dir(a.0))
+                    .then_with(|| by_frecency(a, b, &hist))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
         } else {
-            scored.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
+            scored.sort_by(|a, b| {
+                by_frecency(a, b, &hist)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
         }
         self.filtered = scored.into_iter().map(|(i, _)| i).collect();
         if self.selected >= self.filtered.len() {
@@ -421,6 +468,10 @@ pub struct MinibufferView {
     /// Synchronous find-file candidate provider (re-lists the
     /// directory named by the input on every keystroke).
     find_provider: Option<std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>>,
+    /// Latest frecency snapshot from the service; copied into the
+    /// state at open so `refilter` (and live find-file re-listing)
+    /// sort by it for the whole session of the prompt.
+    frecency: HashMap<String, (f64, i64)>,
     input_scroll_dx: f32,
     pub state: MiniState,
     pub theme: Theme,
@@ -454,6 +505,7 @@ impl MinibufferView {
         MinibufferView {
             focus_handle: cx.focus_handle(),
             find_provider: None,
+            frecency: HashMap::new(),
             input_scroll_dx: 0.0,
             state: MiniState::hidden(),
             theme,
@@ -476,6 +528,12 @@ impl MinibufferView {
         self.theme = theme;
     }
 
+    /// Refresh the frecency snapshot used by the next open (the
+    /// workspace pulls it from the service before opening).
+    pub fn set_frecency(&mut self, frecency: HashMap<String, (f64, i64)>) {
+        self.frecency = frecency;
+    }
+
     pub fn is_open(&self) -> bool {
         self.state.is_open()
     }
@@ -488,6 +546,7 @@ impl MinibufferView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.state.frecency = self.frecency.clone();
         self.state.open(mode, prompt, candidates);
         self.anchor = 0;
         self.head = 0;
@@ -512,6 +571,7 @@ impl MinibufferView {
         self.anchor = self.head;
         self.selection_active = false;
         self.text_dragging = false;
+        self.state.frecency = self.frecency.clone();
         self.state
             .open_with_input(mode, prompt, input, candidates, input_selected);
         self.marked = None;
@@ -1825,6 +1885,72 @@ mod tests {
         assert_eq!(st.selected_candidate().unwrap().title, "Quit");
         st.move_selection(1);
         assert_eq!(st.selected_candidate().unwrap().title, "Open file"); // wrap-around
+    }
+
+    #[test]
+    fn frecency_orders_candidates() {
+        // Prescient-style: with no query the most-used command
+        // leads (count desc, then last-used desc), not the
+        // construction (alphabetical) order.
+        let mut st = MiniState::hidden();
+        st.frecency = HashMap::from([
+            ("cmd:quit".to_string(), (5.0, 100)),
+            ("cmd:open-file".to_string(), (2.0, 200)),
+        ]);
+        st.open(
+            MiniMode::Palette,
+            "M-x ",
+            vec![
+                Candidate::new("Open file", "", Payload::Command("open-file".into())),
+                Candidate::new("Quit", "", Payload::Command("quit".into())),
+                Candidate::new("Save buffer", "", Payload::Command("save-buffer".into())),
+            ],
+        );
+        let titles: Vec<&str> = st
+            .filtered
+            .iter()
+            .map(|&i| st.candidates[i].title.as_str())
+            .collect();
+        assert_eq!(titles, ["Quit", "Open file", "Save buffer"]);
+        // File modes: directories stay before files; frecency
+        // orders within each group.
+        let mut st = MiniState::hidden();
+        st.frecency = HashMap::from([
+            ("file:/d/b.org".to_string(), (9.0, 10)),
+            ("dir:/d/sub".to_string(), (1.0, 10)),
+        ]);
+        st.open(
+            MiniMode::FindFile,
+            "Find file: ",
+            vec![
+                Candidate::new(
+                    "a.org",
+                    "Org file",
+                    Payload::FilePath(PathBuf::from("/d/a.org")),
+                ),
+                Candidate::new(
+                    "b.org",
+                    "Org file",
+                    Payload::FilePath(PathBuf::from("/d/b.org")),
+                ),
+                Candidate::new(
+                    "sub/",
+                    "directory",
+                    Payload::DirPath(PathBuf::from("/d/sub")),
+                ),
+                Candidate::new(
+                    "zed/",
+                    "directory",
+                    Payload::DirPath(PathBuf::from("/d/zed")),
+                ),
+            ],
+        );
+        let titles: Vec<&str> = st
+            .filtered
+            .iter()
+            .map(|&i| st.candidates[i].title.as_str())
+            .collect();
+        assert_eq!(titles, ["sub/", "zed/", "b.org", "a.org"]);
     }
 
     #[test]

@@ -378,6 +378,17 @@ impl Default for Locations {
 }
 
 impl Locations {
+    /// Minibuffer frecency stats (`data_dir/orgpaper/frecency.tsv`):
+    /// machine-local usage counts, rewritten often, so they live in
+    /// the data dir (not the user-edited `init.org`) and apart from
+    /// the disposable SQLite index.
+    pub fn frecency_file(&self) -> PathBuf {
+        self.index_db
+            .parent()
+            .map(|p| p.join("frecency.tsv"))
+            .unwrap_or_else(|| PathBuf::from("frecency.tsv"))
+    }
+
     pub fn ensure_dirs(&self) -> Result<(), String> {
         for p in [
             &self.config_file,
@@ -393,6 +404,51 @@ impl Locations {
         }
         Ok(())
     }
+}
+
+/// One frecency line: `<count>\t<last_used_unix>\t<key>`. The key
+/// is the remainder of the line (paths may contain spaces).
+pub fn parse_frecency(text: &str) -> std::collections::HashMap<String, (f64, i64)> {
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(count), Some(last), Some(key)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(count), Ok(last)) = (count.trim().parse::<f64>(), last.trim().parse::<i64>())
+            && !key.is_empty()
+        {
+            out.insert(key.to_string(), (count, last));
+        }
+    }
+    out
+}
+
+/// Load frecency stats (missing/unreadable file = empty history).
+pub fn load_frecency(path: &Path) -> std::collections::HashMap<String, (f64, i64)> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_frecency(&text),
+        Err(_) => std::collections::HashMap::new(),
+    }
+}
+
+/// Persist frecency stats (keys sorted for a stable file).
+pub fn save_frecency(
+    path: &Path,
+    map: &std::collections::HashMap<String, (f64, i64)>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let mut rows: Vec<(&String, &(f64, i64))> = map.iter().collect();
+    rows.sort_by(|a, b| a.0.cmp(b.0));
+    let mut text = String::new();
+    for (key, (count, last)) in rows {
+        text.push_str(&format!("{count:.4}\t{last}\t{key}\n"));
+    }
+    std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Merge every `#+begin_src toml` block in an Org file into a single

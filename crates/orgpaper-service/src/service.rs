@@ -119,6 +119,9 @@ pub struct OrgService {
     watcher_rx: Mutex<Option<mpsc::Receiver<Vec<PathBuf>>>>,
     _watcher: Mutex<Option<WatcherHandle>>,
     known_dirty: Mutex<HashSet<PathBuf>>,
+    /// Minibuffer frecency stats (prescient-style): key (`cmd:<name>`,
+    /// `file:<path>`, `dir:<path>`) -> (decayed count, last use unix).
+    frecency: Mutex<HashMap<String, (f64, i64)>>,
     /// Set only when this launch created `init.org` (first run):
     /// the welcome document written next to it, to open at startup.
     first_run_welcome: Option<PathBuf>,
@@ -145,6 +148,7 @@ impl OrgService {
             &locations.spell_personal_dir,
             Some(&locations.user_dictionary),
         );
+        let frecency = crate::config::load_frecency(&locations.frecency_file());
         Ok(OrgService {
             config: RwLock::new(config),
             locations,
@@ -154,6 +158,7 @@ impl OrgService {
             watcher_rx: Mutex::new(None),
             _watcher: Mutex::new(None),
             known_dirty: Mutex::new(HashSet::new()),
+            frecency: Mutex::new(frecency),
             first_run_welcome,
         })
     }
@@ -1288,6 +1293,42 @@ impl OrgService {
         self.platform.locale_id()
     }
 
+    /// Snapshot of minibuffer frecency stats for completion sorting:
+    /// key (`cmd:<name>`, `file:<path>`, `dir:<path>`) -> (count,
+    /// last-used unix seconds). The count decays on every recorded
+    /// use (prescient-style), so recent choices outrank stale ones.
+    pub fn frecency_snapshot(&self) -> HashMap<String, (f64, i64)> {
+        self.frecency
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Record one minibuffer choice: decay every count by 0.99,
+    /// increment `key`, stamp it now, prune to the 1000 strongest
+    /// keys, and persist (best effort — stats are a cache).
+    pub fn record_frecency(&self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        let now = unix_now_secs();
+        let path = self.locations.frecency_file();
+        let mut map = self.frecency.lock().unwrap_or_else(|p| p.into_inner());
+        for v in map.values_mut() {
+            v.0 *= 0.99;
+        }
+        let e = map.entry(key.to_string()).or_insert((0.0, 0));
+        e.0 += 1.0;
+        e.1 = now;
+        if map.len() > 1000 {
+            let mut rows: Vec<(String, f64)> = map.iter().map(|(k, v)| (k.clone(), v.0)).collect();
+            rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let keep: HashSet<&str> = rows[..1000].iter().map(|(k, _)| k.as_str()).collect();
+            map.retain(|k, _| keep.contains(k.as_str()));
+        }
+        let _ = crate::config::save_frecency(&path, &map);
+    }
+
     pub fn now_datetime(&self) -> DateTime {
         let n = self.now();
         DateTime::new(n.date, Some(n.time))
@@ -1445,6 +1486,25 @@ mod tests {
         };
         crate::config::save_init_org(&loc, &cfg).unwrap();
         OrgService::new(loc).unwrap()
+    }
+
+    #[test]
+    fn frecency_records_decays_and_persists() {
+        let dir = tempdir("frecency");
+        let svc = test_service(&dir);
+        svc.record_frecency("cmd:a");
+        svc.record_frecency("cmd:a");
+        svc.record_frecency("cmd:b");
+        let snap = svc.frecency_snapshot();
+        // a: 1 -> decayed to 0.99 -> +1 = 1.99 -> decayed 1.9701.
+        assert!((snap["cmd:a"].0 - 1.9701).abs() < 1e-9, "{snap:?}");
+        assert_eq!(snap["cmd:b"].0, 1.0);
+        assert!(snap["cmd:b"].1 > 0);
+        // The stats persist to frecency.tsv and reload identically
+        // (a second test_service would wipe its cfg dir first).
+        let loaded = crate::config::load_frecency(&svc.locations().frecency_file());
+        assert_eq!(loaded["cmd:b"].0, 1.0);
+        assert!((loaded["cmd:a"].0 - snap["cmd:a"].0).abs() < 1e-9);
     }
 
     fn tempdir(tag: &str) -> PathBuf {
