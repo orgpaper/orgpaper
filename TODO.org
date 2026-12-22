@@ -1,8 +1,0 @@
-* Titlebar / window
-
-Implemented today (Linux): GNOME — close button only, corner radius 15px; KDE — minimize/maximize/close, radius 5px; other environments — all buttons, square corners. Maximized/fullscreen windows are always square. Detection: =XDG_CURRENT_DESKTOP= / =XDG_SESSION_DESKTOP= / =DESKTOP_SESSION= (see =desktop_environment()= in orgpaper-platform).
-
-Still to prescribe separately:
-
-- =Cinnamon=, =Xfce=, =MATE= and other traditional desktop environments: which window buttons the headerbar shows (presence and order), corner radius, spacing and icon sizes, and whether client-side decorations stay forced or the DE should draw its own titlebar.
-- Tiling window managers (=Sway=, =Hyprland=, =i3=, …): a tiled window should have no titlebar at all — no app-drawn headerbar, no drag area, no window buttons, square corners, and the freed space goes to the content. Needs tiling detection (session/WM environment or window state) and a titlebar-less layout mode.

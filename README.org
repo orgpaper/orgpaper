@@ -2,22 +2,23 @@
 #+author: Vadym-Valdis Yudaiev
 #+language: en
 
-Org Paper is a WYSIWYG editor for plain =.org= files, with an integrated agenda for managing tasks and keeping track of upcoming events.
+Org Paper is a WYSIWYG editor for plain =.org= files with an integrated agenda for tasks and upcoming events.
 
-Files on disk are always the source of truth. The SQLite index is only used to speed up searches and queries. Org Paper never regenerates files from an AST, so existing formatting and text are preserved. Emacs can also work with the same files at the same time. Changes are picked up through a file watcher, writes are checked against file hashes, and Emacs =.#= lock files are respected.
+Files on disk are always the source of truth. The SQLite index only speeds up searches and queries. Org Paper never regenerates files from an AST, so existing text and formatting are preserved. Emacs can work with the same files at the same time: a file watcher picks up external changes, writes are checked against file hashes, and Emacs =.#= lock files are respected.
 
 * Repositories
 
-| Repository <20> | Description <70>                                                                                                                                                     |
-| =orgcst=        | Fork of vbuzin/orgcst 0.4.0. A lossless Org parser based on Rowan CST. Currently pinned and unmodified.                                                              |
+| Repository      | Description                                                                                                                                                        |
+|---+---|
+| =orgcst=        | Lossless Org parser based on Rowan CST. A fork of vbuzin/orgcst 0.4.0, currently pinned and unmodified.                                                            |
 | =orgpaper-core= | Core Org functionality: entry model, agenda queries, editing operations, table formulas, capture templates, and spellcheck tokenization. No I/O or GUI dependencies. |
-| =orgpaper=      | Main application repository. Contains the Rust workspace and the GPUI application.                                                                                   |
+| =orgpaper=      | Main application repository. Contains the Rust workspace and the GPUI application.                                                                                  |
 
 The =orgpaper= workspace consists of:
 
-- =orgpaper-service= -- application backend: configuration, indexing, file watching, safe writes, and spell checking.
-- =orgpaper-platform= -- OS-specific functionality, with separate implementations for macOS and Linux, plus a fallback.
-- =orgpaper-app= -- GPUI application and the `orgpaper` executable.
+- =orgpaper-service= :: application backend: configuration, indexing, file watching, safe writes, and spell checking.
+- =orgpaper-platform= :: OS-specific functionality, with separate implementations for macOS and Linux and a fallback for other systems.
+- =orgpaper-app= :: GPUI application and the =orgpaper= executable.
 
 All repositories are part of the [[https://github.com/orgpaper][orgpaper]] GitHub organization.
 
@@ -30,35 +31,31 @@ cargo build -p orgpaper-app
 
 ** Fonts and dictionaries
 
-The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces (renamed =OrgPaper Iosevka Aile= / =OrgPaper Iosevka Term Curly=, see =crates/orgpaper-app/assets/fonts/LICENSE-OFL.txt=), so no font installation is required for the intended appearance on any platform. Emoji and CJK glyphs are not part of the subsets and render with the system colour-emoji / CJK fonts.
+The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces, renamed =OrgPaper Iosevka Aile= and =OrgPaper Iosevka Term Curly= (license: =crates/orgpaper-app/assets/fonts/LICENSE-OFL.txt=). No font installation is needed for the intended appearance. Emoji and CJK glyphs are not part of the subsets and render with the system colour-emoji and CJK fonts.
 
-Hunspell dictionaries are detected automatically in common system locations:
+Hunspell dictionaries are detected automatically in the common system locations:
 
 - =/usr/share/hunspell=
 - =/usr/share/myspell/dicts=
 - XDG data dirs and the NixOS system profile (Linux)
 - Homebrew, MacPorts and XDG locations (macOS)
 
-Default spellcheck languages are =spell_languages= in the
-configuration (e.g. =["uk_UA", "en_US"]=); a file can override them
-with =#+SPELL_LANGUAGES:= / =#+LANGUAGE:= or Emacs Local Variables
-(=ispell-local-dictionary=, =jinx-languages=). A custom dictionary
-can be set through =spell_path= in the configuration.
+Default spellcheck languages are set in =spell_languages= in the configuration, for example =["uk_UA", "en_US"]=. A file can override them with =#+SPELL_LANGUAGES:= / =#+LANGUAGE:= or with Emacs Local Variables (=ispell-local-dictionary=, =jinx-languages=). A custom dictionary is set through =spell_path= in the configuration.
 
 ** Configuration and data
 
 - Configuration: =config_dir/orgpaper/init.org=
 - Org directory: =~/org= by default (=org_dir=)
 - SQLite index: =data_dir/orgpaper/index.sqlite=
-- Personal spell dictionaries: per-language files in =config_dir/enchant/= (Enchant-compatible, read and written when present) and =config_dir/orgpaper/spell/=; the legacy =user-dictionary.txt= next to the configuration still counts for every language.
+- Personal spell dictionaries: per-language files in =config_dir/enchant/= (Enchant-compatible, read and written when present) and =config_dir/orgpaper/spell/=. The legacy =user-dictionary.txt= next to the configuration still counts for every language.
 
 * Packaging
 
 Build artifacts are placed in =dist/= by default. Set =DIST_DIR= or pass =--output-dir= to use another location.
 
-Packaging commands are available through the =Justfile=. Run =just --list= to see all available commands, or use the scripts directly. Recipes for the current OS are also grouped under =just package-all=.
+Packaging commands are available through the =Justfile=. Run =just --list= to see all available commands, or call the scripts directly. Recipes for the current OS are grouped under =just package-all=.
 
-Scripts always build for the machine they run on. Cross-compilation is deliberately out of scope locally: the release CI builds every architecture on a native runner (see [[*Releases][Releases]]).
+Scripts always build for the machine they run on. Local cross-compilation is out of scope: the release CI builds every architecture on a native runner (see [[*Releases][Releases]]).
 
 ** Linux
 
@@ -75,7 +72,7 @@ Every command builds for the current architecture (=x86_64= or =arm64=). To prod
 
 ** macOS
 
-Apple's toolchain targets both macOS architectures from any Mac, so the architecture is a parameter rather than a separate machine requirement:
+Apple's toolchain targets both macOS architectures from any Mac, so the architecture is a parameter rather than a separate machine:
 
 #+begin_src sh
 just package-macos              # .dmg for the current architecture
@@ -90,20 +87,20 @@ Signing and notarization are configured through the script options =--sign= / =-
 
 All scripts share one contract and one option parser (=scripts/lib/package-common.sh=). Every script accepts:
 
-- =--profile debug|release= -- cargo profile (default: =release=).
-- =--output-dir <dir>= -- artifact directory (default: =dist/=).
-- =--skip-build= -- reuse the binary already in =target/=.
-- =--binary <path>= -- package an existing binary as-is.
-- =-h, --help= -- show the script's usage text.
+- =--profile debug|release= :: cargo profile (default: =release=).
+- =--output-dir <dir>= :: artifact directory (default: =dist/=).
+- =--skip-build= :: reuse the binary already in =target/=.
+- =--binary <path>= :: package an existing binary as-is.
+- =-h, --help= :: show the script's usage text.
 
 Format-specific options:
 
-- =scripts/package-appimage.sh= -- builds a type-2 AppImage using =appimagetool=, or =squashfs-tools= plus a runtime as a fallback. =APPIMAGETOOL= and =APPIMAGE_RUNTIME= can point to local tools/runtimes.
-- =scripts/package-deb.sh= -- builds Debian packages using =dpkg-deb= or, if unavailable, =ar= and =tar=.
-- =scripts/package-tarball.sh= -- creates a Linux archive with the application binary, desktop entry, icon, AppStream metadata, and licenses.
-- =scripts/package-macos.sh= -- additionally accepts =--arch host|x86_64|arm64= and the signing options above; it always produces a =.dmg=.
+- =scripts/package-appimage.sh= :: builds a type-2 AppImage with =appimagetool=, or =squashfs-tools= plus a runtime as a fallback. =APPIMAGETOOL= and =APPIMAGE_RUNTIME= can point to local tools and runtimes.
+- =scripts/package-deb.sh= :: builds Debian packages with =dpkg-deb=, or with =ar= and =tar= when =dpkg-deb= is unavailable.
+- =scripts/package-tarball.sh= :: creates a Linux archive with the application binary, desktop entry, icon, AppStream metadata, and licenses.
+- =scripts/package-macos.sh= :: additionally accepts =--arch host|x86_64|arm64= and the signing options above; it always produces a =.dmg=.
 
-The shared library also handles logging (=info=, =warn=, =die=), host platform detection, version lookup from =crates/orgpaper-app/Cargo.toml=, staging of the Linux =usr/= tree, and artifact reporting. When a script runs on GitHub Actions, the produced artifact path is exposed as the =artifact= step output automatically. The scripts are kept compatible with bash 3.2 (the default =/bin/bash= on macOS).
+The shared library also handles logging (=info=, =warn=, =die=), host platform detection, version lookup from =crates/orgpaper-app/Cargo.toml=, staging of the Linux =usr/= tree, and artifact reporting. When a script runs on GitHub Actions, the produced artifact path is exposed automatically as the =artifact= step output. The scripts are compatible with bash 3.2, the default =/bin/bash= on macOS.
 
 ** Nix
 
@@ -117,7 +114,7 @@ nix run .#orgpaper
 nix develop
 #+end_src
 
-=nix develop= opens a development shell with the pinned Rust toolchain (via fenix, from =rust-toolchain.toml=), the packaging tools (=just=, =dpkg=, =squashfs-tools=), and the native libraries GPUI links against (wayland, libxkbcommon, fontconfig, freetype, vulkan-loader, libGL) with =PKG_CONFIG_PATH= and =LD_LIBRARY_PATH= already set.
+=nix develop= opens a development shell with the pinned Rust toolchain (via fenix, from =rust-toolchain.toml=), the packaging tools (=just=, =dpkg=, =squashfs-tools=), and the native libraries GPUI links against (wayland, libxkbcommon, fontconfig, freetype, vulkan-loader, libGL), with =PKG_CONFIG_PATH= and =LD_LIBRARY_PATH= already set.
 
 The same actions are available as recipes:
 
@@ -139,11 +136,11 @@ git push origin v0.1.0
 
 The workflow builds Linux architectures on native runners and both macOS architectures on the Apple-silicon =macos-26= runner (Apple's toolchain cross-targets =x86_64= natively), so no Intel runner or universal binary is needed:
 
-| Job            | Runner             | Artifacts                              |
-| =linux-x86_64= | =ubuntu-26.04=     | AppImage, =.deb=, tarball              |
-| =linux-arm64=  | =ubuntu-26.04-arm= | AppImage, =.deb=, tarball              |
-| =macos-arm64=  | =macos-26=         | =.dmg=                                 |
-| =macos-x86_64= | =macos-26=         | =.dmg= (cross-built)                   |
+| Job            | Runner             | Artifacts                 |
+| =linux-x86_64= | =ubuntu-26.04=     | AppImage, =.deb=, tarball |
+| =linux-arm64=  | =ubuntu-26.04-arm= | AppImage, =.deb=, tarball |
+| =macos-arm64=  | =macos-26=         | =.dmg=                    |
+| =macos-x86_64= | =macos-26=         | =.dmg= (cross-built)      |
 
 Each job uploads its =dist/= contents as a workflow artifact. The final job verifies that the tag matches the version in =crates/orgpaper-app/Cargo.toml= (=v0.1.0= requires =version = "0.1.0"=), collects all artifacts, and creates a draft GitHub release with generated notes. The draft is reviewed and published manually.
 
@@ -151,17 +148,13 @@ Each job uploads its =dist/= contents as a workflow artifact. The final job veri
 
 ** Backend and frontend
 
-=orgpaper-service= does not depend on GPUI. The application owns an =OrgService= behind an =Arc= and uses =ServiceBridge= to receive events from the service.
-
-File watcher polling runs as a GPUI task, and service events are forwarded to the views that need them.
+=orgpaper-service= does not depend on GPUI. The application owns an =OrgService= behind an =Arc= and uses =ServiceBridge= to receive events from the service. File watcher polling runs as a GPUI task, and service events are forwarded to the views that need them.
 
 ** Editor
 
-The editor buffer stores plain text. Syntax highlighting and other visual changes are handled separately using display segments derived from the orgcst tree.
+The editor buffer stores plain text. Syntax highlighting and other visual changes are handled separately, using display segments derived from the orgcst tree.
 
-Org markers are hidden where possible and become visible when the caret moves over them. Wrapped lines are rendered using a custom GPUI element and =shape_text=.
-
-Editing operations return line-level changes, so only affected lines need to be repainted.
+Org markers are hidden where possible and become visible when the caret moves over them. Wrapped lines are rendered by a custom GPUI element and =shape_text=. Editing operations return line-level changes, so only affected lines need to be repainted.
 
 ** Org compatibility
 
@@ -193,14 +186,12 @@ The following features are not planned for the first version:
 
 * Documentation
 
-Topic references live in =docs/= (this repo: =docs/editor.org=
-rendering map, =docs/agenda.org= panel side, =docs/roadmap.org=
-known-gaps index) and in the =orgpaper-core= repo's =docs/=
-(=agenda.org=, =table.org=, =capture.org=, =link.org=,
-=semantics.org=). =DEFERRED.org= above remains the short list.
+Topic references live in =docs/=:
+
+- This repo: =docs/editor.org= (rendering map), =docs/agenda.org= (agenda panel), =docs/roadmap.org= (known-gaps index).
+- =orgpaper-core= repo: =docs/agenda.org=, =docs/table.org=, =docs/capture.org=, =docs/link.org=, =docs/semantics.org=.
+- =DEFERRED.org= in this repo lists the current known limitations.
 
 * License
 
-Apache-2.0.
-
-The =spellbook= library is used under its MPL-2.0 license.
+Apache-2.0. The =spellbook= library is used under its MPL-2.0 license.

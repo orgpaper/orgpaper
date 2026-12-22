@@ -133,7 +133,7 @@ pub trait Platform: Send + Sync {
 /// Linux desktop-environment family, for window-chrome conventions
 /// (headerbar window buttons, corner radius). Only GNOME and KDE
 /// are distinguished today; everything else is `Other` (see
-/// `TODO.org` for Cinnamon/Xfce/MATE/tiling presets).
+/// `DEFERRED.org` for the pending Cinnamon/Xfce/MATE/tiling presets).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopEnvironment {
     Gnome,

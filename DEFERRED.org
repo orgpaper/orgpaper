@@ -1,22 +1,23 @@
+#+title: Deferred
+#+language: en
+
 * Known limitations
 
-This section lists features that are not yet supported or are planned for later versions. It also describes what is needed to add them.
+This file lists features that are not yet supported or are planned for later versions, together with what is needed to add them.
 
 ** Org keywords and file settings
 
-- =#+SETUPFILE:= is not supported yet. orgcst does not load setup files, so declarations such as =#+TODO:= inside a setup file are not applied to the current file.
+- =#+SETUPFILE:= is not supported. orgcst does not load setup files, so declarations such as =#+TODO:= inside a setup file have no effect on the current file.
 
-  As a workaround, TODO sequences can be defined globally in =init.org= using =[[todo]]= tables.
+  Workaround: define TODO sequences globally in =init.org=, using =[[todo]]= tables.
 
-  Proper support requires loading setup files recursively, preventing circular references, and merging their =#+TODO:=, =#+TAGS:=, =#+PRIORITIES:= and =#+FILETAGS:= declarations with those of the current file.
+  Proper support needs recursive loading of setup files, protection against circular references, and merging of their =#+TODO:=, =#+TAGS:=, =#+PRIORITIES:= and =#+FILETAGS:= declarations with those of the current file.
 
-- =#+PROPERTY:= defaults are parsed as ordinary properties, but are not yet used to provide default values in the UI. For example, values defined through =Effort_ALL= are not available in inspector completion lists.
+- =#+PROPERTY:= defaults are parsed as ordinary properties but are not yet used as default values in the UI. For example, values defined through =Effort_ALL= do not appear in inspector completion lists. This needs file-level property defaults collected in the core and exposed to the inspector.
 
-  This requires collecting file-level property defaults in the core and making them available to the inspector.
+- =#+PRIORITIES:= declarations are honored by priority cycling (keyboard =Shift+Up/Down=, chip click, inspector chips), and agenda sorting uses priority letters. Still pending: the *effective* priority of a cookie-less entry in the agenda comes from the config default, not from the document's declared default.
 
-- =#+PRIORITIES:= declarations are honored by priority cycling (keyboard =Shift+Up/Down=, chip click, inspector chips) and agenda sorting uses priority letters. Still pending: a cookie-less entry's *effective* priority in the agenda comes from the config default, not yet from the document's declared default.
-
-The following keywords are already supported:
+Supported keywords:
 
 - =#+TODO:= -- per-file TODO sequences.
 - =#+TAGS:= and =#+FILETAGS:= -- tag inheritance.
@@ -26,36 +27,35 @@ The following keywords are already supported:
 
 ** Agenda
 
-- Clock report grid -- hourly bars with a current-time marker, similar to =org-agenda-clockreport=. The existing day and week views work without it.
-- Upcoming/Anytime/Someday/Logbook agenda views are not implemented (removed from the core query enum; no UI ever wired them). The panel is the fixed Week/All tabs plus the modeline Today counts.
-- Timestamp events with time ranges -- start and end times are taken from the first matching occurrence. Multi-day events are not yet displayed with day markers such as =Day 1/7=.
-- Repeater counts (=Sched. Nx:=) are not displayed yet. Repeated timestamps currently use the regular =Sched.:= / =Scheduled:= labels.
+- Clock report grid: hourly bars with a current-time marker, similar to =org-agenda-clockreport=. The existing day and week views work without it.
+- Upcoming, Anytime, Someday and Logbook agenda views are not implemented. They were removed from the core query enum, and no UI ever wired them. The panel has the fixed Week and All tabs, plus the modeline Today counts.
+- Timestamp events with time ranges: start and end times are taken from the first matching occurrence. Multi-day events are not yet displayed with day markers such as =Day 1/7=.
+- Repeater counts (=Sched. Nx:=) are not displayed yet. Repeated timestamps use the regular =Sched.= / =Scheduled:= labels.
 
 ** Capture
 
-Supported now: =%[file]= (preloaded by the service; contents are
-inserted verbatim and never rescanned), link-at-point contexts
-=%a %A %l %L= and a limited =%:keyword= set (=link=,
-=description=, =annotation=), =%c=/%x= from kill-ring/clipboard
-snapshots, =%\N=/%\*N= back-references, specialized prompt forms
-(=%^{prompt}X=, =%^{PROP}p=) and =\%=.
+Supported now:
+
+- =%[file]=, preloaded by the service; contents are inserted verbatim and never rescanned.
+- Link-at-point contexts =%a %A %l %L= and a limited =%:keyword= set (=link=, =description=, =annotation=).
+- =%c= and =%x=, from kill-ring and clipboard snapshots.
+- =%\N= and =%\*N= back-references, and the specialized prompt forms =%^{prompt}X= and =%^{PROP}p=.
+- =\%= as a literal percent.
 
 Still not supported:
 
-- =%(sexp)= -- requires Elisp evaluation, refused by policy.
-- =%k %K= -- need a global active-clock state, which Org Paper does not have yet.
-- =%^C %^L= candidate picker -- the prompt defaults to the kill-ring head / clipboard instead of offering a choice list.
-- Type-specific =%:keyword= properties (bbdb/gnus/info/w3m/…) -- no such context sources in this GUI.
+- =%(sexp)= requires Elisp evaluation and is refused by policy. Elisp evaluation is intentionally not supported.
+- =%k= and =%K= need a global active-clock state, which Org Paper does not have yet.
+- The =%^C= / =%^L= candidate picker: the prompt defaults to the kill-ring head or clipboard instead of offering a choice list.
+- Type-specific =%:keyword= properties (bbdb, gnus, info, w3m, and so on): no such context sources in this GUI.
 
-Elisp evaluation is intentionally not supported.
-
-Tag prompts (=%^g=) and date prompts (=%^t=) are handled through the minibuffer.
+Tag prompts (=%^g=) and date prompts (=%^t=) run through the minibuffer.
 
 ** Editor and windows
 
-- Splitting a buffer into multiple panes keeps the text synchronized, but each pane has its own undo history. Undo operations are not shared between panes.
-- Inline images inside table cells are not rendered: an image link in a cell shows as ordinary (link-styled) cell text, unlike standalone image lines in body text, which preview as images. Rendering images inside the table widget (including sizing rows to image heights) is not implemented.
+- Splitting a buffer into multiple panes keeps the text synchronized, but each pane keeps its own undo history. Undo operations are not shared between panes.
+- Inline images inside table cells are not rendered. An image link in a cell shows as ordinary link-styled cell text, while standalone image lines in body text preview as images. Rendering images inside the table widget, including sizing rows to image heights, is not implemented.
 - Diary-sexp timestamps (=<%%(diary...)>=) are not supported.
-- Table recalculation limits: =C-c C-c= inside a table itself and the =C-u= prefix forms (=C-u C-c *= whole table, =org-table-iterate=) are not implemented, and there is no cell-only recalculation (the row is the unit, as in Emacs). Whole-table recalculation is available from the table context menu; see =docs/table.org= in the orgpaper-core repo.
-- =org-log-done = "note"= does not yet prompt for a state-change note. It currently behaves like =time= and only adds the =CLOSED:= timestamp.
-
+- Table recalculation limits: =C-c C-c= inside a table itself and the =C-u= prefix forms (=C-u C-c *= for the whole table, =org-table-iterate=) are not implemented, and there is no cell-only recalculation (the row is the unit, as in Emacs). Whole-table recalculation is available from the table context menu; see =docs/table.org= in the orgpaper-core repo.
+- =org-log-done = "note"= does not yet prompt for a state-change note. It behaves like =time= and only adds the =CLOSED:= timestamp.
+- Window chrome presets for other desktop environments are not prescribed yet. Implemented today (Linux): GNOME gets a close button only with a 15px corner radius, KDE gets minimize, maximize and close with a 5px radius, and other environments get all buttons with square corners; maximized and fullscreen windows are always square (detection: =desktop_environment()= in =orgpaper-platform=). Still to decide separately: Cinnamon, Xfce, MATE and other traditional environments (which headerbar buttons and in what order, corner radius, spacing and icon sizes, and whether client-side decorations stay forced or the environment draws its own titlebar), and tiling window managers (Sway, Hyprland, i3, and so on), where a tiled window should have no titlebar at all — no app-drawn headerbar, drag area or window buttons, square corners, and the freed space goes to the content. Tiling detection (session or WM environment, or window state) and a titlebar-less layout mode are not implemented.

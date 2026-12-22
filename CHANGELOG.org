@@ -1,180 +1,79 @@
 #+title: Changelog
 #+language: en
+#+link: compare https://github.com/orgpaper/orgpaper/compare/%s
+#+link: release https://github.com/orgpaper/orgpaper/releases/tag/%s
 
 * Changelog
 
-All notable changes to this project will be documented in this file.
+All notable changes to this project are documented in this file. The format follows [[https://keepachangelog.com/en/1.1.0/][Keep a Changelog]] and the project uses [[https://semver.org/spec/v2.0.0.html][Semantic Versioning]].
 
-The format is based on [[https://keepachangelog.com/en/1.1.0/][Keep a Changelog]], and this project adheres to [[https://semver.org/spec/v2.0.0.html][Semantic Versioning]].
+The file is written in Org syntax, like the rest of the project documentation (=README.org=, =DEFERRED.org=). Each release is a second-level heading of the form =** [[compare:v<x.y.z>...v<x.y.z>][<x.y.z>]] -- date=, with the version wrapped in a =compare:= link, and =Added=, =Changed= and =Fixed= subsections. Newest releases come first; unreleased changes sit under the =Unreleased= heading.
 
-This changelog is written in Org syntax, like the rest of the project's documentation (=README.org=, =DEFERRED.org=); versions are marked as =** [x.y.z] -- date= headings instead of Markdown ones.
-
-** [Unreleased]
-
-** [0.6.0] -- 2026-12-21
-
-*** Added
-
-- Saving a buffer whose directory does not exist yet (e.g. =C-x C-f=
-  on a new file in a new directory) now asks =Directory ... does not
-  exist; create it?= instead of failing with an io error; answering
-  yes creates the directory and its parents, then completes the
-  save. The same prompt applies to =C-x C-w= (=write-file=).
-- =M-x make-directory= prompts for a directory name — prefilled
-  with the current buffer's directory, as in Emacs — and creates
-  it including any missing parents. An existing directory is not
-  an error.
-- =C-x d= / =M-x dired= opens a directory in Files (external
-  root) with the same minibuffer completion as =C-x C-f=: a
-  directory opens itself, a file opens its containing directory.
-- Minibuffer text selection: drag on the input row, Shift+click,
-  double-click a word or triple-click for the whole input; and
-  Emacs-style keyboard selection — =C-Space= sets the mark,
-  arrows/Home/End then extend the region (as does
-  Shift+Left/Right/Home/End directly), and =C-x h= selects the
-  whole input. The region is highlighted; typing replaces it.
-- Minibuffer clipboard (Emacs keys over the selected input text):
-  =M-w= copies the region to the kill ring and system clipboard,
-  =C-w= kills it (=C-y= yanks the kill-ring head, synced from an
-  external clipboard, replacing the region); find-file keeps its
-  =C-w= path-component kill. Pasted line breaks collapse to
-  spaces in the single-line input. The selection highlight is now
-  accent-coloured with contrasting text, so it stays visible over
-  the selected input row instead of blending into it.
-- Bundled fonts: subsetted Iosevka Aile / Iosevka Term Curly
-  faces (renamed =OrgPaper Iosevka Aile= / =OrgPaper Iosevka Term
-  Curly=, OFL 1.1) are embedded in the binary and registered on
-  every platform, so the intended appearance and text metrics no
-  longer depend on system-installed fonts. Emoji and CJK glyphs
-  are outside the subsets and fall back to the system colour
-  emoji (Apple Color Emoji / JoyPixels / Noto Color Emoji) and
-  CJK fonts (PingFang / Noto Sans CJK / …). Total embedded size
-  is ~4.3 MB; regeneration via =scripts/subset-fonts.py=.
-- First run (no =init.org= yet) now also writes a pinned
-  =welcome.org= next to the settings file and opens it. Pins made
-  in the UI persist across restarts: they are stored one path per
-  line in =pinned.txt= next to =init.org= and merged after the
-  =pinned_docs= list from =init.org= (init pins first, then file
-  pins; a =- path= line in =pinned.txt= removes an init pin).
-- =M-x org-paper-show-init-example= shows a freshly rendered
-  example settings document in a split to the right (a scratch-like
-  buffer with no file; saving it prompts for a file).
-- =spell_path= also accepts plain path(s): a directory scanned for
-  dictionaries (=spell_path = "/path/to/dicts/"=) or a single
-  =.dic= file, besides the per-language map form.
-- Word/paragraph keyboard motion: =Ctrl+Left/Right= (word;
-  =Ctrl+Shift= extends the selection) and =Ctrl+Up/Down=
-  (paragraph), in the editor and the minibuffer.
+** [[compare:v0.6.0...HEAD][Unreleased]]
 
 *** Fixed
 
-- =sidebar_key=, =inspector_key= and =agenda_key= are opt-in now:
-  they have no keybinding unless set explicitly in =init.org=
-  (the generated template shows them commented out). The toggles
-  remain available from the modeline and =M-x=.
-- Generated =init.org= uses the new sectioned template
-  (Appearance/Files/Editor/Sidebar/Keybindings/Spelling/Agenda/
-  TODOs/Behavior/Capture), renders =$HOME= defaults as =~/...=,
-  and says =C-x C-s= (was =C-c C-s=).
-- Backspace/Delete with Shift held now work as the plain keys;
-  =Ctrl+Backspace/Delete= delete by word and
-  =Ctrl+Shift+Backspace/Delete= clear the whole logical line
-  (leaving the empty line in place).
-- After a list, a paragraph back at the normal level no longer
-  inherits the list item's indentation on RET: only lines indented
-  past the item marker count as continuations.
-- Caret painting no longer lands one character short on long
-  lines: the source->display mapping is now the exact inverse of
-  the shape-time table instead of a float interpolation that
-  truncated (e.g. 1/49*49 to 0, 55/107*107 to 54). Home/Ctrl-A on
-  a list continuation line also paints at the left margin.
-- In raw (source) mode, clicking a checkbox no longer toggles
-  it: widget clicks (checkbox, TODO/priority badges, TBLFM
-  recalc button, footnote jumps) are WYSIWYG-only, so in raw
-  mode the click just places the caret in the raw text.
+- The caret now moves across the hidden leading spaces of a list-item continuation line one visible step at a time. Previously the first Left or backspace jumped to the left margin. Clicks and vertical motion use the same mapping, and a selection that starts inside the indent highlights its part of it. Home and Ctrl-A still paint at the margin. The line's indent also follows its actual leading spaces, scaled from the full item-prefix width, so backspacing a space visibly shifts the continuation text left together with the caret.
+- In raw (source) mode, list-item continuation lines show their leading spaces again. The trim that feeds the live hanging indent no longer applies there, so the caret column matches the painted indent (previously column 3 could paint flush left).
+- The same collapsed-caret fix covers the other hidden spots: horizontal-rule dashes and the =::= gap between heading tags and =#+call:= names now reveal raw while the caret is on them, in live and source mode alike. Previously every step painted at one x position.
+- =M-q= now fills list items. The bullet line keeps its exact marker, number and checkbox included, and continuation lines align under the item text. The fill stops at other items, nested items, headings and blank lines, and punctuation stays attached after links and timestamps (=]],= no longer rejoins with a space).
 
-** [0.5.1] -- 2026-12-21
-
-*** Fixed
-
-- macOS release pipeline no longer builds on the Intel
-  =macos-26-intel= runner, where Homebrew has no bottles for
-  Tahoe: both =x86_64= and =arm64= dmgs now build on the
-  Apple-silicon =macos-26= runner (=x86_64= cross-targeted by
-  Apple's toolchain) with =setup-rust-toolchain@v2=. The
-  universal binary and the =app=/=zip= artifacts are dropped;
-  macOS releases ship =.dmg= files only.
-
-** [0.5.0] -- 2026-12-21
+** [[compare:v0.5.1...v0.6.0][0.6.0]] -- 2026-12-21
 
 *** Added
 
-- Per-buffer spellcheck languages with a real modeline button:
-  check glyph + mono language codes, left-click toggles,
-  right-click manages. Languages resolve buffer override >
-  file settings (=#+SPELL_LANGUAGES:=, =#+LANGUAGE:=, Emacs
-  =ispell-local-dictionary= / =jinx-languages= Local Variables)
-  > =spell_languages= in init.org; a bare code (=uk=) means the
-  only available dictionary of that language. Right-clicking a
-  misspelling offers corrections (union across dictionaries)
-  and per-language add-to-dictionary; new words land in the
-  Enchant personal file when it exists, else Org Paper's own,
-  never in system dictionaries. Dictionaries for =en_US= and
-  =en_GB= are distinct now, and a bad explicit =spell_path=
-  entry is reported instead of silently replaced. =code= and
-  =verbatim= markup is no longer spellchecked. The same
-  actions are available from =M-x= as =spell-change-languages=
-  and =spell-toggle=.
-- Split dividers can be dragged with the mouse: the 1px rule
-  between panes is a 9px hit strip with a resize cursor and
-  hover accent. The keyboard resize commands are unchanged.
-- Hovering a truncated file or folder name in Files shows
-  the full untruncated name in a tooltip.
-- Overlay scrollbars in the GNOME/macOS style: a thin thumb over the
-  right edge of buffer panes, the agenda list, the editor/context
-  menus and the minibuffer candidate list (=M-x=). The thumb appears
-  while scrolling or moving the
-  pointer over the surface, can be dragged, and fades away when idle;
-  it reserves no layout space and has no track or arrow buttons.
-  The mouse wheel also moves the selection in the minibuffer now.
+- Saving into a directory that does not exist yet (for example =C-x C-f= on a new file in a new directory) now asks =Directory ... does not exist; create it?= instead of failing with an =io error=. Answering yes creates the directory and its parents, then completes the save. The same prompt applies to =C-x C-w= (=write-file=).
+- =M-x make-directory= prompts for a directory name, prefilled with the current buffer's directory as in Emacs, and creates it with any missing parents. An existing directory is not an error.
+- =C-x d= / =M-x dired= opens a directory in Files as an external root, with the same minibuffer completion as =C-x C-f=. A directory opens itself; a file opens its containing directory.
+- Minibuffer text selection: drag on the input row, Shift+click, double-click for a word, or triple-click for the whole input. Emacs-style keyboard selection works too: =C-Space= sets the mark, arrows and Home/End then extend the region, Shift+Left/Right/Home/End extend directly, and =C-x h= selects the whole input. The region is highlighted, and typing replaces it.
+- Minibuffer clipboard, with Emacs keys over the selected input text: =M-w= copies the region to the kill ring and the system clipboard, =C-w= kills it, and =C-y= yanks the kill-ring head, synced from an external clipboard. Find-file keeps its =C-w= path-component kill. Pasted line breaks collapse to spaces in the single-line input. The selection highlight is accent-coloured with contrasting text, so it stays visible over the input row.
+- Bundled fonts: subsetted Iosevka Aile and Iosevka Term Curly faces (renamed =OrgPaper Iosevka Aile= / =OrgPaper Iosevka Term Curly=, OFL 1.1) are embedded in the binary and registered on every platform, so text appearance and metrics no longer depend on system-installed fonts. Emoji and CJK glyphs are outside the subsets and come from the system colour-emoji and CJK fonts. The embedded fonts add about 4.3 MB; regenerate them with =scripts/subset-fonts.py=.
+- First run (no =init.org= yet) also writes a pinned =welcome.org= next to the settings file and opens it. Pins made in the UI persist across restarts: they are stored one path per line in =pinned.txt= next to =init.org= and merged after the =pinned_docs= list from =init.org= (init pins first, then file pins; a =- path= line in =pinned.txt= removes an init pin).
+- =M-x org-paper-show-init-example= shows a freshly rendered example settings document in a split to the right. It is a scratch-like buffer with no file; saving it prompts for a file name.
+- =spell_path= accepts plain paths: a directory scanned for dictionaries (=spell_path = "/path/to/dicts/"=) or a single =.dic= file, in addition to the per-language map form.
+- Word and paragraph keyboard motion: =Ctrl+Left/Right= moves by word (=Ctrl+Shift= extends the selection) and =Ctrl+Up/Down= moves by paragraph, in the editor and the minibuffer.
+
+*** Fixed
+
+- =sidebar_key=, =inspector_key= and =agenda_key= are opt-in: they have no keybinding unless set explicitly in =init.org=, and the generated template shows them commented out. The toggles remain available from the modeline and =M-x=.
+- Generated =init.org= uses the new sectioned template (Appearance, Files, Editor, Sidebar, Keybindings, Spelling, Agenda, TODOs, Behavior, Capture), renders =$HOME= defaults as =~/...=, and says =C-x C-s= (previously =C-c C-s=).
+- Backspace and Delete with Shift held work as the plain keys. =Ctrl+Backspace/Delete= delete by word, and =Ctrl+Shift+Backspace/Delete= clear the whole logical line, leaving the empty line in place.
+- A paragraph after a list no longer inherits the item's indentation on RET. Only lines indented past the item marker count as continuations.
+- Caret painting no longer lands one character short on long lines. The source-to-display mapping is now the exact inverse of the shape-time table; the previous float interpolation truncated (1/49*49 went to 0, 55/107*107 to 54). Home and Ctrl-A on a list continuation line also paint at the left margin.
+- In raw (source) mode, clicking a checkbox no longer toggles it. Widget clicks (checkbox, TODO and priority badges, TBLFM recalc button, footnote jumps) are WYSIWYG-only; in raw mode the click places the caret in the raw text.
+
+** [[compare:v0.5.0...v0.5.1][0.5.1]] -- 2026-12-21
+
+*** Fixed
+
+- The macOS release pipeline no longer builds on the Intel =macos-26-intel= runner, where Homebrew has no bottles for Tahoe. Both =x86_64= and =arm64= dmgs now build on the Apple-silicon =macos-26= runner (=x86_64= cross-targeted by Apple's toolchain) with =setup-rust-toolchain@v2=. The universal binary and the =app=/=zip= artifacts are dropped; macOS releases ship =.dmg= files only.
+
+** [[compare:v0.4.2...v0.5.0][0.5.0]] -- 2026-12-21
+
+*** Added
+
+- Per-buffer spellcheck languages with a modeline button: a check glyph with mono language codes; left-click toggles spellcheck, right-click opens management. Languages resolve buffer override first, then file settings (=#+SPELL_LANGUAGES:=, =#+LANGUAGE:=, Emacs =ispell-local-dictionary= / =jinx-languages= Local Variables), then =spell_languages= in =init.org=. A bare code (=uk=) means the only available dictionary of that language. Right-clicking a misspelling offers corrections (union across dictionaries) and per-language add-to-dictionary. New words land in the Enchant personal file when it exists, otherwise in Org Paper's own file, never in system dictionaries. Dictionaries for =en_US= and =en_GB= are distinct now, and a bad =spell_path= entry is reported instead of being silently replaced. =code= and =verbatim= markup is not spellchecked. The same actions are available from =M-x= as =spell-change-languages= and =spell-toggle=.
+- Split dividers can be dragged with the mouse: the 1px rule between panes is a 9px hit strip with a resize cursor and a hover accent. The keyboard resize commands are unchanged.
+- Hovering a truncated file or folder name in Files shows the full name in a tooltip.
+- Overlay scrollbars in the GNOME/macOS style: a thin thumb appears at the right edge of buffer panes, the agenda list, the editor and context menus, and the minibuffer candidate list (=M-x=). It shows while scrolling or moving the pointer over the surface, can be dragged, and fades away when idle. It reserves no layout space and has no track or arrow buttons. The mouse wheel also moves the selection in the minibuffer.
 
 *** Changed
 
-- Each panic writes its own =crash-<date>_<time>.log= file (local
-  date and time) in the app data dir instead of appending to a single
-  =crash.log=.
-- The sidebar/inspector edge strips no longer draw the small grip
-  pill above the chevron (it read as a stray scrollbar thumb); the
-  chevron, hover highlight, click-to-toggle and drag-to-resize are
-  unchanged.
+- Each panic writes its own =crash-<date>_<time>.log= file (local date and time) in the app data dir; reports used to be appended to a single =crash.log=.
+- The sidebar and inspector edge strips no longer draw the small grip pill above the chevron (it read as a stray scrollbar thumb). Chevron, hover highlight, click-to-toggle and drag-to-resize are unchanged.
 - Pin =orgpaper-core= to =v0.4.0=.
-- Files context menu no longer offers "Open Containing
-  Folder in Files" (the folder is already on screen); the
-  Buffers menu offers the same action as "Open in Files".
-- Plain sidebar clicks (Files, Pinned, Recent) always
-  replace the window's buffer; Ctrl/Cmd+click still opens
-  a split. Previously a dirty current buffer turned the
-  click into a split instead.
+- The Files context menu no longer offers "Open Containing Folder in Files" (the folder is already on screen); the Buffers menu offers the same action as "Open in Files".
+- A plain sidebar click (Files, Pinned, Recent) always replaces the window's buffer, and Ctrl/Cmd+click opens a split. Previously a dirty current buffer turned the click into a split.
 
 *** Fixed
 
-- Agenda mouse-wheel scrolling no longer stops a couple of rows past
-  the selected entry: the selected-row reveal now runs only after
-  programmatic selection changes instead of on every render, which
-  kept pulling the scroll offset back to the selected row.
-- Spell languages re-resolve on save: edits to
-  =#+SPELL_LANGUAGES:=, =#+LANGUAGE:= or Local Variables apply
-  immediately after saving instead of only after reopening.
-- Misspelling underlines track their words while typing above
-  or before them, instead of lagging until input pauses.
-- The editor context menu's Spelling/Insert submenu no longer
-  flashes and vanishes at the window edge: the popup resize on
-  drill-in is deferred to mouse-up.
-- Crash when shaping a continuation line of a list item whose
-  text starts on a later line than its bullet (empty bullet
-  line): the measured indent prefix contained a newline.
+- Agenda mouse-wheel scrolling no longer stops a couple of rows past the selected entry. The selected-row reveal now runs only after programmatic selection changes; it used to run on every render and kept pulling the scroll offset back to the selected row.
+- Spell languages re-resolve on save: edits to =#+SPELL_LANGUAGES:=, =#+LANGUAGE:= or Local Variables apply right after saving, without reopening the file.
+- Misspelling underlines track their words while typing above or before them; they used to lag until input paused.
+- The editor context menu's Spelling/Insert submenu no longer flashes and vanishes at the window edge: the popup resize on drill-in is deferred to mouse-up.
+- Fixed a crash when shaping a continuation line of a list item whose text starts on a later line than its bullet (empty bullet line): the measured indent prefix contained a newline.
 
-** [0.4.2] -- 2026-12-20
+** [[compare:v0.4.1...v0.4.2][0.4.2]] -- 2026-12-20
 
 *** Added
 
@@ -184,424 +83,133 @@ This changelog is written in Org syntax, like the rest of the project's document
 *** Changed
 
 - Pin =orgpaper-core= to =v0.3.2= and =orgcst= to =v0.4.0=.
-- Pin the Rust toolchain using Fenix and =rust-toolchain.toml=.
+- Pin the Rust toolchain with Fenix and =rust-toolchain.toml=.
 - Simplify the Nix package derivation and update the development shell.
 - Use host-native builds for Linux packages instead of cross-compilation.
 - Update packaging and development documentation.
 
-** [0.4.1] -- 2026-12-20
+** [[compare:v0.4.0...v0.4.1][0.4.1]] -- 2026-12-20
 
 *** Fixed
 
-- Chips no longer consume the source spaces around them (padding
-  is purely visual), which also fixes caret placement around
-  chips in sentences. Inline src shows only its highlighted body
-  with code-background padding spaces; babel calls and
-  ={{{results(…)}}}= read the same way; defined macros show only
-  their expansion and undefined ones render verbatim as written.
-  Export snippets are one continuous code span. Header language
-  tokens reveal raw (no chip padding) with the caret on the line.
-- Greater blocks: begin lines reveal raw while the caret is
-  anywhere inside the block, end lines stay visible as monospace
-  raw text at meta size with no code background (like comment
-  headers), center blocks have no bar or indent and stay left in
-  source mode, and only the actual end-marker line inherits
-  header treatment (block ranges trailing into blank lines no
-  longer extend bars/selection). Export blocks follow the src
-  model (solid body block, header like =#+BEGIN_SRC=).
-- A subtract-overflow crash in caret mapping after RET in a list
-  item (C-a on a continuation line) is clamped; empty
-  continuation lines paint the caret at the item text column,
-  and continuation alignment is measured by shaped prefix width
-  in the proportional font.
-- RET on a footnote definition jumps back only from its
-  =[fn:label]= header, not from the body. Radio targets follow
-  like links (org-open-at-point and Ctrl+click: occurrence ->
-  definition, definition -> first occurrence), occurrences are
-  link-styled, and target chips keep their =<<…>>= / =<<<…>>>=
-  brackets visible.
-- The Ctrl/Cmd pointer cursor now updates on modifiers-changed
-  (the moment the modifier is pressed, no mouse move needed),
-  like the Shift context-menu alternates. Ctrl+click jumps keep
-  editor focus so the caret is visible after cross-file follows.
-- Search (C-s/C-r) is always case-insensitive (Unicode-aware),
-  and search/file jumps unfold folded ranges covering the target
-  instead of landing invisibly inside them.
-- Description-less links display only the target text underlined
-  (brackets hidden until reveal) for bracket, plain, angle,
-  fuzzy, custom-id, coderef and =file::search= links. Standalone
-  coderef jumps skip the link's own =(label)= spelling. Fuzzy
-  misses also search live open buffers before reporting no
-  heading (Emacs searches the agenda files; here: org_dir index
-  plus open buffers).
-- Images: a link description becomes the caption below the image
-  again, composing with a visible = CAPTION = chip line above
-  (the image itself carries no text). Drawer =:END:= lines
-  classify by the marker line itself instead of inheriting
-  drawer-body styling from trailing range blanks.
-- The inspector priority row becomes a dropdown when the
-  declared range has more than six values (e.g. numeric 1..9).
-- Spellcheck exclusions and the coderef label fix are in
-  orgpaper-core 0.3.1.
+- Chips no longer consume the source spaces around them; padding is purely visual. This also fixes caret placement around chips in sentences. Inline src shows only its highlighted body with code-background padding. Babel calls and ={{{results(…)}}}= read the same way. Defined macros show only their expansion, and undefined macros render verbatim as written. Export snippets are one continuous code span. Header language tokens reveal raw (no chip padding) with the caret on the line.
+- Greater blocks: begin lines reveal raw while the caret is anywhere inside the block, and end lines stay visible as monospace raw text at meta size with no code background (like comment headers). Center blocks have no bar or indent and stay left in source mode. Only the actual end-marker line inherits header treatment; block ranges trailing into blank lines no longer extend bars or selections. Export blocks follow the src model: solid body block, header like =#+BEGIN_SRC=.
+- Fixed a subtract-overflow crash in caret mapping after RET in a list item (=C-a= on a continuation line). Empty continuation lines paint the caret at the item text column, and continuation alignment is measured by the shaped prefix width in the proportional font.
+- RET on a footnote definition jumps back only from its =[fn:label]= header, not from the body. Radio targets follow like links (org-open-at-point and Ctrl+click: occurrence goes to the definition, definition goes to the first occurrence), occurrences are link-styled, and target chips keep their =<<…>>= / =<<<…>>>= brackets visible.
+- The Ctrl/Cmd pointer cursor updates on modifiers-changed, the moment the modifier is pressed, with no mouse move needed; the Shift context-menu alternates already worked this way. Ctrl+click jumps keep editor focus, so the caret stays visible after cross-file follows.
+- Search (=C-s= / =C-r=) is always case-insensitive and Unicode-aware. Search and file jumps unfold folded ranges covering the target instead of landing invisibly inside them.
+- Description-less links display only the target text, underlined, with the brackets hidden until reveal. This covers bracket, plain, angle, fuzzy, custom-id, coderef and =file::search= links. Standalone coderef jumps skip the link's own =(label)= spelling. Fuzzy misses also search live open buffers before reporting that no heading matches (Emacs searches the agenda files; here the org_dir index plus open buffers).
+- Images: a link description becomes the caption below the image again, and a visible = CAPTION = chip line can sit above it (the image itself carries no text). Drawer =:END:= lines classify by the marker line itself instead of inheriting drawer-body styling from trailing range blanks.
+- The inspector priority row becomes a dropdown when the declared range has more than six values (for example numeric =1..9=).
+- Spellcheck exclusions and the coderef label fix come with orgpaper-core 0.3.1.
 
-** [0.4.0] -- 2026-12-20
+** [[compare:v0.3.0...v0.4.0][0.4.0]] -- 2026-12-20
 
 *** Added
 
-- Live Org presentation: entities render as glyphs (=\alpha= -> α,
-  source revealed on the caret), sub/superscripts as Unicode
-  super/subscript glyphs, footnote references as superscripts with
-  jump-to-definition (RET/click, and back from the definition
-  label), macros as a chip plus their =#+MACRO:= expansion (or
-  their arguments when undefined, e.g. ={{{results(=30=)}}}=-style
-  babel results), citations as muted =@key= chips (visual only, no
-  citation processor), inline =src_LANG{…}= as a language chip
-  plus highlighted body, inline babel calls as a callee chip plus
-  code-span arguments, =<<targets>>=/radio targets as name chips,
-  =@@backend:…@@= export snippets as a backend chip plus raw
-  content, LaTeX fragments muted, and line breaks =\\= as a faint
-  marker (a real forced break remains export semantics). All
-  chips share one spaced grammar and never stick to neighbours.
-- Blocks: quote/center/special/verse blocks get a left bar,
-  indent, a label chip on the begin line (note/warning/tip are
-  colored admonitions; any other =#+begin_NAME= works too),
-  centered lines for center blocks, and folding; comment, export,
-  LaTeX-environment and dynamic (=#+BEGIN:=) blocks get src-like
-  header/body faces; fixed-width areas (incl. =#+RESULTS:=
-  output), =# comment= lines, footnote definitions and CLOCK
-  lines (also inside =:LOGBOOK:= drawers) have dedicated classes.
-  =#+RESULTS:= lines get a chip; multi-line and table results
-  render through the fixed-width/table paths unchanged.
-- Lists: descriptive terms are bold with the = :: = hidden until
-  reveal, ordered-list numbers are computed chips (honoring
-  =[@20]= starts and letter counters), and soft-wrapped item
-  continuations align under the item text (hanging indent).
-- Links: Ctrl+click follows links (plain click keeps Typora
-  caret reveal; a pointing-hand cursor shows under Ctrl+hover),
-  angle links =<https://…>= now open instead of misclassifying
-  as fuzzy headings, =[[#CUSTOM_ID]]= and standalone coderefs
-  resolve in-buffer, =#+LINK:= abbreviations expand at follow
-  time from the live buffer, fuzzy heading misses fall back to
-  an exact-title index search across files, and =::/regexp/=
-  searches warn in the status line (matching stays literal
-  substring in v1 — no regex engine by design).
-- Images: a standalone image link with a description
-  (= [[file:img.png][My workspace]]=) or an affiliated
-  =#+CAPTION:= previews with the caption under the image (the
-  CAPTION keyword line hides while consumed); missing files
-  paint a grey placeholder naming the file. Mid-paragraph and
-  in-table images remain link-styled text (v1 scope limit).
-- Capture contexts in the GUI: link-at-point for =%a %A %l %L=
-  and a limited =%:keyword= set (=link=, =description=,
-  =annotation=; unknown keys error), =%c=/%x= from kill-ring /
-  clipboard snapshots taken at launch, =%[file]= preloaded by
-  the service relative to the invoking buffer's directory
-  (contents inserted verbatim, never rescanned; unreadable files
-  abort the capture), per-occurrence prompts with
-  =%\N=/%\*N= back-references, specialized =%^{prompt}X= forms,
-  =%^{PROP}p= property prompts with buffer completions, =\%=
-  literal percent, and the =%i= line-prefix repetition.
-  =%(sexp)= stays refused and =%k=/%K= unsupported (no global
-  active-clock state); =%^C=/%^L= are partial (prompt defaulting
-  to the kill-ring head/clipboard, no candidate picker).
-- Files drag-and-drop: while dragging (internal Files drags and
-  external files alike), a synthetic =..= row with a folder icon
-  appears at the very top of the list. Dropping on it throws the
-  item one level up, into the parent of the displayed root (move,
-  or copy with the copy modifier), highlighted like a directory
-  row. It is hidden at the filesystem root, which has no parent.
-- Tables: columns without a width cookie now share the available
-  width equally (cookie columns keep their width, scaled only when
-  the table overflows), wrapped lines never start with a
-  punctuation mark, and Org emphasis inside cells (=*bold*=,
-  =/italic/=, =_underline_=, =+strike+=, =~/=code=~/=verbatim=) now
-  renders styled with the markers hidden, like in body text.
-- Tables: recalculation is reachable from the GUI — a quiet
-  =Recalculate= button at the right edge of each =#+TBLFM:= line
-  (applies that line only), =C-c C-c= on a formula line,
-  =C-c *= for the current row (outside a table it toggles the
-  heading), table context-menu items, and =M-x
-  org-table-recalculate= / =org-table-calc-current-TBLFM= — all
-  one action. Pausing after =C-c= shows which-key with the
-  contextual sequences for the caret context, labeled with the
-  command each will run. A table with no formulas in scope is
-  left untouched and says so in the status line.
-- Crashes: a panic hook appends a report (payload, location,
-  backtrace) to =crash.log= in the app data dir
-  (=~/.local/share/orgpaper/crash.log= on Linux);
-  =ORGPAPER_CRASH_TEST=1 triggers a test panic.
+- Live rendering of Org markup: entities render as glyphs (=\alpha= to α, source revealed under the caret); subscripts and superscripts render as Unicode glyphs; footnote references render as superscripts that jump to the definition (RET or click, and back from the definition label); macros render as a chip plus their =#+MACRO:= expansion, or as their arguments when undefined (for example ={{{results(=30=)}}}=-style babel results); citations render as muted =@key= chips (visual only, no citation processor); inline =src_LANG{…}= renders as a language chip plus a highlighted body; inline babel calls render as a callee chip plus code-span arguments; =<<targets>>= and radio targets render as name chips; =@@backend:…@@= export snippets render as a backend chip plus raw content; LaTeX fragments render muted; and line breaks =\\= render as a faint marker (a real forced break remains export semantics). All chips share one spaced grammar and never stick to their neighbours.
+- Blocks: quote, center, special and verse blocks get a left bar, an indent, and a label chip on the begin line (=note=, =warning= and =tip= are colored admonitions, and any other =#+begin_NAME= works too); center blocks center their lines; and these blocks fold. Comment, export, LaTeX-environment and dynamic (=#+BEGIN:=) blocks get src-like header and body faces. Fixed-width areas (including =#+RESULTS:= output), =# comment= lines, footnote definitions and CLOCK lines (also inside =:LOGBOOK:= drawers) have dedicated classes. =#+RESULTS:= lines get a chip. Multi-line and table results render through the fixed-width and table paths unchanged.
+- Lists: descriptive terms are bold with the =::= hidden until reveal; ordered-list numbers are computed chips that honor =[@20]= starts and letter counters; and soft-wrapped item continuations align under the item text (hanging indent).
+- Links: Ctrl+click follows links (plain click keeps the Typora-style caret reveal, and a pointing-hand cursor shows under Ctrl+hover). Angle links like =<https://…>= now open; they used to be misclassified as fuzzy headings. =[[#CUSTOM_ID]]= links and standalone coderefs resolve in-buffer. =#+LINK:= abbreviations expand at follow time from the live buffer. Fuzzy heading misses fall back to an exact-title index search across files. =::/regexp/= searches warn in the status line; matching stays a literal substring in v1, with no regex engine by design.
+- Images: a standalone image link with a description (= [[file:img.png][My workspace]]=) or an affiliated =#+CAPTION:= previews with the caption under the image; the CAPTION keyword line hides while consumed. Missing files paint a grey placeholder naming the file. Mid-paragraph and in-table images remain link-styled text (v1 scope limit).
+- Capture contexts in the GUI: link-at-point for =%a %A %l %L= and a limited =%:keyword= set (=link=, =description=, =annotation=; unknown keys error); =%c= and =%x= from kill-ring and clipboard snapshots taken at launch; =%[file]= preloaded by the service relative to the invoking buffer's directory, with contents inserted verbatim and never rescanned (unreadable files abort the capture); per-occurrence prompts with =%\N= and =%\*N= back-references; specialized =%^{prompt}X= forms; =%^{PROP}p= property prompts with buffer completions; =\%= as a literal percent; and the =%i= line-prefix repetition. =%(sexp)= stays refused, and =%k= / =%K= stay unsupported because there is no global active-clock state. =%^C= and =%^L= are partial: the prompt defaults to the kill-ring head or clipboard, with no candidate picker.
+- Files drag-and-drop: while dragging (internal Files drags and external files alike), a synthetic =..= row with a folder icon appears at the very top of the list. Dropping on it moves the item one level up, into the parent of the displayed root, or copies it with the copy modifier. The row is highlighted like a directory row and hidden at the filesystem root, which has no parent.
+- Tables: columns without a width cookie now share the available width equally; cookie columns keep their width and scale only when the table overflows. Wrapped lines never start with a punctuation mark. Org emphasis inside cells (=*bold*=, =/italic/=, =_underline_=, =+strike+=, =~code~= and verbatim) renders styled with the markers hidden, like in body text.
+- Table recalculation from the GUI: a quiet =Recalculate= button at the right edge of each =#+TBLFM:= line applies that line; =C-c C-c= on a formula line does the same; =C-c *= recalculates the current row (outside a table it toggles the heading); the table context menu has recalculate items; and =M-x org-table-recalculate= / =org-table-calc-current-TBLFM= run the same action. Pausing after =C-c= shows which-key with the contextual sequences for the caret context, labeled with the command each will run. A table with no formulas in scope is left untouched and says so in the status line.
+- Crashes: a panic hook appends a report (payload, location, backtrace) to =crash.log= in the app data dir (=~/.local/share/orgpaper/crash.log= on Linux). =ORGPAPER_CRASH_TEST\=1= triggers a test panic.
 
 *** Changed
 
-- Time is local now: capture timestamps, CLOSED stamps and
-  "today" use the platform timezone offset (DST included) instead
-  of UTC, matching Emacs =decode-time=. UTC remains available
-  internally as =now_utc=.
-- Keyword/src-header lines share one 13.5 meta size: the key is
-  muted, values and src header switches/params (=:var …=,
-  =:results …=) render monospace muted; the language token is
-  keyword-colored. Timestamp chips include the range end.
-- Priority cycling honors the document's =#+PRIORITIES:= range
-  (keyboard =Shift+Up/Down=, chip click and inspector chips share
-  the core cycle, numeric ranges included) instead of three
-  disagreeing hardcoded A->B->C orders. The agenda effective
-  default still comes from config.
-- Tables (live widget): no Nav/Edit modes anymore — the caret
-  always sits in cell text, like in Word. =Tab=/=S-Tab= move to
-  the next/previous cell selecting its content (Tab in the last
-  cell appends a new row), RET moves to the same column in the
-  row below at the same intra-cell offset, Up/Down walk visual
-  lines inside wrapped cells before crossing to the cell
-  above/below, Home/End go to the visual-line/cell start/end,
-  and Backspace/Delete at a cell edge cross into the neighbouring
-  cell instead of eating raw pipes. Up above the first row (and
-  Down below the last) leaves the table onto the adjacent line —
-  creating that line when the table touches the buffer edge — so
-  the table can always be exited by keyboard.
-- Tables: the align pass is gone (Esc, clicking away, and
-  structural edits no longer reformat the source), so raw tables
-  stay compact (=| test | test | / |--+--|= style); the widget
-  renders aligned widths regardless of raw padding.
-- Source (raw) mode: only the live table-widget rules are off on
-  raw table lines (arrows move plainly through pipes and spaces,
-  Tab inserts a tab there, no cell navigation); all other
-  bindings (heading Shift+arrows, list RET, org-cycle Tab)
-  behave exactly as in live mode.
-- Capture: no keybinding anymore — =C-c C-c= is now the
-  contextual =org-ctrl-c-ctrl-c= (on a =#+TBLFM:= line it
-  applies that line). Use the modeline Capture button or =M-x
-  org-capture=; the picker itself shows no =C-c= key hints
-  anymore either.
-- Core agenda: the =Upcoming=/=Anytime=/=Someday=/=Logbook= views
-  are removed (along with the =Closed= kind and the =someday_tag=
-  config) — no UI ever wired them; =Today= (modeline), =Week=
-  and =All= (panel) are the whole view set. =C-c a= toggles the
-  panel (open and close), as before.
-- Core capture: the =%a %A %l %L %c %x %k %K= escapes are removed
-  (they now error like the other missing escapes) and
-  =CaptureCtx= loses its always-empty annotation/link/clock/
-  kill-ring/clipboard fields — no such contexts exist in the
-  core or the GUI.
+- Time is local now: capture timestamps, CLOSED stamps and "today" use the platform timezone offset, DST included, matching Emacs =decode-time=. UTC remains available internally as =now_utc=.
+- Keyword and src-header lines share one 13.5 meta size. The key is muted; values and src header switches and params (=:var …=, =:results …=) render monospace muted; the language token is keyword-colored. Timestamp chips include the range end.
+- Priority cycling honors the document's =#+PRIORITIES:= range (keyboard =Shift+Up/Down=, chip click and inspector chips share the core cycle, numeric ranges included). Previously three hardcoded A-to-B-to-C orders disagreed with each other. The agenda's effective default still comes from the config.
+- Tables (live widget): the Nav/Edit modes are gone, and the caret always sits in cell text, like in Word. =Tab= and =S-Tab= move to the next or previous cell and select its content (Tab in the last cell appends a new row). RET moves to the same column in the row below at the same intra-cell offset. Up and Down walk visual lines inside wrapped cells before crossing to the neighbouring cell. Home and End go to the visual-line or cell start and end. Backspace and Delete at a cell edge cross into the neighbouring cell instead of eating raw pipes. Up above the first row and Down below the last leave the table onto the adjacent line, creating that line when the table touches the buffer edge, so the table can always be exited by keyboard.
+- Tables: the align pass is gone. Esc, clicking away, and structural edits no longer reformat the source, so raw tables stay compact (=| test | test | / |--+--|= style); the widget renders aligned widths regardless of raw padding.
+- Source (raw) mode: only the live table-widget rules are off on raw table lines (arrows move plainly through pipes and spaces, Tab inserts a tab, and there is no cell navigation). All other bindings behave exactly as in live mode: heading Shift+arrows, list RET, org-cycle Tab.
+- Capture: no keybinding anymore. =C-c C-c= is now the contextual =org-ctrl-c-ctrl-c=; on a =#+TBLFM:= line it applies that line. Capture runs from the modeline Capture button or =M-x org-capture=, and the picker no longer shows =C-c= key hints.
+- Core agenda: the =Upcoming=, =Anytime=, =Someday= and =Logbook= views are removed, together with the =Closed= kind and the =someday_tag= config; no UI ever wired them. =Today= (modeline), =Week= and =All= (panel) are the whole view set. =C-c a= toggles the panel, open and close, as before.
+- Core capture: the =%a %A %l %L %c %x %k %K= escapes are removed (they now error like the other missing escapes), and =CaptureCtx= loses its always-empty annotation, link, clock, kill-ring and clipboard fields, since no such contexts exist in the core or the GUI.
 
 *** Fixed
 
-- Crash: shaping a line with tabs and multi-byte text (e.g.
-  Cyrillic) panicked in GPUI ("end byte index … is not a char
-  boundary") because spellcheck run lengths were rescaled
-  proportionally between source and display bytes. Display
-  offsets now map exactly for plain segments, clamp to char
-  boundaries otherwise, and every run boundary is sanitized
-  before shaping.
-- Links: angle links (=<https://example.com>=) never opened —
-  activation kept the brackets and misclassified them as fuzzy
-  headings. Activation is shape-aware now (the link node's own
-  classification), which also honors bracket escapes.
-- CLOCK lines inside =:LOGBOOK:= drawers rendered as plain muted
-  text: their timestamps are excluded from the object walk, so
-  they never became chips. Clocks now collect explicitly and
-  render range + duration chips everywhere.
+- Fixed a crash when shaping a line with tabs and multi-byte text (for example Cyrillic): GPUI panicked with =end byte index … is not a char boundary=, because spellcheck run lengths were rescaled proportionally between source and display bytes. Display offsets now map exactly for plain segments, clamp to char boundaries otherwise, and every run boundary is sanitized before shaping.
+- Links: angle links like =<https://example.com>= never opened; activation kept the brackets and misclassified them as fuzzy headings. Activation is shape-aware now (the link node's own classification), which also honors bracket escapes.
+- CLOCK lines inside =:LOGBOOK:= drawers rendered as plain muted text: their timestamps were excluded from the object walk, so they never became chips. Clocks now collect explicitly and render range and duration chips everywhere.
+- Tables: cell text that overflows its column (no width cookie, table scaled down to fit the window) now wraps at the column's allocated width and grows the row. It used to paint over the neighbouring cells and past the table's right edge. Clicks in wrapped cells map through the visual line under the cursor.
+- Tables: Right inside the last cell and Left inside the first no longer jump out of the table from mid-cell. The edge-exit in =enter_table_step= mistook "no next cell" for "past the cell"; being inside a cell now defers to normal arrow movement.
+- Editor: the caret no longer vanishes at the end of a wrapped visual line inside an active table cell. It fell into the trimmed-whitespace gap between lines and was never painted.
+- Editor mouse: double-click now selects a word and triple-click a line inside table cells too (triple-click selects the cell content). Holding the button after a double or triple click and dragging extends the selection by whole words, lines or cells; it used to do nothing.
+- Tables: with text selected, the context menu is now the same selection menu as in plain text (Cut/Copy/Paste, Link, Bold/Italic/Underline/Strikethrough/Code) instead of the structure-only items, which remain for the no-selection case. Link descriptions and code/verbatim markup render styled inside cells with markers hidden, and widths, heights and click mapping measure the visible text. Insert Link inside a cell uses a cell-safe =[[file:][desc]]= skeleton, with pipes in the description escaped as =\vert{}=, instead of splitting the cell. Inline images in cells are still not rendered (see =DEFERRED.org=).
+- Tables: RET or Tab appending a new row placed the caret using pre-insert grid data (a stale document), so the caret could show in the wrong row or column until the next keystroke. The document is now rebuilt after the insert, before the new row is located.
+- Tables: clicking again inside the already-active cell mapped the click through marker-free visible text instead of the raw text the active cell actually paints, shifting the caret by the markup and link marker widths. Active-cell clicks now map through the raw range, like the paint does.
+- Tables: after RET appends a row, the caret in the new empty aligned cell was painted after all its padding spaces, overflowing into the neighbouring column. Whitespace-only active cells now display empty, with the caret at the start.
 
-- Tables: cell text that overflows its column (no width cookie, the
-  table scaled down to fit the window) now wraps at the column's
-  allocated width and grows the row, instead of painting over the
-  neighbouring cells and past the table's right edge. Clicks in
-  wrapped cells map through the visual line under the cursor.
-- Tables: Right inside the last cell (and Left inside the first)
-  no longer jumps out of the table from mid-cell: the edge-exit in
-  `enter_table_step` mistook "no next cell" for "past the cell";
-  being inside a cell now defers to the normal arrow movement.
-- Editor: the caret no longer vanishes at the end of a wrapped
-  visual line inside an active table cell (it fell into the
-  trimmed-whitespace gap between lines and was never painted).
-- Editor mouse: double-click now selects a word and triple-click
-  a line also inside table cells (triple-click selects the cell
-  content), and holding the button after a double/triple click
-  and dragging extends the selection by whole words/lines/cells
-  instead of doing nothing.
-- Tables: with text selected, the context menu is now the same
-  selection menu as in plain text (Cut/Copy/Paste, Link,
-  Bold/Italic/Underline/Strikethrough/Code) instead of the
-  structure-only items (those remain for the no-selection case).
-  Link descriptions and =~/~/==code==/verbatim= render styled
-  inside cells with markers hidden, widths/heights/click mapping
-  measure the visible text, and Insert Link inside a cell uses a
-  cell-safe =[[file:][desc]]= skeleton (pipes in the description
-  escaped as =\vert{}=) instead of splitting the cell. Inline
-  images in cells are still not rendered (see =DEFERRED.org=).
-- Tables: RET/Tab appending a new row placed the caret using
-  pre-insert grid data (stale document), so the caret could be
-  shown in the wrong row/column until the next keystroke; the
-  document is now rebuilt after the insert before locating the
-  new row.
-- Tables: clicking again inside the already-active cell mapped
-  the click through marker-free visible text instead of the raw
-  text the active cell actually paints, shifting the caret by
-  the markup/link marker widths; active-cell clicks now map
-  through the raw range like the paint does.
-- Tables: after RET appends a row, the caret in the new empty
-  aligned cell was painted after all its padding spaces,
-  overflowing into the neighbouring column; whitespace-only
-  active cells now display empty with the caret at the start.
-
-** [0.2.2] -- 2026-12-19
-
-*** Fixed
-
-- Checkbox clicks toggle the clicked item: with orgpaper-core
-  0.2.1, a toggle at an item's start offset no longer hits a
-  shorter previous sibling ending at the same offset (clicking
-  the middle [X] unchecked the first item).
-
-** [0.2.1] -- 2026-12-19
+** [[compare:v0.2.2...v0.3.0][0.3.0]] -- 2026-12-20
 
 *** Added
 
-- Linux titlebar follows desktop-environment conventions (detected
-  from =XDG_CURRENT_DESKTOP= and friends in orgpaper-platform):
-  GNOME shows the close button only, KDE and other environments
-  keep minimize/maximize/close. Window corners are rounded per DE
-  (15px on GNOME, 5px on KDE, square elsewhere) and always square
-  when maximized or fullscreen.
-- The Nix flake builds its own checkout, with orgpaper-core and
-  orgcst as unpinned inputs (latest commits as locked in
-  =flake.lock=; refresh with =nix flake update=). =package.nix=
-  defaults are the pinned v0.2.0 releases with real hashes.
+- Files: while dragging items over the sidebar, a temporary =..= row appears at the top of the Files list, with a folder icon and directory-row highlighting. Dropping on it moves the items to the parent of the current root; with the copy modifier held they are copied. Destination hints show the copy modifier for internal drags as well as external ones. The row is hidden at the filesystem root, which has no parent. The existing path-row button keeps handling normal navigation.
 
-*** Changed
-
-- Context menus: Cut/Copy/Paste are three separate rows (editor
-  and Files, popup window and in-window fallback alike), and
-  submenus drill in on click with a back header instead of
-  expanding on hover.
-- Minibuffer: the position counter now precedes the prompt and the
-  input follows it immediately (was a 2:1 column split that pushed
-  the typed path across the window).
-- Fold chevrons keep one equal 8px gap to line numbers or text
-  whether line numbers are on or off; sidebar row heights are
-  unified, tag/section rows gained hover, and the Files nav
-  buttons (.. / = / jump-to-root) are full-size boxes.
-- A dirty buffer's dot now occupies the close slot and swaps to ×
-  on hover; × itself shows on hover only.
+** [[compare:v0.2.1...v0.2.2][0.2.2]] -- 2026-12-19
 
 *** Fixed
 
-- Wayland context popups grab input, so they dismiss on outside
-  click/Esc like a system menu, and their height is exact — the
-  last item is no longer cut off above an empty band.
+- Checkbox clicks toggle the clicked item. With orgpaper-core 0.2.1, a toggle at an item's start offset no longer hits a shorter previous sibling that ends at the same offset (clicking the middle =[X]= unchecked the first item).
 
-** [0.2.0] -- 2026-12-18
+** [[compare:v0.2.0...v0.2.1][0.2.1]] -- 2026-12-19
 
 *** Added
 
-- Title-bar actions: Focus, Search entries, and a single Undo button
-  that becomes Redo while Shift is held (Shift+click redoes); it sits
-  on the right on macOS and on the left on Linux, following the OS
-  window controls. The title shows "<buffer> — Org Paper" with the
-  buffer name middle-truncated (extension and suffix always visible).
-- Agenda panel: hover affordance on the modeline button, and a plain
-  click on its splitter handle now closes the agenda (dragging still
-  resizes), like the Sidebar/Inspector splitters.
-- Files sidebar: an "org | current dir" toggle. The initial mode
-  follows the launched file (file association / argv): inside
-  ~org~ shows "org", anywhere else shows that file's directory as
-  "current dir". The current dir only changes on explicit navigation
-  (path-line buttons, context menu, find-file on a directory) —
-  never by switching buffers. Under the header, the current root
-  path is width-shortened (..N.. middle components) with ↓ ancestor
-  navigation and "=" jump-to-active-buffer-folder buttons.
-- =C-x C-f= searches the whole filesystem one directory at a time:
-  starts in the active buffer's directory (or the new =find_file_dir=
-  setting, default =$HOME=), displays paths through =~=/, understands
-  ~/, ~/ and / typed forms, Tab completion (enter directories,
-  complete names/common prefixes), input-row selection with
-  up/down/C-n/C-p, =C-w= (and Shift+Backspace) path-component kill,
-  hidden files only after typing a dot, and directories-first
-  listings with folder/document icons. Opening a directory no longer
-  creates a bogus buffer (or crashes): Files switches to it with a
-  brief header pulse.
-- =C-x C-w= / M-x =write-file= (save-as) with overwrite confirmation:
-  existing targets, directories, permission/disk errors and Emacs
-  locks are reported instead of silently overwriting. =C-x C-s= now
-  asks "<file> has changed since visited or saved. Save anyway?
-  (y or n)" instead of refusing to save.
-- M-x =rename-file= plus Files/Buffers context-menu Rename: renames
-  the file on disk and the buffer (dirty state preserved; a symlink
-  itself is renamed), with y/n confirmation for existing targets and
-  for sources that changed or moved on disk externally.
-- Rebuilt context menus, strictly by context: Files (Open/Open
-  externally with Shift, splits, New, Rename, Cut | Copy | Paste —
-  Shift+Copy is Duplicate — Copy path, Move to Trash, containing
-  folder in Files), editor plain text (Org insert items, Insert
-  submenu), selection (Link + emphasize), heading (insert above/
-  below/subheading, TODO toggle, promote/demote/move subtree),
-  table (row/column structure only), and link at point (Open Link,
-  Copy Link Address). Cut files render dimmed in Files. Every menu
-  command also exists in M-x under its Emacs name (org-insert-heading,
-  org-promote-subtree, org-emphasize, org-table-*, org-open-at-point,
-  files-*, …), reusing the same cores.
-- =C-c s= / =C-c i= toggle the Sidebar/Inspector (reconfigurable via
-  the new =sidebar_key= / =inspector_key= settings, like =agenda_key=).
-- Linux window handling: dragging the title bar moves the window via
-  the compositor (=start_window_move=), and thin resize strips on all
-  edges/corners hand resizes to the compositor.
-- Drag-and-drop: external files into Files (folder row or root,
-  move/copy by filesystem with a hint label) and into the editor as
-  Org links (relative to the buffer file, %XX-encoded, multiple
-  files joined, directories ignored, selection preserved); internal
-  Files drags move entries between folders with conflict checks and
-  a destination indicator; Buffers rows reorder by dragging with an
-  insertion-line indicator (pin state untouched).
-- Inline images keep their aspect ratio and fit the editor column;
-  missing or undecodable image links render as plain link text (no
-  grey placeholder), and putting the caret on an image shows its raw
-  Org link for editing.
-- Fringe fold indicators: every foldable block shows ▸/▾ in the left
-  fringe (constant reserved width, text never shifts); clicking
-  toggles it. TAB is =org-cycle= and S-TAB is =org-shifttab=, also in
-  M-x.
-
-- Native context menus: on macOS they are real =NSMenu= system menus
-  (AppKit alternate items give the dynamic Shift variants), on
-  Linux/Wayland GPUI anchored popups (xdg-popup); the custom popup
-  remains as a fallback. Menus therefore open outside the window.
-- Save-conflict confirmation is now Emacs-style =y/r/n= answered by a
-  single keypress (revert reloads from disk); C-h shows the
-  explanation panel. The Files mode formerly called "current dir" is
-  now "external", its path buttons are .. / = / home, and directory
-  rows expand via a dedicated triangle button while clicking a name
-  navigates into the folder.
-- Fringe fold indicators are thin chevrons placed before line
-  numbers (or directly before text without them); =org-shifttab= was
-  removed again until it is designed properly.
+- The Linux titlebar follows desktop-environment conventions, detected from =XDG_CURRENT_DESKTOP= and related variables in orgpaper-platform. GNOME shows the close button only; KDE and other environments keep minimize, maximize and close. Window corners are rounded per DE (15px on GNOME, 5px on KDE, square elsewhere) and always square when maximized or fullscreen.
+- The Nix flake builds its own checkout, with orgpaper-core and orgcst as unpinned inputs (latest commits as locked in =flake.lock=; refresh with =nix flake update=). =package.nix= defaults are the pinned v0.2.0 releases with real hashes.
 
 *** Changed
 
-- Focus/Search/Undo/Redo moved from the modeline to the title bar;
-  the Files tree is now built lazily per expanded directory, so a
-  large current dir (e.g. $HOME) no longer triggers a full recursive
-  scan; the per-file trash icon in Files is gone (Move to Trash lives
-  in the context menu; Pin remains).
-- Launching with a file path (=orgpaper <path>=, file association)
-  opens it and roots Files appropriately.
+- Context menus: Cut, Copy and Paste are three separate rows (editor and Files, popup window and in-window fallback alike), and submenus drill in on click with a back header instead of expanding on hover.
+- Minibuffer: the position counter precedes the prompt, and the input follows it immediately. The previous 2:1 column split pushed the typed path across the window.
+- Fold chevrons keep one equal 8px gap to line numbers or text, whether line numbers are on or off. Sidebar row heights are unified, tag and section rows gained hover, and the Files nav buttons (=..=, =\=, jump-to-root) are full-size boxes.
+- A dirty buffer's dot occupies the close slot and swaps to × on hover; × itself shows on hover only.
 
 *** Fixed
 
-- Opening a directory through find-file no longer crashes/errors as
-  a document buffer.
+- Wayland context popups grab input, so they dismiss on outside click or Esc like a system menu, and their height is exact: the last item is no longer cut off above an empty band.
+
+** [[compare:v0.1.0...v0.2.0][0.2.0]] -- 2026-12-18
+
+*** Added
+
+- Title-bar actions: Focus, Search entries, and a single Undo button that becomes Redo while Shift is held (Shift+click redoes). It sits on the right on macOS and on the left on Linux, following the OS window controls. The title shows =<buffer> — Org Paper=, with the buffer name middle-truncated; the extension and suffix always stay visible.
+- Agenda panel: hover affordance on the modeline button, and a plain click on its splitter handle now closes the agenda (dragging still resizes), like the Sidebar and Inspector splitters.
+- Files sidebar: an =org= / =current dir= toggle. The initial mode follows the launched file (file association or argv): inside =~/org= it shows =org=; anywhere else it shows that file's directory as =current dir=. The current dir changes only on explicit navigation (path-line buttons, context menu, find-file on a directory), never by switching buffers. Under the header, the current root path is width-shortened (=..N..= middle components) with ↓ ancestor navigation and a =\= jump-to-active-buffer-folder button.
+- =C-x C-f= searches the whole filesystem one directory at a time. It starts in the active buffer's directory (or the new =find_file_dir= setting, default =$HOME=), displays paths through =~/=, and understands =~/=, =~/= and =/= typed forms. Tab completion enters directories and completes names and common prefixes. The input row supports selection with up/down or =C-n= / =C-p=, and =C-w= (and Shift+Backspace) kills path components. Hidden files appear only after typing a dot. Listings are directories-first, with folder and document icons. Opening a directory no longer creates a bogus buffer or crashes: Files switches to it with a brief header pulse.
+- =C-x C-w= (=M-x write-file=, save-as) with overwrite confirmation: existing targets, directories, permission and disk errors, and Emacs locks are reported instead of silently overwriting. =C-x C-s= now asks =<file> has changed since visited or saved. Save anyway? (y or n)= instead of refusing to save.
+- =M-x rename-file=, plus Files and Buffers context-menu Rename: renames the file on disk and the buffer (dirty state preserved; a symlink itself is renamed), with y/n confirmation for existing targets and for sources that changed or moved on disk externally.
+- Rebuilt context menus, strictly by context: Files (Open; Open externally with Shift; splits; New; Rename; Cut / Copy / Paste, with Shift+Copy as Duplicate; Copy path; Move to Trash; containing folder in Files), editor plain text (Org insert items, Insert submenu), selection (Link and emphasize), heading (insert above, below and subheading, TODO toggle, promote, demote, move subtree), table (row and column structure only), and link at point (Open Link, Copy Link Address). Cut files render dimmed in Files. Every menu command also exists in =M-x= under its Emacs name (=org-insert-heading=, =org-promote-subtree=, =org-table-*=, =org-open-at-point=, =files-*=, and so on), reusing the same cores.
+- =C-c s= and =C-c i= toggle the Sidebar and Inspector (reconfigurable through the new =sidebar_key= and =inspector_key= settings, like =agenda_key=).
+- Linux window handling: dragging the title bar moves the window through the compositor (=start_window_move=), and thin resize strips on all edges and corners hand resizes to the compositor.
+- Drag-and-drop: external files dropped into Files (folder row or root; move or copy on the filesystem, with a hint label) and into the editor as Org links (relative to the buffer file, %XX-encoded, multiple files joined, directories ignored, selection preserved). Internal Files drags move entries between folders, with conflict checks and a destination indicator. Buffers rows reorder by dragging, with an insertion-line indicator; pin state is untouched.
+- Inline images keep their aspect ratio and fit the editor column. Missing or undecodable image links render as plain link text, and putting the caret on an image shows its raw Org link for editing.
+- Fringe fold indicators: every foldable block shows ▸/▾ in the left fringe, at a constant reserved width, so text never shifts; clicking toggles it. TAB is =org-cycle=. =org-shifttab= was removed again until it is designed properly.
+- Native context menus: on macOS they are real =NSMenu= system menus (AppKit alternate items give the dynamic Shift variants), on Linux/Wayland GPUI anchored popups (xdg-popup); the custom popup remains as a fallback. Menus therefore open outside the window.
+- Save-conflict confirmation is now Emacs-style =y/r/n=, answered with a single keypress (revert reloads from disk); =C-h= shows the explanation panel.
+- The Files mode formerly called =current dir= is now =external=. Its path buttons are =..=, =\= and home. Directory rows expand via a dedicated triangle button, and clicking a name navigates into the folder.
+
+*** Changed
+
+- Focus, Search, Undo and Redo moved from the modeline to the title bar. The Files tree is built lazily per expanded directory, so a large current dir (for example =$HOME=) no longer triggers a full recursive scan. The per-file trash icon in Files is gone; Move to Trash lives in the context menu, and Pin remains.
+- Launching with a file path (=orgpaper <path>=, file association) opens it and roots Files appropriately.
+
+*** Fixed
+
+- Opening a directory through find-file no longer crashes or errors as a document buffer.
 - Image previews no longer stretch to the reserved placeholder box.
 
-** [0.1.0] -- 2026-12-18
+** [[release:v0.1.0][0.1.0]] -- 2026-12-18
 
 *** Added
 
-- Initial release of Org Paper: a WYSIWYG editor for plain =.org= files
-  with an integrated agenda.
-- Org-aware editing through =orgpaper-core= and the lossless =orgcst=
-  parser: heading, list, table, and planning operations with
-  Emacs-compatible semantics.
+- Initial release of Org Paper: a WYSIWYG editor for plain =.org= files with an integrated agenda.
+- Org-aware editing through =orgpaper-core= and the lossless =orgcst= parser: heading, list, table and planning operations with Emacs-compatible semantics.
 - Agenda views, capture templates, table formulas, and spellchecking.
-- Emacs keymap by default, file watching for concurrent Emacs editing,
-  hash-checked safe writes, and a SQLite search index that is only a
-  cache.
-- Packaging for macOS (=.dmg=) and Linux (AppImage, =.deb=, portable
-  =.tar.gz=), plus a Nix flake with a development shell.
+- Emacs keymap by default, and file watching for concurrent Emacs editing.
+- Packaging for macOS (=.dmg=) and Linux (AppImage, =.deb=, portable =.tar.gz=), plus a Nix flake with a development shell.
