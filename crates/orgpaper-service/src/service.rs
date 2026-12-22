@@ -1281,6 +1281,13 @@ impl OrgService {
         self.now().date
     }
 
+    /// System locale id (`uk_UA`, `en_US`, …) from the host platform,
+    /// for display date formatting (agenda rows, timestamp chips).
+    /// Org source stamps themselves stay ISO/English.
+    pub fn locale_id(&self) -> String {
+        self.platform.locale_id()
+    }
+
     pub fn now_datetime(&self) -> DateTime {
         let n = self.now();
         DateTime::new(n.date, Some(n.time))

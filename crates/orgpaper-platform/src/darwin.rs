@@ -30,6 +30,32 @@ impl Platform for DarwinPlatform {
         crate::local_utc_offset_at(unix_secs)
     }
 
+    fn locale_id(&self) -> String {
+        // `AppleLocale` is the region-formatted locale id
+        // (`en_US`, `uk_UA`); read it once, like the scroll
+        // preference below. Environment overrides still win when
+        // set explicitly (a GUI launch usually has none).
+        static LOCALE: OnceLock<String> = OnceLock::new();
+        LOCALE
+            .get_or_init(|| {
+                match Command::new("defaults")
+                    .args(["read", "-g", "AppleLocale"])
+                    .output()
+                {
+                    Ok(o) if o.status.success() => {
+                        let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if v.is_empty() {
+                            crate::default_locale_id()
+                        } else {
+                            v
+                        }
+                    }
+                    _ => crate::default_locale_id(),
+                }
+            })
+            .clone()
+    }
+
     fn open_external(&self, target: &Path) -> Result<(), String> {
         run_open(&[&target.display().to_string()])
     }

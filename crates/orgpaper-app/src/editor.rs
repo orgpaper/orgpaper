@@ -1637,6 +1637,7 @@ impl EditorView {
         let caret = self.buffer.cursor();
         let sel = self.buffer.selection_range();
         let today = self.today();
+        let locale = crate::datefmt::DateLocale::from_id(&self.service.locale_id());
 
         // Fast path: text and source mode unchanged. The document
         // and fold ranges are unchanged too; only the per-element
@@ -1681,7 +1682,8 @@ impl EditorView {
             Some(b) => b,
             None => {
                 let doc_rc = self.incremental_document(edit_range);
-                let (dec, store) = build_with_doc(&doc_rc, caret, sel, today, self.source_mode);
+                let (dec, store) =
+                    build_with_doc(&doc_rc, caret, sel, today, locale, self.source_mode);
                 (dec, doc_rc, Rc::new(store))
             }
         };

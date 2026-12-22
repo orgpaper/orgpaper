@@ -26,6 +26,7 @@ use orgpaper_service::service::{AgendaHit, FileEntry, ServiceEvent};
 use orgpaper_service::{OrgService, ThemeChoice};
 
 use crate::buffer::Buffer;
+use crate::datefmt::DateLocale;
 use crate::editor::{EditorView, TableContext};
 use crate::keymap::{Chord, Cmd, KeyOutcome, Keymap, normalize};
 use crate::minibuffer::{Candidate, MiniMode, MinibufferView, Payload};
@@ -282,18 +283,9 @@ fn iso_week_number(d: Date) -> u32 {
     ((thursday.to_days() - first_monday.to_days()) / 7 + 1) as u32
 }
 
-fn weekday_name(d: Date) -> &'static str {
-    match d.weekday() {
-        orgpaper_core::date::Weekday::Mon => "Monday",
-        orgpaper_core::date::Weekday::Tue => "Tuesday",
-        orgpaper_core::date::Weekday::Wed => "Wednesday",
-        orgpaper_core::date::Weekday::Thu => "Thursday",
-        orgpaper_core::date::Weekday::Fri => "Friday",
-        orgpaper_core::date::Weekday::Sat => "Saturday",
-        orgpaper_core::date::Weekday::Sun => "Sunday",
-    }
-}
-
+/// English weekday abbreviation for stamps written into Org files
+/// (capture %^t answers): the file format stays English regardless
+/// of the display locale (see `datefmt`).
 fn weekday_abbr(d: Date) -> &'static str {
     match d.weekday() {
         orgpaper_core::date::Weekday::Mon => "Mon",
@@ -305,21 +297,6 @@ fn weekday_abbr(d: Date) -> &'static str {
         orgpaper_core::date::Weekday::Sun => "Sun",
     }
 }
-
-const MONTH_NAMES: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorMenuAction {
@@ -10859,6 +10836,7 @@ impl WorkspaceView {
 
     fn render_agenda(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
+        let locale = DateLocale::from_id(&self.service.locale_id());
         let this = cx.entity();
         let mut tabs = div()
             .flex()
@@ -11101,7 +11079,7 @@ impl WorkspaceView {
                                         self.agenda_date.year,
                                         self.agenda_date.month,
                                         self.agenda_date.day,
-                                        weekday_abbr(self.agenda_date)
+                                        self.agenda_date.weekday().short()
                                     )),
                             ),
                     );
@@ -11138,14 +11116,9 @@ impl WorkspaceView {
                                 .flex_none()
                                 .truncate()
                                 .text_color(if day == today { t.accent } else { t.ink })
-                                .child(weekday_name(day).to_string()),
+                                .child(day.weekday().long().to_string()),
                         )
-                        .child(div().text_color(t.muted).child(format!(
-                            "{} {} {}",
-                            day.day,
-                            MONTH_NAMES[(day.month.max(1).min(12) - 1) as usize],
-                            day.year
-                        )))
+                        .child(div().text_color(t.muted).child(locale.long_date(day)))
                         .child(if off == 0 {
                             div().text_color(t.faint).child(format!("W{wk}"))
                         } else {

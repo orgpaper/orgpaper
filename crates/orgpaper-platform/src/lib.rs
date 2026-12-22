@@ -77,6 +77,13 @@ pub trait Platform: Send + Sync {
     fn local_utc_offset_seconds(&self, _unix_secs: i64) -> i32 {
         0
     }
+    /// System locale id for display formatting (`en_US`, `uk_UA`, …):
+    /// the `LC_TIME` category (date/time names and conventions),
+    /// falling back through `LC_ALL`/`LANG` on Linux and to
+    /// `AppleLocale` on macOS. `en_US` when nothing is set.
+    fn locale_id(&self) -> String {
+        default_locale_id()
+    }
     /// Open a path or URL with the default application.
     fn open_external(&self, target: &Path) -> Result<(), String>;
     /// Open a URL string (http:, mailto:, …) via the OS handler.
@@ -128,6 +135,22 @@ pub trait Platform: Send + Sync {
     fn native_menu_supported(&self) -> bool {
         false
     }
+}
+
+/// Environment-based locale id: `LC_ALL` (the override everything)
+/// wins over `LC_TIME`, which wins over `LANG`, per POSIX category
+/// precedence. Empty/`C` values pass through for the caller to
+/// interpret; nothing set reads as `en_US`.
+pub fn default_locale_id() -> String {
+    for var in ["LC_ALL", "LC_TIME", "LANG"] {
+        if let Ok(value) = std::env::var(var) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    "en_US".to_string()
 }
 
 /// Linux desktop-environment family, for window-chrome conventions

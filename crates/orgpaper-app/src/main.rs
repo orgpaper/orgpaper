@@ -1,5 +1,6 @@
 mod buffer;
 mod crash;
+mod datefmt;
 mod decorations;
 mod editor;
 mod keymap;

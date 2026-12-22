@@ -17,7 +17,9 @@ use orgcst::{
     Task,
 };
 use orgpaper_core::config::CoreConfig;
-use orgpaper_core::date::{Date, month_short};
+use orgpaper_core::date::Date;
+
+use crate::datefmt::DateLocale;
 use orgpaper_core::model::TimestampData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -243,12 +245,14 @@ fn sz(r: orgcst::TextRange) -> (usize, usize) {
     (u32::from(r.start()) as usize, u32::from(r.end()) as usize)
 }
 
-/// Human chip label for a timestamp: `Dec 20 · today +1w -2d`.
-pub fn humanize_timestamp(ts: &TimestampData, today: Date) -> String {
+/// Human chip label for a timestamp, in the system locale's field
+/// order and month names: `Dec 20 · today +1w -2d`, uk: `20 груд. ·
+/// сьогодні …`. The raw source stamp is only shown unparsed.
+pub fn humanize_timestamp(ts: &TimestampData, today: Date, locale: DateLocale) -> String {
     let Some(d) = ts.date_parsed() else {
         return ts.date.clone();
     };
-    let mut s = format!("{} {}", month_short(d.month), d.day);
+    let mut s = locale.chip_date(d);
     // Time part, including a range end (`10:00–11:30` same-day, or
     // `10:00 – Dec 20 11:30` across days): the range end used to be
     // dropped, so a closed CLOCK range chip lost its second stamp.
@@ -262,7 +266,7 @@ pub fn humanize_timestamp(ts: &TimestampData, today: Date) -> String {
             if same_day {
                 timepart.push_str(&format!("–{et}"));
             } else if let Some(ed) = ts.end_date.as_deref().and_then(Date::parse) {
-                timepart.push_str(&format!(" – {} {}", month_short(ed.month), ed.day));
+                timepart.push_str(&format!(" – {}", locale.chip_date(ed)));
                 timepart.push_str(&format!(" {et}"));
             }
         }
@@ -294,6 +298,9 @@ pub fn humanize_timestamp(ts: &TimestampData, today: Date) -> String {
 /// recompute only the affected lines ([`rebuild_affected`]) instead
 /// of rebuilding (and reparsing) the whole buffer.
 pub struct DecoStore {
+    /// System-locale display format for timestamp chips (fixed at
+    /// build time; segment rebuilds reuse the store).
+    locale: DateLocale,
     heading_by_line: HashMap<usize, Task>,
     planning_by_line: HashMap<usize, usize>, // line start -> entry start
     table_line_start: HashMap<usize, usize>, // line start -> table start
@@ -383,7 +390,8 @@ pub fn build(
     reveal_all: bool,
 ) -> (Decorations, Document) {
     let doc = orgcst::parse_with(text, &cfg.parse_config());
-    let (dec, _store) = build_with_doc(&doc, caret, selection, today, reveal_all);
+    let (dec, _store) =
+        build_with_doc(&doc, caret, selection, today, DateLocale::EN_US, reveal_all);
     (dec, doc)
 }
 
@@ -397,6 +405,7 @@ pub fn build_with_doc(
     caret: usize,
     selection: (usize, usize),
     today: Date,
+    locale: DateLocale,
     reveal_all: bool,
 ) -> (Decorations, DecoStore) {
     let text = doc.source();
@@ -925,6 +934,7 @@ pub fn build_with_doc(
         babel_by_line.insert(sz(bc.range()).0, bc);
     }
     let store = DecoStore {
+        locale,
         heading_by_line,
         planning_by_line,
         table_line_start,
@@ -1668,7 +1678,7 @@ fn planning_segs(
                 let display = if reveal.on_element(s, e) {
                     doc.slice(ts.range()).to_string()
                 } else {
-                    format!(" {} ", humanize_timestamp(&data, today))
+                    format!(" {} ", humanize_timestamp(&data, today, store.locale))
                 };
                 specials.push(Seg {
                     src_start: s,
@@ -1794,7 +1804,7 @@ fn one_object_segs(
                 out.push(Seg {
                     src_start: s,
                     src_end: e,
-                    display: format!(" {} ", humanize_timestamp(&data, today)),
+                    display: format!(" {} ", humanize_timestamp(&data, today, store.locale)),
                     style: RunStyle::TimestampChip,
                     widget: None,
                 });
@@ -2409,7 +2419,7 @@ fn clock_specials(
                     specials.push(Seg {
                         src_start: s,
                         src_end: e,
-                        display: format!(" {} ", humanize_timestamp(&data, today)),
+                        display: format!(" {} ", humanize_timestamp(&data, today, store.locale)),
                         style: RunStyle::TimestampChip,
                         widget: None,
                     });
@@ -2731,7 +2741,7 @@ fn drawer_body_segs(
             segs.push(Seg {
                 src_start: s,
                 src_end: e,
-                display: format!(" {} ", humanize_timestamp(&data, today)),
+                display: format!(" {} ", humanize_timestamp(&data, today, store.locale)),
                 style: RunStyle::TimestampChip,
                 widget: None,
             });
@@ -2892,7 +2902,7 @@ mod tests {
         let src =
             "| Item | Total |\n|---+---|\n| a | |\n#+TBLFM: $2=$1*2\n#+TITLE: not a formula\n";
         let doc = orgcst::parse_with(src, &cfg.parse_config());
-        let (dec, store) = build_with_doc(&doc, 0, (0, 0), today, false);
+        let (dec, store) = build_with_doc(&doc, 0, (0, 0), today, DateLocale::EN_US, false);
         let line_start = src.find("#+TBLFM:").unwrap();
         // The store maps the formula line to its table; the editor
         // paints the button from this (the line text itself carries
@@ -3330,6 +3340,36 @@ mod tests {
                 .any(|s| s.src_start == gap - 1 && s.display == "::"),
             "gap seg not revealed: {:?}",
             h.segs
+        );
+    }
+
+    #[test]
+    fn timestamp_chip_follows_system_locale_order() {
+        // Under a day-first (European) system locale the chip reads
+        // `20 Dec`, not the American `Dec 20`; names stay English.
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "* Task\nSCHEDULED: <2026-12-20>\n";
+        let doc = orgcst::parse_with(src, &cfg.parse_config());
+        let uk = DateLocale::from_id("uk_UA.UTF-8");
+        let (dec, _) = build_with_doc(&doc, src.len(), (src.len(), src.len()), today, uk, false);
+        assert!(
+            disp_of(&dec.lines[1]).contains("20 Dec · today"),
+            "{:?}",
+            dec.lines[1].segs
+        );
+        let (dec, _) = build_with_doc(
+            &doc,
+            src.len(),
+            (src.len(), src.len()),
+            today,
+            DateLocale::EN_US,
+            false,
+        );
+        assert!(
+            disp_of(&dec.lines[1]).contains("Dec 20 · today"),
+            "{:?}",
+            dec.lines[1].segs
         );
     }
 }
