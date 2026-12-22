@@ -13623,8 +13623,13 @@ impl Render for WorkspaceView {
         // so no square bar pokes out of a rounded corner.
         let de = orgpaper_platform::desktop_environment();
         let maximized = window.is_maximized();
+        // A maximized or fullscreen window cannot be resized, so
+        // the resize strips below must not render either (they
+        // would show resize cursors and start drags the WM
+        // ignores).
+        let window_fixed = maximized || window.is_fullscreen();
         let corner_radius = if on_linux {
-            orgpaper_platform::window_corner_radius_px(de, maximized || window.is_fullscreen())
+            orgpaper_platform::window_corner_radius_px(de, window_fixed)
         } else {
             0.0
         };
@@ -13969,7 +13974,7 @@ impl Render for WorkspaceView {
             .child(self.minibuffer.clone())
             .child(self.render_which_key(cx))
             .child(self.render_confirm_help())
-            .children(if cfg!(target_os = "linux") {
+            .children(if cfg!(target_os = "linux") && !window_fixed {
                 use gpui::CursorStyle as CS;
                 use gpui::ResizeEdge as E;
                 vec![
