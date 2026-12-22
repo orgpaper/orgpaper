@@ -1061,12 +1061,19 @@ fn classify_line(
             drawer_body_segs(store, doc, ls, le, reveal, today),
         )
     } else if is_horizontal_rule(line_text) {
+        // Reveal the raw dashes when the caret/selection is on the
+        // line: hidden, every caret step across them (and every
+        // backspace) would paint at the left margin.
         (
             BlockClass::HorizontalRule,
             vec![Seg::plain(
                 ls,
                 le,
-                if reveal.all { line_text } else { "" },
+                if reveal.all || reveal.on_element(ls, le) {
+                    line_text
+                } else {
+                    ""
+                },
                 RunStyle::Faint,
             )],
         )
@@ -1078,7 +1085,10 @@ fn classify_line(
             vec![Seg::plain(ls, le, line_text, RunStyle::Body)],
         )
     } else if store.babel_by_line.contains_key(&ls) {
-        (BlockClass::Keyword, babel_call_segs(store, doc, ls, le))
+        (
+            BlockClass::Keyword,
+            babel_call_segs(store, doc, ls, le, reveal),
+        )
     } else if store.keyword_lines.contains(&ls) {
         // A `#+TBLFM:` line gets its Recalculate button painted at
         // the right edge of the line by the editor (keyed off
@@ -1112,7 +1122,11 @@ fn classify_line(
         )
     } else {
         let mut segs = body_segs(store, doc, ls, le, reveal, today);
-        if store.cont_by_line.contains_key(&ls) {
+        // Source mode shows the raw line (spaces included): the
+        // editor adds no continuation offset there, so trimming
+        // would drop the indent from the display while the caret
+        // column still counts it.
+        if !reveal.all && store.cont_by_line.contains_key(&ls) {
             trim_leading_space_segs(&mut segs);
         }
         (BlockClass::Body, segs)
@@ -1573,17 +1587,25 @@ fn heading_segs(
     // Tags: each tag becomes a chip. On the element itself the chip
     // shows the raw `:name:` form (chip background retained); the colon
     // gap segments stay hidden because the chip glyphs include them.
+    // The gaps reveal as plain text while the caret is anywhere in
+    // the group, so steps through them stay visible instead of
+    // collapsing onto the neighbouring chip's edge.
     if let Some(tags) = task.tags() {
         let (gs, ge) = sz(tags.range());
         if reveal.all {
             specials.push(Seg::plain(gs, ge, &text[gs - ls..ge - ls], RunStyle::Faint));
         } else {
+            let group_revealed = reveal.on_element(gs, ge);
             let mut cur = gs;
             for tag in tags.iter() {
                 let (a, b) = sz(tag.range());
                 let name = tag.name();
                 if a > cur {
-                    specials.push(Seg::hidden(cur, a));
+                    if group_revealed {
+                        specials.push(Seg::plain(cur, a, &text[cur - ls..a - ls], RunStyle::Faint));
+                    } else {
+                        specials.push(Seg::hidden(cur, a));
+                    }
                 }
                 let display = if reveal.on_element(a, b) {
                     format!(":{name}:")
@@ -1600,7 +1622,16 @@ fn heading_segs(
                 cur = b;
             }
             if ge > cur {
-                specials.push(Seg::hidden(cur, ge));
+                if group_revealed {
+                    specials.push(Seg::plain(
+                        cur,
+                        ge,
+                        &text[cur - ls..ge - ls],
+                        RunStyle::Faint,
+                    ));
+                } else {
+                    specials.push(Seg::hidden(cur, ge));
+                }
             }
         }
     }
@@ -2315,9 +2346,20 @@ fn keyword_segs(
 }
 
 /// `#+call:name(args)` element line: callee name as a chip, rest meta.
-/// Visual only — babel execution is a non-goal in v1.
-fn babel_call_segs(store: &DecoStore, doc: &Document, ls: usize, le: usize) -> Vec<Seg> {
+/// Visual only — babel execution is a non-goal in v1. Like the other
+/// chips, the name reveals raw when the caret is on the line (and in
+/// source mode), so caret steps across it paint where they land.
+fn babel_call_segs(
+    store: &DecoStore,
+    doc: &Document,
+    ls: usize,
+    le: usize,
+    reveal: RevealCtx,
+) -> Vec<Seg> {
     let text = &doc.source()[ls..le];
+    if reveal.all || reveal.on_element(ls, le) {
+        return vec![Seg::plain(ls, le, text, RunStyle::Muted)];
+    }
     let Some(bc) = store.babel_by_line.get(&ls) else {
         return vec![Seg::plain(ls, le, text, RunStyle::Muted)];
     };
@@ -2426,7 +2468,7 @@ fn greater_segs(
                 RunStyle::Body
             };
             let mut segs = body_segs_with_base(store, doc, ls, le, reveal, today, base);
-            if store.cont_by_line.contains_key(&ls) {
+            if !reveal.all && store.cont_by_line.contains_key(&ls) {
                 trim_leading_space_segs(&mut segs);
             }
             segs
@@ -2518,6 +2560,13 @@ fn body_segs_with_base(
                     CheckboxState::Checked => "[X]",
                     CheckboxState::Partial => "[-]",
                     CheckboxState::Unchecked => "[ ]",
+                };
+                // Source mode shows the box exactly as written
+                // (a lowercase `[x]` stays lowercase).
+                let label = if reveal.all {
+                    &doc.source()[cs..ce]
+                } else {
+                    label
                 };
                 specials.push(Seg {
                     src_start: cs,
@@ -3212,6 +3261,75 @@ mod tests {
                 .any(|s| s.style == RunStyle::Code && s.display == "@@html:<b>x</b>@@"),
             "{:?}",
             line.segs
+        );
+    }
+
+    #[test]
+    fn continuation_indent_shown_in_source_mode_but_trimmed_in_live() {
+        // Regression: the trimmed leading spaces of a list-item
+        // continuation were dropped in source mode too, where no
+        // continuation offset re-adds them — the line painted
+        // flush left while the caret column still counted the
+        // spaces (col 3 before the first word).
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src =
+            "- Save-conflict confirmation is answered by a\n  single keypress (revert reloads)\n";
+        let (live, _) = build(src, &cfg, 0, (0, 0), today, false);
+        assert_eq!(disp_of(&live.lines[1]), "single keypress (revert reloads)");
+        assert!(live.lines[1].cont_indent.is_some());
+        let (raw, _) = build(src, &cfg, 0, (0, 0), today, true);
+        assert_eq!(disp_of(&raw.lines[1]), "  single keypress (revert reloads)");
+        // One-space continuation (after backspacing one of the two
+        // spaces in live mode) is still the item's line.
+        let one = "- text\n text\n";
+        let (dec, _) = build(one, &cfg, 0, (0, 0), today, false);
+        assert!(dec.lines[1].cont_indent.is_some(), "{:?}", dec.lines[1]);
+        assert_eq!(disp_of(&dec.lines[1]), "text");
+    }
+
+    #[test]
+    fn horizontal_rule_and_babel_call_reveal_on_caret() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "intro\n-----\n#+call: add(1, 2)\n";
+        // Caret elsewhere: rule hidden, babel name a chip.
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        assert_eq!(disp_of(&dec.lines[1]), "");
+        assert!(
+            disp_of(&dec.lines[2]).contains(" add "),
+            "{:?}",
+            dec.lines[2].segs
+        );
+        // Caret on the rule: raw dashes show so steps are visible.
+        let on_rule = src.find("-----").unwrap() + 2;
+        let (dec, _) = build(src, &cfg, on_rule, (on_rule, on_rule), today, false);
+        assert_eq!(disp_of(&dec.lines[1]), "-----");
+        // Caret on the call line (and source mode): raw line.
+        let on_call = src.find("add").unwrap() + 1;
+        let (dec, _) = build(src, &cfg, on_call, (on_call, on_call), today, false);
+        assert_eq!(disp_of(&dec.lines[2]), "#+call: add(1, 2)");
+        let (raw, _) = build(src, &cfg, 0, (0, 0), today, true);
+        assert_eq!(disp_of(&raw.lines[2]), "#+call: add(1, 2)");
+        assert_eq!(disp_of(&raw.lines[1]), "-----");
+    }
+
+    #[test]
+    fn tag_gap_reveals_when_caret_in_tag_group() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        // Org tag groups are contiguous (`:work::play:`); the
+        // `::` between the names is the hidden gap segment.
+        let src = "* Task :work::play:\n";
+        let gap = src.find("::").unwrap() + 1;
+        let (dec, _) = build(src, &cfg, gap, (gap, gap), today, false);
+        let h = &dec.lines[0];
+        assert!(
+            h.segs
+                .iter()
+                .any(|s| s.src_start == gap - 1 && s.display == "::"),
+            "gap seg not revealed: {:?}",
+            h.segs
         );
     }
 }

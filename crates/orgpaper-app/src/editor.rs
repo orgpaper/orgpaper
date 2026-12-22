@@ -248,8 +248,8 @@ struct TextVisual {
     base_x_offset: f32,
     /// List-continuation shift component of `base_x_offset` (0 when
     /// the line is not a continuation). A caret inside the trimmed
-    /// leading whitespace paints at the left margin instead — see
-    /// `position_for_src`.
+    /// leading whitespace paints proportionally inside this shift
+    /// — see `position_for_src`.
     cont_px: f32,
 }
 
@@ -290,17 +290,91 @@ impl TextVisual {
 
     /// Visual `(row_idx, x, y_local)` for a source byte offset.
     /// Offsets inside the trimmed leading whitespace of a
-    /// continuation line (before the first painted segment) paint
-    /// at the left margin, so Home/Ctrl-A visibly reaches the
-    /// beginning of the line instead of the text column.
+    /// continuation line (before the first painted segment)
+    /// interpolate across the continuation shift: the line start
+    /// paints at the left margin (Home/Ctrl-A still visibly
+    /// reaches it), the first painted offset at the text column,
+    /// and each step in between halfway along the indent — so
+    /// Left/backspace across the hidden spaces moves the caret
+    /// (and shrinks a selection) one visible step at a time
+    /// instead of teleporting to the margin on the first step.
     fn position_for_src(&self, src: usize) -> (usize, f32, f32) {
         let disp = src_to_disp(self, src);
         let (row, x, y) = self.position_for_disp(disp);
         let first_src = self.disp_to_src.first().copied().unwrap_or(self.src_start);
         if src < first_src && self.cont_px > 0.0 {
-            return (row, (x - self.cont_px).max(0.0), y);
+            let span = first_src.saturating_sub(self.src_start) as f32;
+            let frac = if span > 0.0 {
+                (src.saturating_sub(self.src_start) as f32 / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let margin = (x - self.cont_px).max(0.0);
+            return (row, margin + frac * self.cont_px, y);
         }
         (row, x, y)
+    }
+
+    /// X on visual row `row_idx` for a source offset (see
+    /// `position_for_src`): the interpolated position inside the
+    /// trimmed continuation prefix, the disp-mapped position
+    /// everywhere else. Paint loops that overlay a source range
+    /// (selection, search, IME) go through here so a range
+    /// starting inside the trimmed whitespace highlights the
+    /// corresponding slice of the indent padding too.
+    fn x_for_src_on_row(&self, row_idx: usize, src: usize) -> f32 {
+        let Some(row) = self.rows.get(row_idx) else {
+            return self.position_for_src(src).1;
+        };
+        if row_idx == 0 && self.cont_px > 0.0 {
+            let first_src = self.disp_to_src.first().copied().unwrap_or(self.src_start);
+            if src < first_src {
+                return self.position_for_src(src).1;
+            }
+        }
+        let disp = src_to_disp(self, src);
+        let local = disp
+            .saturating_sub(row.disp_start)
+            .min(row.disp_end - row.disp_start);
+        f32::from(row.line.x_for_index(local)) + row.x_offset
+    }
+
+    /// Source byte offset for a click/vertical-motion point, the
+    /// exact inverse of `position_for_src`: points inside the
+    /// continuation indent padding land on the nearest caret step
+    /// in the trimmed whitespace (the padding is synthetic, so
+    /// the mapping is proportional to the trimmed length — the
+    /// trimmed prefix is spaces/tabs, one byte per step).
+    fn src_for_position(&self, x: f32, y_local: f32) -> usize {
+        if self.cont_px > 0.0 {
+            let first_src = self.disp_to_src.first().copied().unwrap_or(self.src_start);
+            let trimmed = first_src.saturating_sub(self.src_start);
+            if trimmed > 0 {
+                let on_first_row = if self.rows.is_empty() {
+                    true
+                } else {
+                    let row_idx = ((y_local / self.line_height).floor() as i64)
+                        .clamp(0, self.rows.len() as i64 - 1)
+                        as usize;
+                    row_idx == 0
+                };
+                if on_first_row {
+                    let text_x = self
+                        .rows
+                        .first()
+                        .map(|r| r.x_offset)
+                        .unwrap_or(self.base_x_offset);
+                    let margin = text_x - self.cont_px;
+                    if x >= margin && x < text_x {
+                        let frac = ((x - margin) / self.cont_px).clamp(0.0, 1.0);
+                        let off = (frac * trimmed as f32).round() as usize;
+                        return self.src_start + off.min(trimmed);
+                    }
+                }
+            }
+        }
+        let disp = self.disp_for_position(x, y_local);
+        self.disp_to_src[disp.min(self.disp_to_src.len().saturating_sub(1))]
     }
 
     /// Display byte index for a point in logical-line coordinates.
@@ -2777,15 +2851,6 @@ impl EditorView {
         cx.notify();
     }
 
-    fn offset_for_visual(&self, entry_idx: usize, disp: usize) -> Option<usize> {
-        let cache = self.last_layout.as_ref()?;
-        let LayoutEntry::Text(t) = cache.entries.get(entry_idx)? else {
-            return None;
-        };
-        let d = disp.min(t.disp_to_src.len().saturating_sub(1));
-        Some(t.disp_to_src[d])
-    }
-
     /// Visual `(x, y)` of the caret inside a table widget: the cell
     /// containing it (or the nearest cell boundary for pipe offsets),
     /// in content coordinates.
@@ -2928,10 +2993,7 @@ impl EditorView {
         let top = cache.y_tops.get(target_entry).copied().unwrap_or(0.0);
         let mut entered_nav: Option<TableNav> = None;
         let new_offset = match cache.entries.get(target_entry) {
-            Some(LayoutEntry::Text(t)) => {
-                let disp = t.disp_for_position(x, (target_y - top).max(0.0));
-                self.offset_for_visual(target_entry, disp).unwrap_or(caret)
-            }
+            Some(LayoutEntry::Text(t)) => t.src_for_position(x, (target_y - top).max(0.0)),
             Some(LayoutEntry::Table(tv)) => {
                 // Land in the cell nearest the goal point (entering the
                 // widget from the line above/below), preserving the
@@ -4180,41 +4242,18 @@ impl EditorView {
         self.after_text_change(cx);
     }
 
-    /// M-q: fill the current paragraph to ~72 columns (plain text
-    /// paragraphs only; headings/lists/tables/src blocks untouched).
+    /// M-q: fill the current paragraph to ~72 columns. A list item
+    /// fills as one paragraph: the bullet line keeps its exact
+    /// marker prefix and continuation lines align under the item
+    /// text. Headings/tables/src blocks stay untouched.
     pub fn fill_paragraph(&mut self, cx: &mut Context<Self>) {
-        fn fillable(line: &str) -> bool {
-            let t = line.trim_start();
-            if t.is_empty() {
-                return false;
-            }
-            if t.starts_with('*') || t.starts_with('#') || t.starts_with('|') {
-                return false;
-            }
-            if t.starts_with("- ") || t.starts_with("+ ") {
-                return false;
-            }
-            let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty()
-                && (t[digits.len()..].starts_with(". ") || t[digits.len()..].starts_with(") "))
-            {
-                return false;
-            }
-            if t.starts_with(':') || (t.len() >= 3 && t.chars().all(|c| c == '-')) {
-                return false;
-            }
-            true
-        }
         let caret = self.buffer.cursor();
         let text = self.buffer.text.clone();
-        let (mut start, mut end) = line_range_at(&text, caret);
-        if !fillable(&text[start..end]) {
-            return;
-        }
+        let (line_start, line_end) = line_range_at(&text, caret);
         // Never rewrap inside a src/example block.
         {
             let mut in_src = false;
-            for line in text[..start].lines() {
+            for line in text[..line_start].lines() {
                 let t = line.trim_start().to_lowercase();
                 if t.starts_with("#+begin_src") || t.starts_with("#+begin_example") {
                     in_src = true;
@@ -4226,6 +4265,26 @@ impl EditorView {
                 return;
             }
         }
+        // List item (bullet line or its continuation): fill the
+        // item paragraph the caret is in, if any.
+        if let Some(info) = list_item_at(&text, caret).or_else(|| list_parent_item(&text, caret)) {
+            let Some((start, end, replacement)) = list_paragraph_fill(&text, caret, &info) else {
+                return;
+            };
+            let new_caret = caret.min(start + replacement.len());
+            self.buffer
+                .replace_range(start, end, &replacement, Group::New);
+            self.buffer.collapse(new_caret);
+            self.last_was_kill = false;
+            self.yank_span = None;
+            self.mark_mode = false;
+            self.after_text_change(cx);
+            return;
+        }
+        if !fillable_line(&text[line_start..line_end]) {
+            return;
+        }
+        let (mut start, mut end) = (line_start, line_end);
         // Expand over sibling fillable lines.
         loop {
             if start == 0 {
@@ -4233,7 +4292,7 @@ impl EditorView {
             }
             let prev_end = start - 1;
             let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            if !fillable(&text[prev_start..prev_end]) {
+            if !fillable_line(&text[prev_start..prev_end]) {
                 break;
             }
             start = prev_start;
@@ -4247,7 +4306,7 @@ impl EditorView {
                 .find('\n')
                 .map(|i| next_start + i)
                 .unwrap_or(text.len());
-            if !fillable(&text[next_start..next_end]) {
+            if !fillable_line(&text[next_start..next_end]) {
                 break;
             }
             end = next_end;
@@ -4259,24 +4318,7 @@ impl EditorView {
         if words.len() < 2 {
             return;
         }
-        let width = 72usize;
-        let mut lines: Vec<String> = Vec::new();
-        let mut cur = String::from(indent);
-        for w in &words {
-            if cur.trim().is_empty() {
-                cur.push_str(w);
-            } else if cur.chars().count() + 1 + w.chars().count() > width {
-                lines.push(cur);
-                cur = format!("{indent}{w}");
-            } else {
-                cur.push(' ');
-                cur.push_str(w);
-            }
-        }
-        if !cur.trim().is_empty() {
-            lines.push(cur);
-        }
-        let replacement = lines.join("\n");
+        let replacement = fill_wrapped(&words, indent, indent, 72);
         let new_caret = caret.min(start + replacement.len());
         self.buffer
             .replace_range(start, end, &replacement, Group::New);
@@ -4724,10 +4766,9 @@ impl EditorView {
                 return match entry {
                     LayoutEntry::Text(t) => {
                         let y_in_line = cy - top;
-                        let disp = t.disp_for_position(cx_rel, y_in_line);
                         Some(crate::buffer::clamp_boundary(
                             &self.buffer.text,
-                            t.disp_to_src[disp.min(t.disp_to_src.len() - 1)],
+                            t.src_for_position(cx_rel, y_in_line),
                         ))
                     }
                     LayoutEntry::Table(tv) => {
@@ -6307,7 +6348,11 @@ impl EditorView {
         let centered = matches!(line.block, BlockClass::CenterBlock { .. }) && !self.source_mode;
         // List-item continuation: shift the whole line by the shaped
         // width of the parent item's prefix (`1. `, `- [ ] `, …) so
-        // its text aligns strictly under the item text.
+        // its text aligns strictly under the item text — scaled by
+        // this line's actual leading whitespace (see
+        // `scaled_cont_px`), so deleting a space shifts the text.
+        // Lines whose leading whitespace is painted as-is (not
+        // trimmed: src bodies etc.) get no synthetic shift on top.
         let cont_px = if self.source_mode {
             0.0
         } else if let Some((pls, pts)) = line.cont_indent {
@@ -6331,7 +6376,18 @@ impl EditorView {
                     &[run],
                     None,
                 );
-                f32::from(shaped.x_for_index(slice.len()))
+                let full_px = f32::from(shaped.x_for_index(slice.len()));
+                let first_src = disp_to_src.first().copied().unwrap_or(line.src_start);
+                if first_src <= line.src_start {
+                    0.0
+                } else {
+                    let src_line = &self.buffer.text[line.src_start..line.src_end];
+                    let trimmed_chars = src_line
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .count();
+                    scaled_cont_px(full_px, trimmed_chars, slice.chars().count())
+                }
             } else {
                 0.0
             }
@@ -6819,6 +6875,23 @@ fn cont_prefix_start(text: &str, pls: usize, pts: usize) -> usize {
     match text.get(pls..pts).and_then(|s| s.rfind('\n')) {
         Some(i) => pls + i + 1,
         None => pls,
+    }
+}
+
+/// Continuation shift for a line whose actual leading whitespace
+/// is `trimmed_chars` characters: the full item-prefix width
+/// (`full_px`, for `ref_chars` prefix characters) scaled by the
+/// fraction present. The usual case (`trimmed == ref`, what
+/// org-fill and RET produce) keeps the text strictly under the
+/// item text; deleting one leading space visibly shifts the
+/// line left by one step instead of leaving the synthetic
+/// indent unchanged. A zero reference (empty measurable prefix)
+/// falls back to the full width.
+fn scaled_cont_px(full_px: f32, trimmed_chars: usize, ref_chars: usize) -> f32 {
+    if ref_chars == 0 {
+        full_px
+    } else {
+        full_px * trimmed_chars as f32 / ref_chars as f32
     }
 }
 
@@ -7434,6 +7507,127 @@ fn word_range_after(text: &str, pos: usize) -> Option<(usize, usize)> {
     if s >= start { None } else { Some((s, start)) }
 }
 
+/// Whether a plain-text line may take part in a filled paragraph:
+/// not blank, not a heading/keyword/table/drawer line, and not a
+/// list item line of its own.
+fn fillable_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with('*') || t.starts_with('#') || t.starts_with('|') {
+        return false;
+    }
+    if t.starts_with("- ") || t.starts_with("+ ") {
+        return false;
+    }
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty()
+        && (t[digits.len()..].starts_with(". ") || t[digits.len()..].starts_with(") "))
+    {
+        return false;
+    }
+    if t.starts_with(':') || (t.len() >= 3 && t.chars().all(|c| c == '-')) {
+        return false;
+    }
+    true
+}
+
+/// Wrap `words` to `width` columns: the first line carries
+/// `first_prefix`, wrapped lines `cont_prefix` (equal for plain
+/// paragraphs; the bullet prefix vs. text-column spaces for a
+/// list item). A word longer than the width gets its own line.
+fn fill_wrapped(words: &[String], first_prefix: &str, cont_prefix: &str, width: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::from(first_prefix);
+    let mut fresh = true;
+    for w in words {
+        if fresh {
+            cur.push_str(w);
+            fresh = false;
+        } else if cur.chars().count() + 1 + w.chars().count() > width {
+            lines.push(cur);
+            cur = format!("{cont_prefix}{w}");
+        } else {
+            cur.push(' ');
+            cur.push_str(w);
+        }
+    }
+    if !words.is_empty() {
+        lines.push(cur);
+    }
+    lines.join("\n")
+}
+
+/// M-q on a list item: the filled replacement for the paragraph in
+/// `info`'s item containing `caret`, as `(start, end, replacement)`
+/// in `text` — `None` when the paragraph has fewer than two words.
+/// The paragraph is the bullet line plus the continuation lines
+/// aligned at the item text column (or at the caret line's own
+/// indent) around the caret: blank lines, headings, other items
+/// and deeper-indented (nested) lines bound it. When the caret's
+/// paragraph does not include the bullet line (a later paragraph
+/// of the item, after a blank line), every line gets the
+/// text-column indent.
+fn list_paragraph_fill(
+    text: &str,
+    caret: usize,
+    info: &ListInfo,
+) -> Option<(usize, usize, String)> {
+    let (caret_ls, caret_le) = line_range_at(text, caret);
+    let caret_line = &text[caret_ls..caret_le];
+    let caret_indent = caret_line.len() - caret_line.trim_start_matches([' ', '\t']).len();
+    let continues = |ls: usize, le: usize| -> bool {
+        let line = &text[ls..le];
+        let ind = line.len() - line.trim_start_matches([' ', '\t']).len();
+        ind > info.indent.len()
+            && (ind == info.text_col || ind == caret_indent)
+            && fillable_line(line)
+            && !is_heading_line(line)
+            && list_item_at(text, ls).is_none()
+    };
+    let mut start = caret_ls;
+    let mut first_is_bullet = caret_ls == info.line_start;
+    while start > 0 {
+        let prev_end = start - 1;
+        let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if prev_start == info.line_start {
+            start = prev_start;
+            first_is_bullet = true;
+            break;
+        }
+        if !continues(prev_start, prev_end) {
+            break;
+        }
+        start = prev_start;
+    }
+    let mut end = caret_le;
+    while end < text.len() {
+        let next_start = end + 1;
+        let next_end = text[next_start..]
+            .find('\n')
+            .map(|i| next_start + i)
+            .unwrap_or(text.len());
+        if !continues(next_start, next_end) {
+            break;
+        }
+        end = next_end;
+    }
+    let cont_prefix = " ".repeat(info.text_col);
+    let (fill_from, first_prefix) = if first_is_bullet {
+        let text_start = info.line_start + info.text_col;
+        (text_start, text[info.line_start..text_start].to_string())
+    } else {
+        (start, cont_prefix.clone())
+    };
+    let words = fill_tokens(&text[fill_from..end]);
+    if words.len() < 2 {
+        return None;
+    }
+    let replacement = fill_wrapped(&words, &first_prefix, &cont_prefix, 72);
+    Some((start, end, replacement))
+}
+
 /// Fill tokens: whitespace-separated words, except Org links
 /// (`[[...]]`, description may contain spaces) and timestamps
 /// (`<...>`, `[...]`) stay whole so fill never breaks inside them.
@@ -7449,10 +7643,10 @@ fn fill_tokens(text: &str) -> Vec<String> {
             break;
         }
         let rest = &text[i..];
-        let end = if rest.starts_with("[[") {
-            rest.find("]]").map(|j| i + j + 2).unwrap_or(text.len())
+        let special_end = if rest.starts_with("[[") {
+            Some(rest.find("]]").map(|j| i + j + 2).unwrap_or(text.len()))
         } else if rest.starts_with('<') {
-            rest.find('>').map(|j| i + j + 1).unwrap_or(text.len())
+            Some(rest.find('>').map(|j| i + j + 1).unwrap_or(text.len()))
         } else if rest.starts_with('[')
             && rest[1..]
                 .chars()
@@ -7460,12 +7654,28 @@ fn fill_tokens(text: &str) -> Vec<String> {
                 .map(|c| c.is_ascii_digit())
                 .unwrap_or(false)
         {
-            rest.find(']').map(|j| i + j + 1).unwrap_or(text.len())
+            Some(rest.find(']').map(|j| i + j + 1).unwrap_or(text.len()))
         } else {
-            match rest.find(|c: char| c.is_whitespace()) {
+            None
+        };
+        let end = match special_end {
+            Some(mut e) => {
+                // Trailing punctuation attached to the closing
+                // bracket (`[[…]],`, `<…>.`) is part of the same
+                // whitespace-delimited token: extend to the next
+                // whitespace instead of rejoining it with a space.
+                while e < text.len() {
+                    match text[e..].chars().next() {
+                        Some(c) if !c.is_whitespace() => e += c.len_utf8(),
+                        _ => break,
+                    }
+                }
+                e
+            }
+            None => match rest.find(|c: char| c.is_whitespace()) {
                 Some(j) => i + j,
                 None => text.len(),
-            }
+            },
         };
         out.push(text[i..end].to_string());
         i = end;
@@ -8700,8 +8910,14 @@ fn paint_layout(
                     ));
                 }
                 // Horizontal rule: a neat line in the faint (star) color.
-                // (In source mode the raw `-----` text is shown instead.)
-                if matches!(t.block, BlockClass::HorizontalRule) && !view.source_mode {
+                // (In source mode the raw `-----` text is shown instead,
+                // as it is whenever the caret reveals the line — then
+                // the shaped dashes replace the quad so the caret
+                // steps across visible glyphs.)
+                if matches!(t.block, BlockClass::HorizontalRule)
+                    && !view.source_mode
+                    && t.rows.is_empty()
+                {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(
@@ -8741,24 +8957,42 @@ fn paint_layout(
                 // Selection background per visual row (exact disp-range
                 // intersection — correct across soft wraps).
                 if sel_end > sel_start && t.src_end >= sel_start && t.src_start <= sel_end {
-                    let da_all = src_to_disp(t, sel_start.max(t.src_start));
-                    let db_all = src_to_disp(t, sel_end.min(t.src_end));
+                    let sel_a = sel_start.max(t.src_start);
+                    let sel_b = sel_end.min(t.src_end);
+                    let da_all = src_to_disp(t, sel_a);
+                    let db_all = src_to_disp(t, sel_b);
+                    // A selection starting inside the trimmed
+                    // continuation whitespace highlights its slice
+                    // of the indent padding on the first row, even
+                    // though it has no display range there.
+                    let first_src = t.disp_to_src.first().copied().unwrap_or(t.src_start);
+                    let in_trim = t.cont_px > 0.0 && sel_a < first_src;
                     let mut sel_color = theme.accent;
                     sel_color.a = 0.45;
                     for (wi, row) in t.rows.iter().enumerate() {
                         let a = da_all.max(row.disp_start);
                         let b = db_all.min(row.disp_end);
-                        if b > a {
-                            let x0 = f32::from(row.line.x_for_index(a - row.disp_start));
-                            let x1 = f32::from(row.line.x_for_index(b - row.disp_start));
-                            let q = Bounds::new(
-                                point(
-                                    entry_origin.x + px(x0 + row.x_offset),
-                                    entry_origin.y + px(wi as f32 * t.line_height),
-                                ),
-                                size(px((x1 - x0).max(0.0)), px(t.line_height)),
-                            );
-                            window.paint_quad(fill(q, sel_color));
+                        if b > a || (wi == 0 && in_trim) {
+                            let (x0, x1) = if wi == 0 && t.cont_px > 0.0 {
+                                (t.x_for_src_on_row(wi, sel_a), t.x_for_src_on_row(wi, sel_b))
+                            } else {
+                                (
+                                    f32::from(row.line.x_for_index(a - row.disp_start))
+                                        + row.x_offset,
+                                    f32::from(row.line.x_for_index(b - row.disp_start))
+                                        + row.x_offset,
+                                )
+                            };
+                            if x1 > x0 {
+                                let q = Bounds::new(
+                                    point(
+                                        entry_origin.x + px(x0),
+                                        entry_origin.y + px(wi as f32 * t.line_height),
+                                    ),
+                                    size(px(x1 - x0), px(t.line_height)),
+                                );
+                                window.paint_quad(fill(q, sel_color));
+                            }
                         }
                     }
                 }
@@ -8793,22 +9027,34 @@ fn paint_layout(
                             }
                             let da = src_to_disp(t, ms);
                             let db = src_to_disp(t, me);
+                            let first_src = t.disp_to_src.first().copied().unwrap_or(t.src_start);
+                            let in_trim = t.cont_px > 0.0 && ms < first_src;
                             for (wi, row) in t.rows.iter().enumerate() {
                                 let a = da.max(row.disp_start);
                                 let b = db.min(row.disp_end);
-                                if b > a {
-                                    let x0 = f32::from(row.line.x_for_index(a - row.disp_start));
-                                    let x1 = f32::from(row.line.x_for_index(b - row.disp_start));
-                                    window.paint_quad(fill(
-                                        Bounds::new(
-                                            point(
-                                                entry_origin.x + px(x0 + row.x_offset),
-                                                entry_origin.y + px(wi as f32 * t.line_height),
+                                if b > a || (wi == 0 && in_trim) {
+                                    let (x0, x1) = if wi == 0 && t.cont_px > 0.0 {
+                                        (t.x_for_src_on_row(wi, ms), t.x_for_src_on_row(wi, me))
+                                    } else {
+                                        (
+                                            f32::from(row.line.x_for_index(a - row.disp_start))
+                                                + row.x_offset,
+                                            f32::from(row.line.x_for_index(b - row.disp_start))
+                                                + row.x_offset,
+                                        )
+                                    };
+                                    if x1 > x0 {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(
+                                                    entry_origin.x + px(x0),
+                                                    entry_origin.y + px(wi as f32 * t.line_height),
+                                                ),
+                                                size(px(x1 - x0), px(t.line_height)),
                                             ),
-                                            size(px((x1 - x0).max(0.0)), px(t.line_height)),
-                                        ),
-                                        color,
-                                    ));
+                                            color,
+                                        ));
+                                    }
                                 }
                             }
                             if from > hay.len() {
@@ -8944,29 +9190,45 @@ fn paint_layout(
                     caret_rect = Some((quad, caret_color));
                 }
                 // IME marked range underline (per visual row).
-                if let Some((ms, me)) = view.marked_range {
-                    if me > t.src_start && ms < t.src_end {
-                        let da = src_to_disp(t, ms.max(t.src_start));
-                        let db = src_to_disp(t, me.min(t.src_end));
+                if let Some((ms0, me0)) = view.marked_range {
+                    if me0 > t.src_start && ms0 < t.src_end {
+                        let ms = ms0.max(t.src_start);
+                        let me = me0.min(t.src_end);
+                        let da = src_to_disp(t, ms);
+                        let db = src_to_disp(t, me);
+                        let first_src = t.disp_to_src.first().copied().unwrap_or(t.src_start);
+                        let in_trim = t.cont_px > 0.0 && ms < first_src;
                         for (wi, row) in t.rows.iter().enumerate() {
                             let a = da.max(row.disp_start);
                             let b = db.min(row.disp_end);
-                            if b > a {
-                                let x0 = f32::from(row.line.x_for_index(a - row.disp_start));
-                                let x1 = f32::from(row.line.x_for_index(b - row.disp_start));
-                                window.paint_underline(
-                                    point(
-                                        entry_origin.x + px(x0 + row.x_offset),
-                                        entry_origin.y
-                                            + px(wi as f32 * t.line_height + t.line_height - 2.0),
-                                    ),
-                                    px((x1 - x0).max(0.0)),
-                                    &UnderlineStyle {
-                                        color: Some(theme.ink),
-                                        thickness: px(1.0),
-                                        wavy: false,
-                                    },
-                                );
+                            if b > a || (wi == 0 && in_trim) {
+                                let (x0, x1) = if wi == 0 && t.cont_px > 0.0 {
+                                    (t.x_for_src_on_row(wi, ms), t.x_for_src_on_row(wi, me))
+                                } else {
+                                    (
+                                        f32::from(row.line.x_for_index(a - row.disp_start))
+                                            + row.x_offset,
+                                        f32::from(row.line.x_for_index(b - row.disp_start))
+                                            + row.x_offset,
+                                    )
+                                };
+                                if x1 > x0 {
+                                    window.paint_underline(
+                                        point(
+                                            entry_origin.x + px(x0),
+                                            entry_origin.y
+                                                + px(
+                                                    wi as f32 * t.line_height + t.line_height - 2.0
+                                                ),
+                                        ),
+                                        px(x1 - x0),
+                                        &UnderlineStyle {
+                                            color: Some(theme.ink),
+                                            thickness: px(1.0),
+                                            wavy: false,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -9995,9 +10257,8 @@ impl EditorView {
                     if end < t.src_start || start > t.src_end {
                         continue;
                     }
-                    let db = src_to_disp(t, end.min(t.src_end));
                     let (ra, xa, ya) = t.position_for_src(start.max(t.src_start));
-                    let (rb, xb, _) = t.position_for_disp(db);
+                    let (rb, xb, _) = t.position_for_src(end.min(t.src_end));
                     let _ = (ra, rb);
                     return Some(Bounds::new(
                         point(px(cache.content_x + xa), px(top + ya)),
@@ -10542,5 +10803,138 @@ mod tests {
         // Caret in the whitespace gap belongs to the line above it.
         assert_eq!(visual_line_index(&ranges, 10), 0);
         assert_eq!(visual_line_index(&ranges, 16), 1);
+    }
+
+    #[test]
+    fn cont_trim_caret_interpolates_across_indent() {
+        // Regression: caret steps inside the trimmed leading
+        // whitespace of a continuation line all painted at the
+        // left margin, so one Left press teleported the caret to
+        // the visual line start (and backspace deleted invisible
+        // steps). Steps now interpolate across the synthetic
+        // continuation shift, and clicks invert the same mapping.
+        let t = TextVisual {
+            line_idx: 0,
+            rows: Vec::new(),
+            line_height: 20.0,
+            // Spaces-only continuation "  " at 100..102: no painted
+            // segments, first painted src is the line end.
+            disp_to_src: Rc::new(vec![102]),
+            breakpoints: Rc::new(Vec::new()),
+            src_start: 100,
+            src_end: 102,
+            height: 20.0,
+            block: BlockClass::Body,
+            caret_style: None,
+            base_x_offset: 16.0,
+            cont_px: 16.0,
+        };
+        assert_eq!(t.position_for_src(100).1, 0.0);
+        assert_eq!(t.position_for_src(101).1, 8.0);
+        assert_eq!(t.position_for_src(102).1, 16.0);
+        assert_eq!(t.src_for_position(0.0, 0.0), 100);
+        assert_eq!(t.src_for_position(8.0, 0.0), 101);
+        assert_eq!(t.src_for_position(15.0, 0.0), 102);
+        assert_eq!(t.src_for_position(16.0, 0.0), 102);
+    }
+
+    #[test]
+    fn cont_px_scales_with_actual_leading_whitespace() {
+        // Regression: the continuation shift was always the full
+        // bullet width, so backspacing a leading space on a
+        // continuation line ("  text" -> " text") left the text
+        // visibly unmoved. The shift now scales with the line's
+        // real indent: full alignment at the usual indent (what
+        // RET/org-fill produce), one step left per deleted space.
+        assert_eq!(scaled_cont_px(10.0, 2, 2), 10.0);
+        assert_eq!(scaled_cont_px(10.0, 1, 2), 5.0);
+        assert_eq!(scaled_cont_px(10.0, 0, 2), 0.0);
+        assert_eq!(scaled_cont_px(10.0, 3, 2), 15.0);
+        assert_eq!(scaled_cont_px(10.0, 2, 0), 10.0);
+    }
+
+    fn filled_list(t: &str, caret: usize) -> (usize, usize, String) {
+        let info = list_item_at(t, caret)
+            .or_else(|| list_parent_item(t, caret))
+            .expect("list info");
+        list_paragraph_fill(t, caret, &info).expect("list fill")
+    }
+
+    #[test]
+    fn fill_list_item_from_bullet_and_continuation() {
+        let t = "- Fringe fold indicators are thin chevrons placed before line\n  numbers (or directly before text without them); =org-shifttab= was\n  removed again until it is designed properly.\n";
+        for caret in [t.find("Fringe").unwrap(), t.find("numbers").unwrap()] {
+            let (start, end, repl) = filled_list(t, caret);
+            assert_eq!(start, 0);
+            assert_eq!(end, t.len() - 1, "trailing newline excluded");
+            let lines: Vec<&str> = repl.lines().collect();
+            assert!(lines[0].starts_with("- Fringe"), "{repl}");
+            for l in &lines[1..] {
+                assert!(l.starts_with("  "), "continuation aligned: {l:?}");
+                assert!(!l.starts_with("- "), "no stray bullet: {l:?}");
+            }
+            assert!(lines.iter().all(|l| l.chars().count() <= 72), "{repl}");
+            // No word lost or invented (past the bullet token).
+            let want: Vec<String> = fill_tokens(&t[2..end]);
+            let got: Vec<String> = fill_tokens(&repl)[1..].to_vec();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn fill_list_item_keeps_ordered_checkbox_prefix() {
+        let t = "1. [ ] alpha beta gamma delta epsilon zeta eta theta iota kappa lambda\n       mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega end\n";
+        let (start, _end, repl) = filled_list(t, t.find("mu").unwrap());
+        assert_eq!(start, 0);
+        let lines: Vec<&str> = repl.lines().collect();
+        assert!(lines[0].starts_with("1. [ ] alpha"), "{repl}");
+        for l in &lines[1..] {
+            assert!(l.starts_with("       "), "aligned at text col 7: {l:?}");
+        }
+        assert!(lines.iter().all(|l| l.chars().count() <= 72), "{repl}");
+    }
+
+    #[test]
+    fn fill_list_item_stops_at_next_item_and_nested_item() {
+        let t = "- alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\n  nu xi omicron pi rho sigma tau upsilon phi chi psi omega final words\n- second item with several words to fill around the whole wide line ok\n";
+        let (_s, end, repl) = filled_list(t, t.find("alpha").unwrap());
+        assert!(!repl.contains("second"), "{repl}");
+        assert_eq!(
+            &t[end..],
+            "\n- second item with several words to fill around the whole wide line ok\n"
+        );
+
+        let t2 = "- outer alpha beta gamma delta epsilon zeta eta theta iota kappa lambda\n  - nested item text with enough words to wrap onto another line here ok\n    more nested continuation words follow after the nested bullet line\n";
+        let (_s, end2, repl2) = filled_list(t2, t2.find("outer").unwrap());
+        assert!(!repl2.contains("nested"), "{repl2}");
+        assert!(t2[end2..].starts_with("\n  - nested"), "{:?}", &t2[end2..]);
+    }
+
+    #[test]
+    fn fill_list_later_paragraph_after_blank_line() {
+        let t = "- item first paragraph words stay together here\n\n  second paragraph of the same item with enough words to wrap around\n";
+        let caret = t.find("second").unwrap();
+        let (start, _e, repl) = filled_list(t, caret);
+        assert_eq!(start, t.find("  second").unwrap());
+        assert!(repl.lines().all(|l| l.starts_with("  ")), "{repl}");
+        assert!(!repl.contains("first"), "{repl}");
+    }
+
+    #[test]
+    fn fill_tokens_keep_trailing_punctuation_attached() {
+        // Regression: the comma after a link/timestamp became its
+        // own token and fill rejoined it with a leading space
+        // (`]] ,`).
+        let toks = fill_tokens("see [[https://x.org][Keep a Changelog]], and <2026-01-01>, done");
+        assert_eq!(
+            toks,
+            vec![
+                "see",
+                "[[https://x.org][Keep a Changelog]],",
+                "and",
+                "<2026-01-01>,",
+                "done"
+            ]
+        );
     }
 }
