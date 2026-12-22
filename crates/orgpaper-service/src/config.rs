@@ -867,6 +867,7 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
          * Keybindings\n\n\
          The keymap profile determines the keyboard shortcuts. =emacs= (the default) uses Emacs-style keys. =system= uses the platform convention: Cmd on macOS, Ctrl elsewhere. See the repository's =docs/keybindings.org= for the full table of both profiles.\n\n\
          =sidebar_key= toggles the Files sidebar. =inspector_key= toggles the inspector. =agenda_key= toggles the agenda panel. None of them has a keybinding unless you set one here explicitly. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=).\n\n\
+         Save the file to apply changes. In Emacs mode, press =C-x C-s= (=Ctrl-X=, then =Ctrl-S=). Subsequent shortcuts use the selected keymap profile.\n\n\
          #+begin_src toml\n",
     );
     out.push_str(&format!(
@@ -969,14 +970,19 @@ pub fn save_init_org(loc: &Locations, cfg: &AppConfig) -> Result<(), String> {
 /// First-run welcome document, written next to `init.org` when
 /// `init.org` is first created, pinned (in `pinned.txt`), and opened
 /// as the startup buffer so a new user lands on a guided tour.
-pub const WELCOME_ORG: &str = r#"#+title: Welcome to Org Paper
+pub fn welcome_org() -> String {
+    format!(
+        r#"#+title: Welcome to Org Paper
 #+subtitle: A place for your notes, tasks and ideas.
+#+version: {}
 
 * Welcome
 
 Org Paper is an editor for plain Org files. It brings together writing, task management and an agenda in one place.
 
 Your documents are ordinary text files stored on disk. You can open them in Emacs, another editor, or work with them directly in Org Paper.
+
+If you're not familiar with Emacs shortcuts, you can switch to the =system= keymap profile in Settings.
 
 ** Settings
 
@@ -1091,7 +1097,10 @@ The Org Mode website has a manual covering its syntax, timestamps, links, tables
 - [[https://orgmode.org/][Org Mode]]
 - [[https://orgmode.org/manual/][Org Mode manual]]
 - [[https://orgmode.org/worg/][Worg]]
-"#;
+"#,
+        env!("CARGO_PKG_VERSION")
+    )
+}
 
 /// First-run companion to a freshly generated `init.org`: write
 /// `welcome.org` next to it (never overwriting an existing file)
@@ -1101,7 +1110,7 @@ The Org Mode website has a manual covering its syntax, timestamps, links, tables
 pub fn ensure_first_run_files(loc: &Locations, cfg: &AppConfig) -> Result<PathBuf, String> {
     loc.ensure_dirs()?;
     if !loc.welcome_file.exists() {
-        std::fs::write(&loc.welcome_file, WELCOME_ORG)
+        std::fs::write(&loc.welcome_file, welcome_org())
             .map_err(|e| format!("cannot write {}: {e}", loc.welcome_file.display()))?;
     }
     set_pin(loc, &cfg.pinned_docs, &loc.welcome_file.clone(), true)?;
@@ -1274,6 +1283,12 @@ mod tests {
         assert!(rendered.contains("# sidebar_key"), "{rendered}");
         assert!(rendered.contains("# inspector_key"), "{rendered}");
         assert!(rendered.contains("# agenda_key"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "Save the file to apply changes. In Emacs mode, press =C-x C-s= (=Ctrl-X=, then =Ctrl-S=). Subsequent shortcuts use the selected keymap profile."
+            ),
+            "{rendered}"
+        );
         let merged = merge_org_toml_blocks(&rendered);
         let reparsed: AppConfig = toml::from_str(&merged).unwrap();
         assert_eq!(reparsed.sidebar_key, None);
@@ -1372,6 +1387,16 @@ mod tests {
         assert!(welcome.exists());
         let text = std::fs::read_to_string(&welcome).unwrap();
         assert!(text.contains("#+title: Welcome to Org Paper"), "{text}");
+        assert!(
+            text.contains(&format!("#+version: {}", env!("CARGO_PKG_VERSION"))),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "If you're not familiar with Emacs shortcuts, you can switch to the =system= keymap profile in Settings."
+            ),
+            "{text}"
+        );
         // Pinned via pinned.txt (init.org itself untouched).
         let effective = effective_pinned_docs(&loc, &cfg.pinned_docs);
         assert_eq!(effective, vec![welcome.clone()]);

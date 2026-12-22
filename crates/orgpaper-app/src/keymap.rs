@@ -221,6 +221,7 @@ pub fn canonical_key(key: &str, shift: bool) -> (String, bool) {
         ("=", "+"),
         ("[", "{"),
         ("]", "}"),
+        ("\\", "|"),
         (";", ":"),
         ("'", "\""),
         (",", "<"),
@@ -647,7 +648,8 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         // C-_ is Ctrl+Shift+- (canonical key "_" with shift).
         (vec![C::ctrl_shift("_")], Cmd::Undo),
         (vec![C::ctrl_alt_shift("_")], Cmd::Redo),
-        (vec![C::ctrl("?")], Cmd::Redo),
+        // C-? is Ctrl+Shift+/ (canonical key "?" with shift).
+        (vec![C::ctrl_shift("?")], Cmd::Redo),
         (vec![C::ctrl("g")], Cmd::Abort),
         // Emacs: C-x <right>/<left> cycle buffers (bound with the
         // window commands below).
@@ -756,9 +758,9 @@ pub fn system_bindings(profile: KeymapProfile) -> Vec<(Vec<Chord>, Cmd)> {
         (vec![p_alt("right")], Cmd::OtherWindow),
         (vec![p_alt("left")], Cmd::PrevWindow),
         (vec![p("\\")], Cmd::SplitWindowRight),
-        // Shift+backslash arrives as "|" on most layouts and as
-        // "\"+shift on others; bind both spellings.
-        (vec![p_shift("\\")], Cmd::SplitWindowBelow),
+        // Canonical form only: canonical_key collapses every report
+        // of Shift+Backslash (`|` with shift dropped on Linux,
+        // `\`+shift elsewhere) to `|` with shift.
         (vec![p_shift("|")], Cmd::SplitWindowBelow),
     ];
     if !mac {
@@ -1048,6 +1050,11 @@ mod tests {
             KeyOutcome::Command(Cmd::OpenDirectory)
         );
         assert_eq!(cmd_info(Cmd::OpenDirectory).0, "dired");
+        // C-? (Ctrl+Shift+/) redoes, in canonical shifted form.
+        assert_eq!(
+            km.feed(Chord::ctrl_shift("?")),
+            KeyOutcome::Command(Cmd::Redo)
+        );
         assert_eq!(
             km.feed(Chord::alt("x")),
             KeyOutcome::Command(Cmd::CommandPalette)
@@ -1139,6 +1146,12 @@ mod tests {
         assert_eq!(canonical_key("=", true), ("+".to_string(), true));
         assert_eq!(canonical_key("-", false), ("-".to_string(), false));
         assert_eq!(canonical_key("6", true), ("^".to_string(), true));
+        // Shift+Backslash is the same pair on every report: `|` with
+        // shift dropped (GPUI/Linux) and `\` with shift all mean the
+        // shifted symbol; bare `\` stays unshifted.
+        assert_eq!(canonical_key("\\", true), ("|".to_string(), true));
+        assert_eq!(canonical_key("|", false), ("|".to_string(), true));
+        assert_eq!(canonical_key("\\", false), ("\\".to_string(), false));
         // Display forms.
         assert_eq!(chord_display(&Chord::ctrl_shift("_")), "C-_");
         assert_eq!(
@@ -1378,6 +1391,84 @@ mod tests {
         assert_eq!(primary.len(), 1);
         assert!(primary[0].cmd || primary[0].ctrl);
         assert_eq!(primary[0].key, "q");
+    }
+
+    #[test]
+    fn system_split_window_backslash_chords() {
+        use gpui::{Keystroke, Modifiers};
+        // GPUI on Linux drops shift for single-char symbol keys, so
+        // Ctrl+Shift+Backslash arrives as `|` with no shift flag.
+        let linux_shifted = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            key: "|".to_string(),
+            key_char: Some("|".to_string()),
+        };
+        assert_eq!(
+            normalize_for(&linux_shifted, KeymapProfile::SystemOther),
+            Some(Chord::ctrl_shift("|"))
+        );
+        // Other reports keep shift and name the unshifted key.
+        let shifted_backslash = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "\\".to_string(),
+            key_char: Some("|".to_string()),
+        };
+        assert_eq!(
+            normalize_for(&shifted_backslash, KeymapProfile::SystemOther),
+            Some(Chord::ctrl_shift("|"))
+        );
+        let mac_shifted = Keystroke {
+            modifiers: Modifiers {
+                platform: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "\\".to_string(),
+            key_char: Some("|".to_string()),
+        };
+        assert_eq!(
+            normalize_for(&mac_shifted, KeymapProfile::SystemMac),
+            Some(Chord::cmd_shift("|"))
+        );
+        // Bare Ctrl+Backslash stays unshifted (split right).
+        let plain_backslash = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            key: "\\".to_string(),
+            key_char: Some("\\".to_string()),
+        };
+        assert_eq!(
+            normalize_for(&plain_backslash, KeymapProfile::SystemOther),
+            Some(Chord::ctrl("\\"))
+        );
+        // The normalized chords drive split-below / split-right.
+        let mut other = Keymap::new_for_profile(KeymapProfile::SystemOther, None, None, None);
+        assert_eq!(
+            other.feed(Chord::ctrl_shift("|")),
+            KeyOutcome::Command(Cmd::SplitWindowBelow)
+        );
+        assert_eq!(
+            other.feed(Chord::ctrl("\\")),
+            KeyOutcome::Command(Cmd::SplitWindowRight)
+        );
+        let mut mac = Keymap::new_for_profile(KeymapProfile::SystemMac, None, None, None);
+        assert_eq!(
+            mac.feed(Chord::cmd_shift("|")),
+            KeyOutcome::Command(Cmd::SplitWindowBelow)
+        );
+        assert_eq!(
+            mac.feed(Chord::cmd("\\")),
+            KeyOutcome::Command(Cmd::SplitWindowRight)
+        );
     }
 
     #[test]

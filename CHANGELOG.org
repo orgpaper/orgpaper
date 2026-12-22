@@ -9,7 +9,9 @@ All notable changes to this project are documented in this file. The format foll
 
 The file is written in Org syntax, like the rest of the project documentation (=README.org=, =DEFERRED.org=). Each release is a second-level heading of the form =** [[compare:v<x.y.z>...v<x.y.z>][<x.y.z>]] -- date=, with the version wrapped in a =compare:= link, and =Added=, =Changed= and =Fixed= subsections. Newest releases come first; unreleased changes sit under the =Unreleased= heading.
 
-** [[compare:v0.7.0...HEAD][Unreleased]]
+** [[compare:v0.8.0...HEAD][Unreleased]]
+
+** [[compare:v0.7.0...v0.8.0][0.8.0]] -- 2026-12-22
 
 *** Added
 
@@ -18,6 +20,14 @@ The file is written in Org syntax, like the rest of the project documentation (=
 *** Changed
 
 - Personal spell dictionaries are per-language word sets in =config_dir/enchant/<Lang>.dic= and =config_dir/orgpaper/spell/<Lang>.dic=. The shared =user-dictionary.txt= overlay is removed. The file stays on disk. Words stored only there are no longer recognized. Move them into a per-language file to keep them.
+- The generated =init.org= Keybindings section now says to save with =C-x C-s= and notes that subsequent shortcuts use the selected keymap profile. The first-run =welcome.org= carries =#+version:= with the app version, like =init.org=, and its Welcome section points users who do not know Emacs shortcuts to the =system= keymap profile in Settings.
+
+*** Fixed
+
+- =C-k= (kill-line) inside a table no longer crashes the app. It killed to the end of the line, deleting the closing pipe and merging the next row into the cell, and painting then handed GPUI a line containing a newline. Kill-line in a table cell now stops at the end of the cell content. Table painting also replaces newlines in cell text with spaces before shaping, so a malformed row cannot crash the app.
+- Table columns no longer right-align because of keybinding text such as =C-x <right>=. The alignment-cookie parser accepted a leading =r=/=l=/=c= and ignored the rest, so =<right>= forced right alignment (and =<left>= left) on its column. A cookie is now only an optional alignment letter followed by digits.
+- The editor context menu's submenu rows (=Insert ›=, =Spelling ›=) no longer paint in the default text color. The rows set no text color, which is near-black on the Graphite background; they now use the theme ink color like every other row.
+- =split-window-below= now works in the =system= profile (=Cmd+Shift+Backslash= on macOS, =Ctrl+Shift+Backslash= elsewhere). GPUI on Linux drops Shift for single-character symbol keys, so the chord arrives as =|= with no shift flag. The shifted-symbol table in =canonical_key= had no backslash/bar pair, so the normalized chord matched no binding. Backslash plus Shift now canonicalizes to =|= with shift, as the other shifted symbols do. The =C-?= redo binding is written in canonical form too.
 
 ** [[compare:v0.6.0...v0.7.0][0.7.0]] -- 2026-12-22
 

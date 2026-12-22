@@ -726,6 +726,7 @@ impl Render for ContextPopupView {
             .border_1()
             .border_color(t.border)
             .rounded_md()
+            .text_color(t.ink)
             .p(px(space(1.0)))
             .id("context-popup")
             .track_focus(&self.focus_handle)
@@ -931,6 +932,7 @@ impl Render for ContextPopupView {
                                         .py(px(space(1.5)))
                                         .rounded_sm()
                                         .text_size(px(13.0))
+                                        .text_color(t.ink)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(t.selection))
                                         .on_mouse_down(
@@ -12747,6 +12749,7 @@ impl WorkspaceView {
                 .py(px(space(1.0)))
                 .rounded_sm()
                 .text_size(px(13.0))
+                .text_color(t.ink)
                 .cursor_pointer()
                 .hover(|s| s.bg(t.selection))
                 .on_mouse_down(
@@ -12887,6 +12890,7 @@ impl WorkspaceView {
                             .py(px(space(1.0)))
                             .rounded_sm()
                             .text_size(px(13.0))
+                            .text_color(t.ink)
                             .cursor_pointer()
                             .hover(|s| s.bg(t.selection))
                             .on_mouse_down(

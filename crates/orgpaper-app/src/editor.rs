@@ -595,7 +595,21 @@ fn parse_cookie_segment(seg: &str) -> ColCookie {
             _ => {}
         }
     }
-    let digits: String = chars.take_while(|c| c.is_ascii_digit()).collect();
+    let mut digits = String::new();
+    while let Some(&c) = chars.peek() {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        digits.push(c);
+        chars.next();
+    }
+    // A cookie is an optional alignment letter followed by digits
+    // only. Anything else (`<right>`, `<left>`, `<r10x>`) is plain
+    // text, not a cookie: `=C-x <right>=` in a keybinding table must
+    // not right-align its column.
+    if chars.peek().is_some() {
+        return ColCookie::default();
+    }
     if !digits.is_empty() {
         out.width = digits.parse().ok();
     }
@@ -790,6 +804,17 @@ struct CellSeg {
     src_start: usize,
 }
 
+/// Cell text made safe for GPUI's `shape_line`, which panics on
+/// newlines. A malformed table (a row whose closing pipe was
+/// killed, a yanked multi-line string) can put a newline inside a
+/// cell's source range; replacing '\n'/'\r' with a space keeps the
+/// byte length, so source-to-display offset mapping still holds.
+fn shape_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect()
+}
+
 /// Visible styled segments of one cell plus its cookie tokens
 /// (painted faint separately, as before). Falls back to a single
 /// plain segment when the grid text cannot be mapped back to the
@@ -801,6 +826,8 @@ fn cell_styled_segments(
     markups: &[MarkupSpan],
     links: &[LinkSpan],
 ) -> (Vec<CellSeg>, Vec<String>) {
+    let cell_text_owned = shape_safe(cell_text);
+    let cell_text = cell_text_owned.as_str();
     let plain = |src_start: usize| {
         (
             vec![CellSeg {
@@ -1151,6 +1178,26 @@ fn toggle_heading_in_line(line: &str, caret_off: usize) -> (String, usize) {
         (rest, off)
     } else {
         (format!("* {line}"), caret_off + 2)
+    }
+}
+
+/// Pure core of `kill_line`: the range C-k kills at `caret`.
+/// `cell_end` is the content end of the table cell at the caret,
+/// when inside one; the kill then stops there (nothing at the cell
+/// end). Outside a cell it kills to the end of the line, or the
+/// newline itself at line end.
+fn kill_line_range(text: &str, caret: usize, cell_end: Option<usize>) -> Option<(usize, usize)> {
+    if let Some(end) = cell_end {
+        return (caret < end).then_some((caret, end));
+    }
+    let rest = text.get(caret..)?;
+    let line_end = rest.find('\n').map(|i| caret + i).unwrap_or(text.len());
+    if caret < line_end {
+        Some((caret, line_end))
+    } else if line_end < text.len() {
+        Some((caret, line_end + 1))
+    } else {
+        None
     }
 }
 
@@ -4205,16 +4252,15 @@ impl EditorView {
     }
 
     /// C-k: kill to end of line (or the newline itself at line end).
+    /// Inside a table cell it kills only to the end of the cell
+    /// content, never past the closing pipe or the newline into the
+    /// next row (which merged two rows into one malformed line and
+    /// crashed `paint_table`).
     pub fn kill_line(&mut self, cx: &mut Context<Self>) {
         let caret = self.buffer.cursor();
-        let line_end = self.buffer.text[caret..]
-            .find('\n')
-            .map(|i| caret + i)
-            .unwrap_or(self.buffer.text.len());
-        if caret < line_end {
-            self.kill_range(caret, line_end, cx);
-        } else if line_end < self.buffer.text.len() {
-            self.kill_range(caret, line_end + 1, cx);
+        let cell_end = self.table_cell_at_caret().map(|(_, _, _, (_, end))| end);
+        if let Some((start, end)) = kill_line_range(&self.buffer.text, caret, cell_end) {
+            self.kill_range(start, end, cx);
         }
     }
 
@@ -4998,7 +5044,7 @@ impl EditorView {
                                             if ds > de {
                                                 ds = de;
                                             }
-                                            let raw_owned = text[ds..de].to_string();
+                                            let raw_owned = shape_safe(&text[ds..de]);
                                             let cap = tv.col_cap_chars(col);
                                             let local_x = (cx_rel - tv.col_x[col] - 8.0).max(0.0);
                                             if UnicodeWidthStr::width(raw_owned.as_str()) > cap {
@@ -9680,13 +9726,13 @@ fn paint_table(
             // Inactive cells show the full text; cookie tokens are
             // painted faint (visible but unobtrusive). The active
             // cell shows raw text in ink (editing).
-            let display_text: String = if is_active {
+            let display_text: String = shape_safe(&if is_active {
                 raw_range
                     .map(|(rs, re)| view.buffer.text[rs..re].to_string())
                     .unwrap_or_else(|| cell.clone())
             } else {
                 cell.clone()
-            };
+            });
             let fnt = font(crate::theme::DOC_FONT, gpui::FontWeight::NORMAL);
             let runs: Vec<TextRun> = if is_active {
                 vec![TextRun {
@@ -9731,7 +9777,7 @@ fn paint_table(
                         let ranges = wrap_cell_ranges(raw, nw);
                         let (sa, sb) = view.buffer.selection_range();
                         for (li, (ls, le)) in ranges.iter().enumerate() {
-                            let seg_text = &raw[*ls..*le];
+                            let seg_text = shape_safe(&raw[*ls..*le]);
                             let srun = TextRun {
                                 len: seg_text.len(),
                                 font: fnt.clone(),
@@ -9741,7 +9787,7 @@ fn paint_table(
                                 strikethrough: None,
                             };
                             let seg_line = window.text_system().shape_line(
-                                SharedString::from(seg_text.to_string()),
+                                SharedString::from(seg_text),
                                 px(14.5),
                                 &[srun],
                                 None,
@@ -9857,7 +9903,7 @@ fn paint_table(
                         );
                         if UnicodeWidthStr::width(visible.as_str()) > cap {
                             let wrapped = wrap_cell_text(&visible, cap);
-                            let last = wrapped.last().cloned().unwrap_or_default();
+                            let last = shape_safe(&wrapped.last().cloned().unwrap_or_default());
                             let lrun = TextRun {
                                 len: last.len(),
                                 font: fnt.clone(),
@@ -10450,7 +10496,7 @@ impl EditorView {
                                     if start > *re || end < *rs {
                                         continue;
                                     }
-                                    let raw = &self.buffer.text[*rs..*re];
+                                    let raw = shape_safe(&self.buffer.text[*rs..*re]);
                                     let run = TextRun {
                                         len: raw.len(),
                                         font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
@@ -10527,6 +10573,62 @@ mod tests {
         // Round trip.
         let (l, c) = toggle_heading_in_line("Task one", 8);
         assert_eq!(toggle_heading_in_line(&l, c), ("Task one".into(), 8));
+    }
+
+    #[test]
+    fn cookie_segment_requires_letter_and_digits_only() {
+        // Real cookies.
+        assert_eq!(parse_cookie_segment("<r>").align, Some(ColAlign::Right));
+        assert_eq!(parse_cookie_segment("<l>").align, Some(ColAlign::Left));
+        assert_eq!(parse_cookie_segment("<c>").align, Some(ColAlign::Center));
+        assert_eq!(parse_cookie_segment("<15>").width, Some(15));
+        let c = parse_cookie_segment("<r10>");
+        assert_eq!(c.align, Some(ColAlign::Right));
+        assert_eq!(c.width, Some(10));
+        assert_eq!(parse_cookie_segment("--<20>--").width, Some(20));
+        // Keybinding notation is not a cookie: `=C-x <right>=` used to
+        // right-align the Emacs column of docs/keybindings.org.
+        for tok in ["<right>", "<left>", "<center>", "<r10x>", "<10r>", "<>"] {
+            let c = parse_cookie_segment(tok);
+            assert_eq!(c.align, None, "{tok}");
+            assert_eq!(c.width, None, "{tok}");
+            assert_eq!(find_cookie_token(tok), None, "{tok}");
+        }
+        assert_eq!(find_cookie_token("=C-x <right>="), None);
+        assert_eq!(find_cookie_token("x <r10> y"), Some("<r10>".to_string()));
+        // No cookie segment is split out as a faint token.
+        assert!(cookie_segments("=C-x <right>=").iter().all(|(_, tok)| !tok));
+        assert!(
+            cookie_segments("a <r10> b")
+                .iter()
+                .any(|(s, tok)| *tok && s == "<r10>")
+        );
+    }
+
+    #[test]
+    fn shape_safe_replaces_newlines_without_changing_length() {
+        assert_eq!(shape_safe("a\nb\r\nc"), "a b  c");
+        assert_eq!(shape_safe("plain"), "plain");
+        // Byte length is preserved, so source offsets still map.
+        let s = shape_safe("ї\nї");
+        assert_eq!(s.len(), "ї\nї".len());
+        assert_eq!(s, "ї ї");
+    }
+
+    #[test]
+    fn kill_line_range_stops_at_cell_end() {
+        // Inside a cell: kill to the cell end only, never the pipe,
+        // the newline, or the next row (the paint_table crash).
+        let text = "| foo bar | baz |\n| one | two |\n";
+        assert_eq!(kill_line_range(text, 6, Some(9)), Some((6, 9)));
+        assert_eq!(kill_line_range(text, 9, Some(9)), None);
+        // Outside a cell: ordinary line kill.
+        let plain = "hello world\nnext\n";
+        assert_eq!(kill_line_range(plain, 5, None), Some((5, 11)));
+        // At line end: kill the newline itself.
+        assert_eq!(kill_line_range(plain, 11, None), Some((11, 12)));
+        assert_eq!(kill_line_range("abc", 3, None), None);
+        assert_eq!(kill_line_range("", 0, None), None);
     }
 
     #[test]

@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "orgpaper-app"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "dirs 7.0.0",
  "gpui",
@@ -3694,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "orgpaper-platform"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "libc",
  "objc2 0.6.5",
@@ -3704,7 +3704,7 @@ dependencies = [
 
 [[package]]
 name = "orgpaper-service"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "dirs 7.0.0",
  "encoding_rs",

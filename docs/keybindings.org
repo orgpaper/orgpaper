@@ -21,7 +21,7 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =kill-buffer=              | =C-x k=         | -                  | -                     |
 | =kill-emacs=               | =C-x C-c=       | =Cmd+Q=            | =Ctrl+Q=              |
 | =execute-extended-command= | =M-x=           | =Cmd+Shift+P=      | =Ctrl+Shift+P=        |
-| =save-buffer=              | =C-x C-s=, =C-s= | =Cmd+S=            | =Ctrl+S=              |
+| =save-buffer=              | =C-x C-s= | =Cmd+S=            | =Ctrl+S=              |
 | =write-file=               | =C-x C-w=       | =Cmd+Shift+S=      | =Ctrl+Shift+S=        |
 | =undo=                     | =C-x u=, =C-/=, =C-_= | =Cmd+Z=      | =Ctrl+Z=              |
 | =undo-redo=                | =C-M-_=, =C-?=  | =Cmd+Shift+Z=      | =Ctrl+Shift+Z=, =Ctrl+Y= |
