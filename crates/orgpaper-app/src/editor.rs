@@ -30,8 +30,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::buffer::{Buffer, Group, next_grapheme_boundary, prev_grapheme_boundary};
 use crate::decorations::{
-    BlockClass, DecoStore, Decorations, LineDeco, RunStyle, Seg, WidgetKind, affected_line_indices,
-    build_with_doc, rebuild_affected,
+    BlockClass, DecoStore, Decorations, FoldRange, LineDeco, RunStyle, Seg, WidgetKind,
+    affected_line_indices, build_with_doc, rebuild_affected,
 };
 use crate::theme::{Theme, font, mono_font};
 
@@ -1464,6 +1464,24 @@ pub struct EditorView {
     sb_seen_scroll: f32,
 }
 
+/// The fold whose header/begin line contains `caret`, if any.
+/// Every fold's `key` is its header line's start (heading line,
+/// block `#+begin_…` line, drawer opener), so TAB toggles only
+/// from that one line — not from the body the fold hides.
+fn fold_key_on_caret_line(folds: &[FoldRange], lines: &[LineDeco], caret: usize) -> Option<usize> {
+    for f in folds {
+        let header_line_end = lines
+            .iter()
+            .find(|l| l.src_start == f.key)
+            .map(|l| l.src_end)
+            .unwrap_or(f.key);
+        if caret >= f.key && caret <= header_line_end {
+            return Some(f.key);
+        }
+    }
+    None
+}
+
 impl EditorView {
     pub fn new(
         buffer: Buffer,
@@ -2426,23 +2444,7 @@ impl EditorView {
             return false;
         };
         let caret = self.buffer.cursor();
-        // Foldable whose header line contains the caret: subtree folds are
-        // keyed by heading start (header line itself visible).
-        let mut candidate: Option<usize> = None;
-        for f in &dec.folds {
-            let header_start = f.key;
-            let header_line_end = dec
-                .lines
-                .iter()
-                .find(|l| l.src_start == header_start)
-                .map(|l| l.src_end)
-                .unwrap_or(header_start);
-            if caret >= header_start && caret <= header_line_end {
-                candidate = Some(f.key);
-                break;
-            }
-        }
-        match candidate {
+        match fold_key_on_caret_line(&dec.folds, &dec.lines, caret) {
             Some(key) => {
                 self.toggle_fold_key(key, cx);
                 true
@@ -2462,28 +2464,14 @@ impl EditorView {
         cx.notify();
     }
 
-    /// org-cycle: TAB on a foldable header toggles it; elsewhere the
-    /// innermost fold containing the caret toggles.
-    pub fn org_cycle(&mut self, cx: &mut Context<Self>) {
-        if self.toggle_fold_at_caret(cx) {
-            return;
-        }
-        self.ensure_decorations();
-        let Some(dec) = self.decorations.clone() else {
-            return;
-        };
-        let caret = self.buffer.cursor();
-        let mut best: Option<usize> = None;
-        for f in &dec.folds {
-            if caret >= f.start && caret < f.end {
-                if best.map(|b| f.start >= b).unwrap_or(true) {
-                    best = Some(f.key);
-                }
-            }
-        }
-        if let Some(key) = best {
-            self.toggle_fold_key(key, cx);
-        }
+    /// org-cycle: TAB toggles a fold only when the caret is on the
+    /// fold's own header line — a heading line for subtrees, the
+    /// `#+begin_…` line for blocks, the drawer opener for drawers.
+    /// In a body (heading text, block body, drawer body) TAB does
+    /// nothing here and is left free for other uses. Returns
+    /// whether a fold toggled.
+    pub fn org_cycle(&mut self, cx: &mut Context<Self>) -> bool {
+        self.toggle_fold_at_caret(cx)
     }
 
     /// org-toggle-heading: the caret's line becomes a heading
@@ -10853,6 +10841,50 @@ mod tests {
         assert_eq!(scaled_cont_px(10.0, 0, 2), 0.0);
         assert_eq!(scaled_cont_px(10.0, 3, 2), 15.0);
         assert_eq!(scaled_cont_px(10.0, 2, 0), 10.0);
+    }
+
+    #[test]
+    fn fold_toggles_only_from_its_header_line() {
+        // TAB folding is line-scoped: the heading line toggles the
+        // subtree, the #+begin_src line toggles the block, and
+        // neither body (nor the #+end_src line) toggles anything.
+        use crate::decorations::FoldKind;
+        let line = |src_start: usize, src_end: usize| LineDeco {
+            src_start,
+            src_end,
+            block: BlockClass::Body,
+            segs: Vec::new(),
+            hang_src: None,
+            cont_indent: None,
+        };
+        let lines = vec![
+            line(0, 7),   // * Task
+            line(8, 13),  // body
+            line(14, 26), // #+begin_src sh
+            line(27, 33), // block body
+            line(34, 42), // #+end_src
+        ];
+        let folds = vec![
+            FoldRange {
+                key: 0,
+                kind: FoldKind::Subtree,
+                start: 7,
+                end: 50,
+            },
+            FoldRange {
+                key: 14,
+                kind: FoldKind::SrcBlock,
+                start: 27,
+                end: 42,
+            },
+        ];
+        let at = |caret: usize| fold_key_on_caret_line(&folds, &lines, caret);
+        assert_eq!(at(0), Some(0));
+        assert_eq!(at(7), Some(0), "end of heading line still toggles");
+        assert_eq!(at(10), None, "heading body no longer toggles");
+        assert_eq!(at(26), Some(14), "end of begin line still toggles");
+        assert_eq!(at(30), None, "block body no longer toggles");
+        assert_eq!(at(38), None, "end line no longer toggles");
     }
 
     fn filled_list(t: &str, caret: usize) -> (usize, usize, String) {

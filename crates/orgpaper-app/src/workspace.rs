@@ -4952,7 +4952,7 @@ impl WorkspaceView {
             }
             "org-cycle" => {
                 let ed = self.focused_editor();
-                ed.update(cx, |e, ecx| e.org_cycle(ecx));
+                let _ = ed.update(cx, |e, ecx| e.org_cycle(ecx));
                 None
             }
             // Spellcheck commands: same cores as the modeline
@@ -8663,12 +8663,15 @@ impl WorkspaceView {
                 ed.update(cx, |e, ecx| e.table_tab_prev(ecx));
             } else if in_table {
                 ed.update(cx, |e, ecx| e.table_tab(ecx));
-            } else if ks.modifiers.shift {
-                // S-TAB outside a table behaves like TAB (org-cycle).
-                ed.update(cx, |e, ecx| e.org_cycle(ecx));
             } else {
-                // TAB: org-cycle.
-                ed.update(cx, |e, ecx| e.org_cycle(ecx));
+                // TAB / S-TAB: org-cycle, but folding toggles only
+                // from a fold's header line (heading, #+begin_…,
+                // drawer opener). Anywhere else the keystroke is
+                // left unstopped for other uses.
+                let handled = ed.update(cx, |e, ecx| e.org_cycle(ecx));
+                if !handled {
+                    return;
+                }
             }
             cx.stop_propagation();
             return;
