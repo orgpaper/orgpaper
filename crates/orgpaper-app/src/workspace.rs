@@ -8309,6 +8309,41 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
+                // C-a/C-e/C-b/C-f move the input caret (without
+                // these they fell through to the editor section
+                // below and moved the hidden editor caret).
+                if chord == Chord::ctrl("a") {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.go_to_start();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                if chord == Chord::ctrl("e") {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.go_to_end();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                if chord == Chord::ctrl("b") {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.move_left();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                if chord == Chord::ctrl("f") {
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.move_right();
+                        mcx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
                 if is_file && chord == Chord::ctrl("w") {
                     self.find_file_kill_component(cx);
                     cx.stop_propagation();

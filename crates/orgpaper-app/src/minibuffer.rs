@@ -664,6 +664,30 @@ impl MinibufferView {
         self.head = next_boundary(&self.state.input, self.head);
     }
 
+    /// C-a: caret to the start of the input (extends the region
+    /// in mark mode, like the editor's cmd_home via move_head).
+    pub fn go_to_start(&mut self) {
+        self.move_head(0);
+    }
+
+    /// C-e: caret to the end of the input.
+    pub fn go_to_end(&mut self) {
+        let end = self.state.input.len();
+        self.move_head(end);
+    }
+
+    /// C-b: caret one grapheme left.
+    pub fn move_left(&mut self) {
+        let prev = prev_boundary(&self.state.input, self.head);
+        self.move_head(prev);
+    }
+
+    /// C-f: caret one grapheme right.
+    pub fn move_right(&mut self) {
+        let next = next_boundary(&self.state.input, self.head);
+        self.move_head(next);
+    }
+
     /// Shift+Home: extend the region to the start of the input.
     pub fn extend_home(&mut self) {
         self.selection_active = true;
