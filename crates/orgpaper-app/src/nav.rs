@@ -2,6 +2,7 @@
 //! path shortening, home-relative display, find-file path parsing and
 //! Org link construction. Kept free of GPUI so the logic is unit-tested.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 /// Split a file name into (stem, extension incl. dot). `.org_archive`
@@ -109,6 +110,49 @@ pub fn shorten_path_for_width(path: &str, max_chars: usize) -> String {
     let head = budget.div_ceil(2);
     let tail = budget - head;
     format!("{}..{}", take_chars(path, head), take_chars_end(path, tail))
+}
+
+/// File names (basenames) occurring more than once among `paths`.
+/// Buffers/pins with one of these names get their parent directory
+/// appended for disambiguation (`CHANGELOG.org | orgpaper-core`).
+pub fn duplicated_file_names<'a>(paths: impl IntoIterator<Item = &'a Path>) -> HashSet<String> {
+    let mut counts: HashMap<String, usize> = HashMap::default();
+    for p in paths {
+        if let Some(name) = p.file_name() {
+            *counts
+                .entry(name.to_string_lossy().into_owned())
+                .or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Parent directory basename for display, when `path`'s file name
+/// is in `duplicated`: `Some(parent)` truncated to `max_chars`
+/// characters with a trailing `..` when it does not fit. `None`
+/// for unique names and for paths without a named parent (root,
+/// bare file names).
+pub fn duplicate_parent_label(
+    path: &Path,
+    duplicated: &HashSet<String>,
+    max_chars: usize,
+) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    if !duplicated.contains(name.as_ref()) {
+        return None;
+    }
+    let parent = path.parent()?.file_name()?.to_string_lossy().into_owned();
+    if parent.chars().count() <= max_chars {
+        return Some(parent);
+    }
+    if max_chars <= 2 {
+        return Some(take_chars(&parent, max_chars));
+    }
+    Some(format!("{}..", take_chars(&parent, max_chars - 2)))
 }
 
 /// Display an absolute path through `~/` when it is inside `$HOME`.
@@ -453,5 +497,38 @@ mod tests {
         assert_eq!(link, "[[./img/my%20pic%5D.png]]", "{link}");
         let abs = org_link_for_file(None, Path::new("/tmp/f ile.org"));
         assert_eq!(abs, "[[file:/tmp/f%20ile.org][f ile]]", "{abs}");
+    }
+
+    #[test]
+    fn duplicated_names_get_parent_label() {
+        let paths = [
+            PathBuf::from("/wk/orgpaper-core/CHANGELOG.org"),
+            PathBuf::from("/wk/orgpaper/CHANGELOG.org"),
+            PathBuf::from("/wk/orgpaper/README.org"),
+        ];
+        let dup = duplicated_file_names(paths.iter().map(PathBuf::as_path));
+        assert!(dup.contains("CHANGELOG.org"));
+        assert!(!dup.contains("README.org"));
+        // Duplicated: parent basename appended.
+        assert_eq!(
+            duplicate_parent_label(&paths[0], &dup, 40).as_deref(),
+            Some("orgpaper-core")
+        );
+        assert_eq!(
+            duplicate_parent_label(&paths[1], &dup, 40).as_deref(),
+            Some("orgpaper")
+        );
+        // Unique name: no label.
+        assert_eq!(duplicate_parent_label(&paths[2], &dup, 40), None);
+        // Too-long parent truncates with a trailing "..".
+        let long = duplicate_parent_label(&paths[0], &dup, 10).unwrap();
+        assert_eq!(long, "orgpaper..");
+        assert_eq!(long.chars().count(), 10);
+        // Root-level file has no named parent to show.
+        let root_dup: HashSet<String> = ["x.org".to_string()].into_iter().collect();
+        assert_eq!(
+            duplicate_parent_label(Path::new("/x.org"), &root_dup, 40),
+            None
+        );
     }
 }

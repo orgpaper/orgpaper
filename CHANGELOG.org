@@ -14,6 +14,7 @@ The file is written in Org syntax, like the rest of the project documentation (=
 *** Added
 
 - Agenda day rows and timestamp chips now follow the system locale's date order: American month-first (=Dec 20=, =December 20, 2026=) under en_US-style locales, day-first (=20 Dec=, =20 December 2026=) elsewhere (detected from =LC_TIME= / =LANG= on Linux and =AppleLocale= on macOS). Month and weekday names stay English, and Org source stamps are unchanged.
+- Buffers (and pins) whose file name occurs more than once now show the parent directory after the name, muted: =CHANGELOG.org | orgpaper-core=. The parent label truncates with a trailing =..= when the sidebar row has no room for it.
 
 *** Fixed
 

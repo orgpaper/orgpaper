@@ -1651,6 +1651,16 @@ pub struct WorkspaceView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Character budget for a duplicate-name parent label
+/// (`CHANGELOG.org | orgpaper-core`): what is left of the sidebar
+/// row after the file name and `reserve_px` of row chrome, at
+/// roughly 6.5px per 13px character, clamped so the label stays a
+/// hint rather than the row.
+fn duplicate_parent_budget(sidebar_width: f32, name: &str, reserve_px: f32) -> usize {
+    let total = ((sidebar_width - reserve_px) / 6.5).max(8.0) as i32;
+    (total - name.chars().count() as i32).clamp(6, 32) as usize
+}
+
 /// Buffer index `delta` steps from `cur` in a list of `count`
 /// buffers (wraps both ways); `None` when there are no buffers.
 fn next_buffer_index(cur: usize, count: usize, delta: i32) -> Option<usize> {
@@ -9265,12 +9275,21 @@ impl WorkspaceView {
                     }
                 },
             ));
+            let dup_pin_names =
+                crate::nav::duplicated_file_names(self.pinned.iter().map(PathBuf::as_path));
             for (pi, p) in self.pinned.clone().iter().enumerate() {
                 let this2 = this.clone();
                 let name = p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| p.display().to_string());
+                // Same file name pinned from two directories:
+                // append the parent directory, muted, truncated.
+                let parent_label = crate::nav::duplicate_parent_label(
+                    p,
+                    &dup_pin_names,
+                    duplicate_parent_budget(self.sidebar_width, &name, 64.0),
+                );
                 let group = format!("pinned-row-{pi}");
                 let p_open = p.clone();
                 let p_unpin = p.clone();
@@ -9299,7 +9318,26 @@ impl WorkspaceView {
                                 });
                             },
                         )
-                        .child(div().flex_1().min_w(px(0.0)).truncate().child(name))
+                        .child({
+                            let mut cell = div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(space(1.0)))
+                                .truncate()
+                                .child(div().truncate().child(name));
+                            if let Some(parent) = parent_label {
+                                cell = cell.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(t.muted)
+                                        .child(format!("| {parent}")),
+                                );
+                            }
+                            cell
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -9349,6 +9387,14 @@ impl WorkspaceView {
         ));
         let mut rows_col = div().flex().flex_col().gap(px(space(1.0)));
         if self.buffers_open {
+            let dup_buffer_names = {
+                let paths: Vec<Option<PathBuf>> = self
+                    .editors
+                    .iter()
+                    .map(|ed| ed.read(cx).buffer.path.clone())
+                    .collect();
+                crate::nav::duplicated_file_names(paths.iter().flatten().map(PathBuf::as_path))
+            };
             for (i, ed) in self.editors.clone().iter().enumerate() {
                 let (name, dirty, is_focused, buf_path, buf_bid) = {
                     let b = &ed.read(cx).buffer;
@@ -9362,6 +9408,15 @@ impl WorkspaceView {
                 };
                 let this2 = this.clone();
                 let group = format!("buffer-row-{i}");
+                // Same file name open from two directories: append
+                // the parent directory, muted, truncated with "..".
+                let parent_label = buf_path.as_ref().and_then(|p| {
+                    crate::nav::duplicate_parent_label(
+                        p,
+                        &dup_buffer_names,
+                        duplicate_parent_budget(self.sidebar_width, &name, 84.0),
+                    )
+                });
                 let buf_name_drag = name.clone();
                 let this_bufdrop = this.clone();
                 rows_col = rows_col.child(
@@ -9428,8 +9483,8 @@ impl WorkspaceView {
                                 cx.stop_propagation();
                             }
                         })
-                        .child(
-                            div()
+                        .child({
+                            let mut cell = div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .flex()
@@ -9443,8 +9498,17 @@ impl WorkspaceView {
                                         .text_size(px(13.0))
                                         .truncate()
                                         .child(name.clone()),
-                                ),
-                        )
+                                );
+                            if let Some(parent) = parent_label {
+                                cell = cell.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(t.muted)
+                                        .child(format!("| {parent}")),
+                                );
+                            }
+                            cell
+                        })
                         .child(
                             div()
                                 .flex_none()
