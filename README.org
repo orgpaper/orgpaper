@@ -22,127 +22,74 @@ The =orgpaper= workspace consists of:
 
 All repositories are part of the [[https://github.com/orgpaper][orgpaper]] GitHub organization.
 
-* Build and run
+* Download and install
 
-#+begin_src sh
-cargo build -p orgpaper-app
-./target/debug/orgpaper
-#+end_src
-
-** Fonts and dictionaries
-
-The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces, renamed =OrgPaper Iosevka Aile= and =OrgPaper Iosevka Term Curly= (license: =crates/orgpaper-app/assets/fonts/LICENSE-OFL.txt=). No font installation is needed for the intended appearance. Emoji and CJK glyphs are not part of the subsets and render with the system colour-emoji and CJK fonts.
-
-Hunspell dictionaries are detected automatically in the common system locations:
-
-- =/usr/share/hunspell=
-- =/usr/share/myspell/dicts=
-- XDG data dirs and the NixOS system profile (Linux)
-- Homebrew, MacPorts and XDG locations (macOS)
-
-Default spellcheck languages are set in =spell_languages= in the configuration, for example =["uk_UA", "en_US"]=. A file can override them with =#+SPELL_LANGUAGES:= / =#+LANGUAGE:= or with Emacs Local Variables (=ispell-local-dictionary=, =jinx-languages=). A custom dictionary is set through =spell_path= in the configuration.
-
-** Configuration and data
-
-- Configuration: =config_dir/orgpaper/init.org=
-- Org directory: =~/org= by default (=org_dir=)
-- SQLite index: =data_dir/orgpaper/index.sqlite=
-- Personal spell dictionaries: per-language files in =config_dir/enchant/= (Enchant-compatible, read and written when present) and =config_dir/orgpaper/spell/=. The legacy =user-dictionary.txt= next to the configuration still counts for every language.
-
-* Packaging
-
-Build artifacts are placed in =dist/= by default. Set =DIST_DIR= or pass =--output-dir= to use another location.
-
-Packaging commands are available through the =Justfile=. Run =just --list= to see all available commands, or call the scripts directly. Recipes for the current OS are grouped under =just package-all=.
-
-Scripts always build for the machine they run on. Local cross-compilation is out of scope: the release CI builds every architecture on a native runner (see [[*Releases][Releases]]).
+Download Org Paper from [[https://github.com/orgpaper/orgpaper/releases][GitHub Releases]] and pick the artifact for your OS and architecture. File names carry the version and the architecture. One example: =OrgPaper-0.7.0-linux-x86_64.deb=.
 
 ** Linux
 
-Run these commands on Linux, inside =nix develop= or with the required toolchain and libraries installed:
+Debian package on Debian and Ubuntu:
 
 #+begin_src sh
-just package-appimage    # type-2 AppImage
-just package-deb         # Debian package
-just package-tarball     # portable .tar.gz archive
-just package-linux       # all three formats
+sudo apt install ./OrgPaper-<version>-linux-<arch>.deb
 #+end_src
 
-Every command builds for the current architecture (=x86_64= or =arm64=). To produce arm64 packages, run the same commands on an arm64 machine, or push a release tag and let CI handle it.
+=apt= installs the dependencies declared in the =.deb= control data together with the package.
+
+AppImage:
+
+#+begin_src sh
+chmod +x OrgPaper-<version>-linux-<arch>.AppImage
+./OrgPaper-<version>-linux-<arch>.AppImage
+#+end_src
+
+The AppImage runs from the download location.
+
+Portable tarball (prebuilt archive):
+
+#+begin_src sh
+tar xzf OrgPaper-<version>-linux-<arch>.tar.gz
+./OrgPaper-<version>-linux-<arch>/usr/bin/orgpaper
+#+end_src
+
+The AppImage and the tarball run against system libraries. The =.deb= package declares those libraries, and apt installs them with the package.
 
 ** macOS
 
-Apple's toolchain targets both macOS architectures from any Mac, so the architecture is a parameter rather than a separate machine:
+Open the =.dmg= and drag =OrgPaper.app= to Applications. Launch Org Paper from Applications.
+
+macOS sometimes blocks the launch of a downloaded app. Run this command only in that case, then launch Org Paper again:
 
 #+begin_src sh
-just package-macos              # .dmg for the current architecture
-just package-macos x86_64       # .dmg for a specific architecture
-just package-macos arm64
-just package-macos-all          # separate .dmgs for both architectures
+xattr -dr com.apple.quarantine /Applications/OrgPaper.app
 #+end_src
 
-Signing and notarization are configured through the script options =--sign= / =--no-sign= and the =MACOS_SIGN_IDENTITY= and =MACOS_NOTARY_PROFILE= environment variables. By default the app bundle is ad-hoc signed.
+* Configuration and data
 
-** Packaging scripts
+The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces, renamed =OrgPaper Iosevka Aile= and =OrgPaper Iosevka Term Curly= (license: =crates/orgpaper-app/assets/fonts/LICENSE-OFL.txt=). No font installation is needed for the intended appearance. Emoji and CJK glyphs are not part of the subsets and render with the system colour-emoji and CJK fonts.
 
-All scripts share one contract and one option parser (=scripts/lib/package-common.sh=). Every script accepts:
+** Paths
 
-- =--profile debug|release= :: cargo profile (default: =release=).
-- =--output-dir <dir>= :: artifact directory (default: =dist/=).
-- =--skip-build= :: reuse the binary already in =target/=.
-- =--binary <path>= :: package an existing binary as-is.
-- =-h, --help= :: show the script's usage text.
+- Configuration: =config_dir/orgpaper/init.org=. Here =config_dir= is =$XDG_CONFIG_HOME= on Linux (default =~/.config=) and =~/Library/Application Support= on macOS.
+- SQLite index: =data_dir/orgpaper/index.sqlite=. Here =data_dir= is =$XDG_DATA_HOME= on Linux (default =~/.local/share=) and =~/Library/Application Support= on macOS.
+- Org directory: =~/org= by default (=org_dir=).
 
-Format-specific options:
+** Dictionaries
 
-- =scripts/package-appimage.sh= :: builds a type-2 AppImage with =appimagetool=, or =squashfs-tools= plus a runtime as a fallback. =APPIMAGETOOL= and =APPIMAGE_RUNTIME= can point to local tools and runtimes.
-- =scripts/package-deb.sh= :: builds Debian packages with =dpkg-deb=, or with =ar= and =tar= when =dpkg-deb= is unavailable.
-- =scripts/package-tarball.sh= :: creates a Linux archive with the application binary, desktop entry, icon, AppStream metadata, and licenses.
-- =scripts/package-macos.sh= :: additionally accepts =--arch host|x86_64|arm64= and the signing options above; it always produces a =.dmg=.
+Hunspell dictionaries are discovered in priority order. The first dictionary found for a language wins. Explicit =spell_path= entries come first, with the per-language map form before directory and single-file forms. A missing explicit path is reported as an error. No discovered dictionary takes its place for that language.
 
-The shared library also handles logging (=info=, =warn=, =die=), host platform detection, version lookup from =crates/orgpaper-app/Cargo.toml=, staging of the Linux =usr/= tree, and artifact reporting. When a script runs on GitHub Actions, the produced artifact path is exposed automatically as the =artifact= step output. The scripts are compatible with bash 3.2, the default =/bin/bash= on macOS.
+System locations follow, in this order:
 
-** Nix
+- Linux :: =/usr/share/hunspell=, =/usr/share/myspell/dicts=, =/usr/local/share/hunspell=, =/opt/homebrew/share/hunspell=, =<entry>/hunspell= for each =$XDG_DATA_DIRS= entry, =/run/current-system/sw/share/hunspell=, =~/.nix-profile/share/hunspell=, =$XDG_DATA_HOME/hunspell= (default =~/.local/share/hunspell=), =~/.local/share/hunspell=
+- macOS :: =/opt/homebrew/share/hunspell=, =/usr/local/share/hunspell=, =/opt/local/share/hunspell=, =/usr/share/hunspell=, =/usr/share/myspell/dicts=, =~/.nix-profile/share/hunspell=, =$XDG_DATA_HOME/hunspell= (default =~/.local/share/hunspell=), =~/.local/share/hunspell=, =<entry>/hunspell= for each =$XDG_DATA_DIRS= entry
 
-=package.nix= provides a nixpkgs-style package derivation, including Linux dependencies and the required GPU and fontconfig library paths.
+Personal dictionaries are per-language word sets. Org Paper reads =config_dir/enchant/<Lang>.dic= and =config_dir/orgpaper/spell/<Lang>.dic= and unions the words. New words go to the Enchant file when that file exists for the language. Otherwise new words go to =config_dir/orgpaper/spell/<Lang>.dic=. System dictionaries stay read-only.
 
-The flake provides packages for =x86_64-linux= and =aarch64-linux=:
+Default spellcheck languages are set in =spell_languages= in the configuration, for example =["uk_UA", "en_US"]=. A file can override them with =#+SPELL_LANGUAGES:= / =#+LANGUAGE:= or with Emacs Local Variables (=ispell-local-dictionary=, =jinx-languages=). A custom dictionary is set through =spell_path= in the configuration.
 
-#+begin_src sh
-nix build .#orgpaper
-nix run .#orgpaper
-nix develop
-#+end_src
+* Building and packaging
 
-=nix develop= opens a development shell with the pinned Rust toolchain (via fenix, from =rust-toolchain.toml=), the packaging tools (=just=, =dpkg=, =squashfs-tools=), and the native libraries GPUI links against (wayland, libxkbcommon, fontconfig, freetype, vulkan-loader, libGL), with =PKG_CONFIG_PATH= and =LD_LIBRARY_PATH= already set.
-
-The same actions are available as recipes:
-
-#+begin_src sh
-just nix-build
-just nix-run
-just nix-shell
-just nix-check
-#+end_src
-
-* Releases
-
-Releases are produced by =.github/workflows/release.yml=. Pushing a tag that starts with =v= triggers the pipeline:
-
-#+begin_src sh
-git tag v0.1.0
-git push origin v0.1.0
-#+end_src
-
-The workflow builds Linux architectures on native runners and both macOS architectures on the Apple-silicon =macos-26= runner (Apple's toolchain cross-targets =x86_64= natively), so no Intel runner or universal binary is needed:
-
-| Job            | Runner             | Artifacts                 |
-| =linux-x86_64= | =ubuntu-26.04=     | AppImage, =.deb=, tarball |
-| =linux-arm64=  | =ubuntu-26.04-arm= | AppImage, =.deb=, tarball |
-| =macos-arm64=  | =macos-26=         | =.dmg=                    |
-| =macos-x86_64= | =macos-26=         | =.dmg= (cross-built)      |
-
-Each job uploads its =dist/= contents as a workflow artifact. The final job verifies that the tag matches the version in =crates/orgpaper-app/Cargo.toml= (=v0.1.0= requires =version = "0.1.0"=), collects all artifacts, and creates a draft GitHub release with generated notes. The draft is reviewed and published manually.
+Source builds and packaging instructions live in [[file:docs/build-and-packaging.org][docs/build-and-packaging.org]].
 
 * Design notes
 
@@ -188,7 +135,7 @@ The following features are not planned for the first version:
 
 Topic references live in =docs/=:
 
-- This repo: =docs/editor.org= (rendering map), =docs/agenda.org= (agenda panel), =docs/roadmap.org= (known-gaps index).
+- This repo: =docs/editor.org= (rendering map), =docs/agenda.org= (agenda panel), =docs/roadmap.org= (known-gaps index), =docs/build-and-packaging.org= (source builds, packaging, Nix, releases).
 - =orgpaper-core= repo: =docs/agenda.org=, =docs/table.org=, =docs/capture.org=, =docs/link.org=, =docs/semantics.org=.
 - =DEFERRED.org= in this repo lists the current known limitations.
 

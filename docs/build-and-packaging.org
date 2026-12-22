@@ -1,0 +1,105 @@
+#+title: Build and packaging
+#+language: en
+#+options: toc:nil num:nil
+
+* Build and run
+
+#+begin_src sh
+cargo build -p orgpaper-app
+./target/debug/orgpaper
+#+end_src
+
+* Packaging
+
+Build artifacts are placed in =dist/= by default. Set =DIST_DIR= or pass =--output-dir= to use another location.
+
+Packaging commands are available through the =Justfile=. Run =just --list= to see all available commands, or call the scripts directly. Recipes for the current OS are grouped under =just package-all=.
+
+Scripts always build for the machine they run on. Local cross-compilation is out of scope: the release CI builds every architecture on a native runner (see [[*Releases][Releases]]).
+
+** Linux
+
+Run these commands on Linux, inside =nix develop= or with the required toolchain and libraries installed:
+
+#+begin_src sh
+just package-appimage    # type-2 AppImage
+just package-deb         # Debian package
+just package-tarball     # portable .tar.gz archive
+just package-linux       # all three formats
+#+end_src
+
+Every command builds for the current architecture (=x86_64= or =arm64=). To produce arm64 packages, run the same commands on an arm64 machine, or push a release tag and let CI handle it.
+
+** macOS
+
+Apple's toolchain targets both macOS architectures from any Mac. The architecture is a script parameter:
+
+#+begin_src sh
+just package-macos              # .dmg for the current architecture
+just package-macos x86_64       # .dmg for a specific architecture
+just package-macos arm64
+just package-macos-all          # separate .dmgs for both architectures
+#+end_src
+
+Signing and notarization are configured through the script options =--sign= / =--no-sign= and the =MACOS_SIGN_IDENTITY= and =MACOS_NOTARY_PROFILE= environment variables. By default the app bundle is ad-hoc signed.
+
+** Packaging scripts
+
+All scripts share one contract and one option parser (=scripts/lib/package-common.sh=). Every script accepts:
+
+- =--profile debug|release= :: cargo profile (default: =release=).
+- =--output-dir <dir>= :: artifact directory (default: =dist/=).
+- =--skip-build= :: reuse the binary already in =target/=.
+- =--binary <path>= :: package an existing binary as-is.
+- =-h, --help= :: show the script's usage text.
+
+Format-specific options:
+
+- =scripts/package-appimage.sh= :: builds a type-2 AppImage with =appimagetool=, or =squashfs-tools= plus a runtime as a fallback. =APPIMAGETOOL= and =APPIMAGE_RUNTIME= can point to local tools and runtimes.
+- =scripts/package-deb.sh= :: builds Debian packages with =dpkg-deb=, or with =ar= and =tar= when =dpkg-deb= is unavailable.
+- =scripts/package-tarball.sh= :: creates a Linux archive with the application binary, desktop entry, icon, AppStream metadata, and licenses.
+- =scripts/package-macos.sh= :: additionally accepts =--arch host|x86_64|arm64= and the signing options above; it always produces a =.dmg=.
+
+The shared library also handles logging (=info=, =warn=, =die=), host platform detection, version lookup from =crates/orgpaper-app/Cargo.toml=, staging of the Linux =usr/= tree, and artifact reporting. When a script runs on GitHub Actions, the produced artifact path is exposed automatically as the =artifact= step output. The scripts are compatible with bash 3.2, the default =/bin/bash= on macOS.
+
+** Nix
+
+=package.nix= provides a nixpkgs-style package derivation, including Linux dependencies and the required GPU and fontconfig library paths.
+
+The flake provides packages for =x86_64-linux= and =aarch64-linux=:
+
+#+begin_src sh
+nix build .#orgpaper
+nix run .#orgpaper
+nix develop
+#+end_src
+
+=nix develop= opens a development shell with the pinned Rust toolchain (via fenix, from =rust-toolchain.toml=), the packaging tools (=just=, =dpkg=, =squashfs-tools=), and the native libraries GPUI links against (wayland, libxkbcommon, fontconfig, freetype, vulkan-loader, libGL), with =PKG_CONFIG_PATH= and =LD_LIBRARY_PATH= already set.
+
+The same actions are available as recipes:
+
+#+begin_src sh
+just nix-build
+just nix-run
+just nix-shell
+just nix-check
+#+end_src
+
+* Releases
+
+Releases are produced by =.github/workflows/release.yml=. Pushing a tag that starts with =v= triggers the pipeline:
+
+#+begin_src sh
+git tag v0.1.0
+git push origin v0.1.0
+#+end_src
+
+The workflow builds Linux architectures on native runners and both macOS architectures on the Apple-silicon =macos-26= runner (Apple's toolchain cross-targets =x86_64= natively), so no Intel runner or universal binary is needed:
+
+| Job            | Runner             | Artifacts                 |
+| =linux-x86_64= | =ubuntu-26.04=     | AppImage, =.deb=, tarball |
+| =linux-arm64=  | =ubuntu-26.04-arm= | AppImage, =.deb=, tarball |
+| =macos-arm64=  | =macos-26=         | =.dmg=                    |
+| =macos-x86_64= | =macos-26=         | =.dmg= (cross-built)      |
+
+Each job uploads its =dist/= contents as a workflow artifact. The final job verifies that the tag matches the version in =crates/orgpaper-app/Cargo.toml= (=v0.1.0= requires =version = "0.1.0"=), collects all artifacts, and creates a draft GitHub release with generated notes. The draft is reviewed and published manually.
