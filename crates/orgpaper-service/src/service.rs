@@ -146,7 +146,6 @@ impl OrgService {
             &config.spell_path,
             &locations.enchant_dir,
             &locations.spell_personal_dir,
-            Some(&locations.user_dictionary),
         );
         let frecency = crate::config::load_frecency(&locations.frecency_file());
         Ok(OrgService {
@@ -189,7 +188,6 @@ impl OrgService {
             &cfg.spell_path,
             &self.locations.enchant_dir,
             &self.locations.spell_personal_dir,
-            Some(&self.locations.user_dictionary),
         );
         *self.spell.lock().unwrap_or_else(|p| p.into_inner()) = spell;
         *self.config.write().unwrap_or_else(|p| p.into_inner()) = cfg.clone();
@@ -1478,7 +1476,6 @@ mod tests {
             config_file: cfg_base.join("config.toml"),
             init_file: cfg_base.join("init.org"),
             index_db: cfg_base.join("index.sqlite"),
-            user_dictionary: cfg_base.join("user-dictionary.txt"),
             spell_personal_dir: cfg_base.join("spell"),
             enchant_dir: cfg_base.join("enchant"),
             welcome_file: cfg_base.join("welcome.org"),
@@ -1523,7 +1520,6 @@ mod tests {
             config_file: cfg_base.join("config.toml"),
             init_file: cfg_base.join("init.org"),
             index_db: cfg_base.join("index.sqlite"),
-            user_dictionary: cfg_base.join("user-dictionary.txt"),
             spell_personal_dir: cfg_base.join("spell"),
             enchant_dir: cfg_base.join("enchant"),
             welcome_file: cfg_base.join("welcome.org"),
@@ -1736,7 +1732,6 @@ mod tests {
             config_file: cfg_base.join("config.toml"),
             init_file: cfg_base.join("init.org"),
             index_db: cfg_base.join("index.sqlite"),
-            user_dictionary: cfg_base.join("user-dictionary.txt"),
             spell_personal_dir: cfg_base.join("spell"),
             enchant_dir: cfg_base.join("enchant"),
             welcome_file: cfg_base.join("welcome.org"),

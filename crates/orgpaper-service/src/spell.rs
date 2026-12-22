@@ -13,8 +13,6 @@
 //!   Org Paper's own (`<config>/orgpaper/spell/<Lang>.dic`) are read;
 //!   new words go to the Enchant file when it already exists, else
 //!   to the Org Paper one. System dictionaries are never written.
-//!   The legacy single-file `user-dictionary.txt` keeps working as a
-//!   shared overlay for every language.
 //!
 //! Note: spellbook is MPL-2.0. We use it as a library dependency only
 //! (no modified copies), which keeps the rest of the project under
@@ -308,21 +306,16 @@ fn append_word(path: &Path, word: &str) -> Result<(), String> {
 }
 
 /// Per-language personal word sets (Enchant-compatible + Org Paper
-/// own files, read unioned; legacy shared file as overlay).
+/// own files, read unioned).
 #[derive(Debug)]
 pub struct PersonalDictionary {
     enchant_dir: PathBuf,
     own_dir: PathBuf,
     by_lang: HashMap<LanguageId, HashSet<String>>,
-    legacy: HashSet<String>,
 }
 
 impl PersonalDictionary {
-    pub fn load(
-        enchant_dir: &Path,
-        own_dir: &Path,
-        legacy_path: Option<&Path>,
-    ) -> PersonalDictionary {
+    pub fn load(enchant_dir: &Path, own_dir: &Path) -> PersonalDictionary {
         let mut by_lang: HashMap<LanguageId, HashSet<String>> = HashMap::new();
         for dir in [enchant_dir, own_dir] {
             let Ok(rd) = std::fs::read_dir(dir) else {
@@ -347,12 +340,10 @@ impl PersonalDictionary {
                 by_lang.entry(id).or_default().extend(load_word_set(&path));
             }
         }
-        let legacy = legacy_path.map(load_word_set).unwrap_or_default();
         PersonalDictionary {
             enchant_dir: enchant_dir.to_path_buf(),
             own_dir: own_dir.to_path_buf(),
             by_lang,
-            legacy,
         }
     }
 
@@ -370,9 +361,6 @@ impl PersonalDictionary {
 
     pub fn contains(&self, word: &str, lang: &LanguageId) -> bool {
         let key = word.to_lowercase();
-        if self.legacy.contains(&key) {
-            return true;
-        }
         self.by_lang
             .get(lang)
             .map(|s| s.contains(&key))
@@ -532,7 +520,6 @@ impl SpellService {
         explicit: &crate::config::SpellPathConfig,
         enchant_dir: &Path,
         own_dir: &Path,
-        legacy_path: Option<&Path>,
     ) -> SpellService {
         let registry = DictionaryRegistry::discover(search_dirs, explicit);
         let mut dicts = HashMap::new();
@@ -630,7 +617,7 @@ impl SpellService {
         SpellService {
             registry,
             dicts,
-            personal: PersonalDictionary::load(enchant_dir, own_dir, legacy_path),
+            personal: PersonalDictionary::load(enchant_dir, own_dir),
             load_diagnostics,
             suggestion_cache: std::sync::Mutex::new(HashMap::new()),
         }
@@ -801,7 +788,6 @@ mod tests {
         write_dict(&dir, "en_US", &["hello", "world", "test"]);
         write_dict(&dir, "en_GB", &["colour"]);
         write_dict(&dir, "uk_UA", &["привіт", "світ"]);
-        std::fs::write(dir.join("legacy.txt"), "orgmode\n").unwrap();
         std::fs::write(dir.join("enchant/uk_UA.dic"), "енчант\n").unwrap();
 
         let explicit = crate::config::SpellPathConfig::default();
@@ -810,7 +796,6 @@ mod tests {
             &explicit,
             &dir.join("enchant"),
             &dir.join("own"),
-            Some(&dir.join("legacy.txt")),
         );
         // Regions stay distinct (regression: en_US/en_GB collapsed).
         assert_eq!(
@@ -822,7 +807,6 @@ mod tests {
         assert!(svc.check("colour", &[lid("en_US"), lid("en_GB")]));
         assert!(svc.check("привіт", &[lid("en_US"), lid("uk_UA")]));
         assert!(!svc.check("helo", &[lid("en_US"), lid("uk_UA")]));
-        assert!(svc.check("orgmode", &[lid("uk_UA")])); // legacy overlay
         assert!(svc.check("енчант", &[lid("uk_UA")])); // enchant personal
         assert!(!svc.check("енчант", &[lid("en_US")]));
         let sugg = svc.suggest("helo", &[lid("en_US"), lid("uk_UA")]);
@@ -856,7 +840,6 @@ mod tests {
             &explicit,
             &dir.join("enchant"),
             &dir.join("own"),
-            None,
         );
         let diags = svc.diagnostics();
         assert!(
@@ -884,18 +867,18 @@ mod tests {
         write_dict(&dir, "de_DE", &["hallo"]);
         // Directory form: every dictionary in it is available.
         let by_dir = crate::config::SpellPathConfig::Paths(vec![dir.join("dicts")]);
-        let svc = SpellService::load(&[], &by_dir, &dir.join("enchant"), &dir.join("own"), None);
+        let svc = SpellService::load(&[], &by_dir, &dir.join("enchant"), &dir.join("own"));
         assert_eq!(svc.languages(), vec![lid("en_US"), lid("uk_UA")]);
         assert!(svc.check("hello", &[lid("en_US")]));
         assert!(svc.check("привіт", &[lid("uk_UA")]));
         // Single-file form: only that dictionary, language from stem.
         let by_file = crate::config::SpellPathConfig::Paths(vec![dir.join("de_DE.dic")]);
-        let svc = SpellService::load(&[], &by_file, &dir.join("enchant"), &dir.join("own"), None);
+        let svc = SpellService::load(&[], &by_file, &dir.join("enchant"), &dir.join("own"));
         assert_eq!(svc.languages(), vec![lid("de_DE")]);
         assert!(svc.check("hallo", &[lid("de_DE")]));
         // A bogus path is an error diagnostic, not a silent skip.
         let bogus = crate::config::SpellPathConfig::Paths(vec![dir.join("nope")]);
-        let svc = SpellService::load(&[], &bogus, &dir.join("enchant"), &dir.join("own"), None);
+        let svc = SpellService::load(&[], &bogus, &dir.join("enchant"), &dir.join("own"));
         assert!(
             svc.diagnostics().iter().any(|d| d.error),
             "{:?}",
@@ -930,7 +913,6 @@ mod tests {
             &crate::config::SpellPathConfig::default(),
             &dir.join("enchant"),
             &dir.join("own"),
-            None,
         );
         assert!(svc.diagnostics().is_empty(), "{:?}", svc.diagnostics());
         assert!(
@@ -953,7 +935,6 @@ mod tests {
             &crate::config::SpellPathConfig::default(),
             &dir.join("enchant"),
             &dir.join("own"),
-            None,
         );
         let r = svc.resolve(&[lid("uk")], LanguageSource::UserDefaults);
         assert_eq!(r.active, vec![lid("uk_UA")]);

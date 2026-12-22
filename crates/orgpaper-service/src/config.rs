@@ -285,10 +285,6 @@ where
     Ok(s.map(|v| expand_tilde_str(&v)))
 }
 
-fn default_spell_personal() -> PathBuf {
-    config_dir().join("user-dictionary.txt")
-}
-
 fn default_spell_languages() -> Vec<LanguageId> {
     vec![LanguageId::parse("en").expect("en is a language code")]
 }
@@ -345,7 +341,6 @@ pub struct Locations {
     /// Org settings file (`init.org`) — the primary config store.
     pub init_file: PathBuf,
     pub index_db: PathBuf,
-    pub user_dictionary: PathBuf,
     /// Org Paper's own per-language personal dictionaries
     /// (`<config>/orgpaper/spell/<Lang>.dic`).
     pub spell_personal_dir: PathBuf,
@@ -368,7 +363,6 @@ impl Default for Locations {
             config_file: config_dir().join("config.toml"),
             init_file: config_dir().join("init.org"),
             index_db: data_dir().join("index.sqlite"),
-            user_dictionary: default_spell_personal(),
             spell_personal_dir: config_dir().join("spell"),
             enchant_dir: enchant_dir(),
             welcome_file: config_dir().join("welcome.org"),
@@ -394,7 +388,6 @@ impl Locations {
             &self.config_file,
             &self.init_file,
             &self.index_db,
-            &self.user_dictionary,
             &self.spell_personal_dir,
         ] {
             if let Some(parent) = p.parent() {
@@ -903,8 +896,8 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
          A language selected for the current buffer takes priority over all file and global settings.\n\n\
          Use canonical language codes such as =en_GB=. Hyphenated codes like =en-GB= are also accepted. A bare language code such as =en= selects the only available English dictionary.\n\n\
          *Dictionary paths*\n\n\
-         Dictionaries are discovered automatically. For compatibility with Enchant, words added by the user are saved to =~/.config/enchant/<Lang>.dic= if that file exists. Otherwise, Org Paper uses =~/.config/orgpaper/spell/<Lang>.dic=.\n\n\
-         Set =spell_path= to use specific dictionary files instead. Each path must point to a =.dic= file. An invalid path is reported as an error.\n\n\
+         On Linux, personal dictionaries live under =$XDG_CONFIG_HOME= (default =~/.config=). On macOS, they live under =~/Library/Application Support=. Here =<config>= stands for that base directory. Words added by the user go to =<config>/enchant/<Lang>.dic= when that file exists. Otherwise, Org Paper uses =<config>/orgpaper/spell/<Lang>.dic=.\n\n\
+         =spell_path= names Hunspell dictionaries explicitly. The value is a per-language map, a directory scanned for dictionaries, or a single =.dic= file. An invalid explicit path is reported as an error.\n\n\
          #+begin_src toml\n",
     );
     out.push_str(&one("spell_path", &cfg.spell_path));
@@ -1166,7 +1159,6 @@ mod tests {
             config_file: dir.join("config.toml"),
             init_file: dir.join("init.org"),
             index_db: dir.join("index.sqlite"),
-            user_dictionary: dir.join("user-dictionary.txt"),
             spell_personal_dir: dir.join("spell"),
             enchant_dir: dir.join("enchant"),
             welcome_file: dir.join("welcome.org"),
@@ -1191,7 +1183,6 @@ mod tests {
             config_file: dir.join("config.toml"),
             init_file: dir.join("init.org"),
             index_db: dir.join("index.sqlite"),
-            user_dictionary: dir.join("user-dictionary.txt"),
             spell_personal_dir: dir.join("spell"),
             enchant_dir: dir.join("enchant"),
             welcome_file: dir.join("welcome.org"),
@@ -1216,7 +1207,6 @@ mod tests {
             config_file: dir.join("config.toml"),
             init_file: dir.join("init.org"),
             index_db: dir.join("index.sqlite"),
-            user_dictionary: dir.join("user-dictionary.txt"),
             spell_personal_dir: dir.join("spell"),
             enchant_dir: dir.join("enchant"),
             welcome_file: dir.join("welcome.org"),
@@ -1360,7 +1350,6 @@ mod tests {
             config_file: dir.join("config.toml"),
             init_file: dir.join("init.org"),
             index_db: dir.join("index.sqlite"),
-            user_dictionary: dir.join("user-dictionary.txt"),
             spell_personal_dir: dir.join("spell"),
             enchant_dir: dir.join("enchant"),
             welcome_file: dir.join("welcome.org"),

@@ -11,6 +11,10 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.7.0...HEAD][Unreleased]]
 
+*** Changed
+
+- Personal spell dictionaries are per-language word sets in =config_dir/enchant/<Lang>.dic= and =config_dir/orgpaper/spell/<Lang>.dic=. The shared =user-dictionary.txt= overlay is removed. The file stays on disk. Words stored only there are no longer recognized. Move them into a per-language file to keep them.
+
 ** [[compare:v0.6.0...v0.7.0][0.7.0]] -- 2026-12-22
 
 *** Added
