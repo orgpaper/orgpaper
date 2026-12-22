@@ -1482,6 +1482,79 @@ fn fold_key_on_caret_line(folds: &[FoldRange], lines: &[LineDeco], caret: usize)
     None
 }
 
+/// Active folds as merged `[start, end)` hidden intervals, each
+/// with the outermost fold's key (its header line stays visible).
+/// Nested folds merge into their parent so a snap out of a folded
+/// subtree lands past the whole subtree, not inside the next
+/// nested fold.
+fn merged_fold_intervals(
+    folds: &[FoldRange],
+    active: &HashSet<usize>,
+) -> Vec<(usize, usize, usize)> {
+    let mut ivs: Vec<(usize, usize, usize)> = folds
+        .iter()
+        .filter(|f| active.contains(&f.key))
+        .map(|f| (f.start, f.end, f.key))
+        .collect();
+    ivs.sort_unstable();
+    let mut merged: Vec<(usize, usize, usize)> = Vec::with_capacity(ivs.len());
+    for (s, e, k) in ivs {
+        if let Some(last) = merged.last_mut() {
+            if s < last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e, k));
+    }
+    merged
+}
+
+/// Is `src_start` hidden by any merged fold interval?
+fn fold_hidden(intervals: &[(usize, usize, usize)], src_start: usize) -> bool {
+    let i = intervals.partition_point(|&(s, _, _)| s <= src_start);
+    i > 0 && src_start < intervals[i - 1].1
+}
+
+/// Snap a forward-motion landing out of a folded interval: the
+/// first visible line at/after the interval end, or the end of
+/// the last visible line when the fold runs to the buffer end.
+/// Identity when `pos` is already visible. This keeps Right,
+/// word/paragraph-forward and End from stranding the caret
+/// inside folded (unpainted) text.
+fn snap_pos_forward(pos: usize, intervals: &[(usize, usize, usize)], lines: &[LineDeco]) -> usize {
+    let Some(&(_, end, _)) = intervals.iter().find(|&&(s, e, _)| pos >= s && pos < e) else {
+        return pos;
+    };
+    for l in lines {
+        if l.src_start >= end && !fold_hidden(intervals, l.src_start) {
+            return l.src_start;
+        }
+    }
+    lines
+        .iter()
+        .rev()
+        .find(|l| !fold_hidden(intervals, l.src_start))
+        .map(|l| l.src_end)
+        .unwrap_or(pos)
+}
+
+/// Snap a backward-motion landing out of a folded interval: the
+/// end of the interval's header line (the visible fold-chip
+/// boundary). Identity when `pos` is already visible.
+fn snap_pos_backward(pos: usize, intervals: &[(usize, usize, usize)], lines: &[LineDeco]) -> usize {
+    let Some(&(_, _, key)) = intervals.iter().find(|&&(s, e, _)| pos >= s && pos < e) else {
+        return pos;
+    };
+    lines
+        .iter()
+        .find(|l| l.src_start == key)
+        .map(|l| l.src_end)
+        .unwrap_or(key)
+}
+
 impl EditorView {
     pub fn new(
         buffer: Buffer,
@@ -2459,9 +2532,52 @@ impl EditorView {
             self.folds.remove(&key);
         } else {
             self.folds.insert(key);
+            // Folding over the caret (chevron click with the caret
+            // in the body) would strand it in hidden text: park it
+            // at the header line's end, the visible chip boundary.
+            self.ensure_decorations();
+            if let Some(dec) = self.decorations.clone() {
+                if let Some(f) = dec.folds.iter().find(|f| f.key == key) {
+                    let caret = self.buffer.cursor();
+                    if caret >= f.start && caret < f.end {
+                        let at = dec
+                            .lines
+                            .iter()
+                            .find(|l| l.src_start == key)
+                            .map(|l| l.src_end)
+                            .unwrap_or(key);
+                        self.buffer.collapse(at);
+                    }
+                }
+            }
         }
         self.shape_cache.clear();
         cx.notify();
+    }
+
+    /// Keep a forward-motion landing visible: snap out of any
+    /// folded interval it falls into (see `snap_pos_forward`).
+    fn snap_forward(&self, pos: usize) -> usize {
+        let Some(dec) = &self.decorations else {
+            return pos;
+        };
+        let intervals = merged_fold_intervals(&dec.folds, &self.folds);
+        if intervals.is_empty() {
+            return pos;
+        }
+        snap_pos_forward(pos, &intervals, &dec.lines)
+    }
+
+    /// Backward counterpart of `snap_forward` (header-line end).
+    fn snap_backward(&self, pos: usize) -> usize {
+        let Some(dec) = &self.decorations else {
+            return pos;
+        };
+        let intervals = merged_fold_intervals(&dec.folds, &self.folds);
+        if intervals.is_empty() {
+            return pos;
+        }
+        snap_pos_backward(pos, &intervals, &dec.lines)
     }
 
     /// org-cycle: TAB toggles a fold only when the caret is on the
@@ -2806,11 +2922,14 @@ impl EditorView {
     fn move_left(&mut self, cx: &mut Context<Self>) {
         self.goal_x = None;
         self.yank_span = None;
+        self.ensure_decorations();
         if self.buffer.anchor != self.buffer.head {
             let (s, _) = self.buffer.selection_range();
+            let s = self.snap_backward(s);
             self.buffer.collapse(s);
         } else {
             let prev = prev_grapheme_boundary(&self.buffer.text, self.buffer.head);
+            let prev = self.snap_backward(prev);
             self.buffer.collapse(prev);
         }
         cx.notify();
@@ -2819,25 +2938,33 @@ impl EditorView {
     fn move_right(&mut self, cx: &mut Context<Self>) {
         self.goal_x = None;
         self.yank_span = None;
+        self.ensure_decorations();
         if self.buffer.anchor != self.buffer.head {
             let (_, e) = self.buffer.selection_range();
+            let e = self.snap_forward(e);
             self.buffer.collapse(e);
         } else {
             let next = next_grapheme_boundary(&self.buffer.text, self.buffer.head);
+            // Step out of a folded range instead of into its hidden
+            // text: from the header end Right lands on the first
+            // visible line after the fold.
+            let next = self.snap_forward(next);
             self.buffer.collapse(next);
         }
         cx.notify();
     }
 
     fn select_left(&mut self, cx: &mut Context<Self>) {
+        self.ensure_decorations();
         let prev = prev_grapheme_boundary(&self.buffer.text, self.buffer.head);
-        self.buffer.head = prev;
+        self.buffer.head = self.snap_backward(prev);
         cx.notify();
     }
 
     fn select_right(&mut self, cx: &mut Context<Self>) {
+        self.ensure_decorations();
         let next = next_grapheme_boundary(&self.buffer.text, self.buffer.head);
-        self.buffer.head = next;
+        self.buffer.head = self.snap_forward(next);
         cx.notify();
     }
 
@@ -2899,6 +3026,10 @@ impl EditorView {
         };
         // Current visual position (content coordinates).
         let mut cur_pos: Option<(f32, f32, f32)> = None; // (x, y, line_height)
+        // Last visible entry entirely before the caret: the seed
+        // for recovering when the caret sits inside folded text
+        // (no entry contains it, so Up/Down used to dead-end).
+        let mut prev_pos: Option<(f32, f32, f32)> = None;
         for (ei, entry) in cache.entries.iter().enumerate() {
             let top = cache.y_tops[ei];
             match entry {
@@ -2908,7 +3039,13 @@ impl EditorView {
                     cur_pos = Some((x, y, t.line_height));
                     break;
                 }
-                LayoutEntry::Text(_) => continue,
+                LayoutEntry::Text(t2) => {
+                    if t2.src_end < caret {
+                        let (_row, x, y_local) = t2.position_for_src(t2.src_end);
+                        prev_pos = Some((x, top + y_local, t2.line_height));
+                    }
+                    continue;
+                }
                 LayoutEntry::Table(tv) => {
                     let (s0, mut e0) = entry.src_range();
                     // Exclude the trailing newline after the last row:
@@ -2922,6 +3059,8 @@ impl EditorView {
                             .map(|(x, y)| (x, y, 30.0))
                             .or(Some((0.0, top + 14.0, 28.0)));
                         break;
+                    } else if caret > e0 {
+                        prev_pos = Some((0.0, top + 14.0, 28.0));
                     }
                 }
                 LayoutEntry::Image { .. } => {
@@ -2929,11 +3068,16 @@ impl EditorView {
                     if caret >= s0 && caret <= e0 {
                         cur_pos = Some((0.0, top + 14.0, 28.0));
                         break;
+                    } else if caret > e0 {
+                        prev_pos = Some((0.0, top + 14.0, 28.0));
                     }
                 }
             }
         }
-        let Some((cur_x, y, step)) = cur_pos else {
+        // Caret inside folded text matches no entry: seed from the
+        // nearest preceding visible entry so vertical motion
+        // still moves (down lands past the fold, up above it).
+        let Some((cur_x, y, step)) = cur_pos.or(prev_pos) else {
             return;
         };
         let x = self.goal_x.unwrap_or(cur_x);
@@ -2958,7 +3102,10 @@ impl EditorView {
             return;
         }
         if target_y >= last_bottom {
-            let off = crate::buffer::clamp_boundary(&self.buffer.text, self.buffer.text.len());
+            // End of the last *visible* entry, snapped out of any
+            // trailing fold (raw buffer end may be folded away).
+            let last_end = cache.entries.last().map(|e| e.src_range().1).unwrap_or(0);
+            let off = self.snap_forward(crate::buffer::clamp_boundary(&self.buffer.text, last_end));
             if extend {
                 self.buffer.set_head(off);
             } else {
@@ -3857,7 +4004,8 @@ impl EditorView {
         cx.notify();
     }
     pub fn move_to_buffer_end(&mut self, cx: &mut Context<Self>) {
-        let end = self.buffer.text.len();
+        self.ensure_decorations();
+        let end = self.snap_forward(self.buffer.text.len());
         if self.mark_mode {
             self.buffer.set_head(end);
         } else {
@@ -3943,11 +4091,14 @@ impl EditorView {
     /// Word motion (M-f/M-b, Ctrl+Left/Right); `extend` (Ctrl+Shift)
     /// keeps the anchor and moves the head, like mark mode.
     pub fn move_word_extend(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+        self.ensure_decorations();
         let caret = self.buffer.cursor();
         let target = if forward {
-            word_forward_pos(&self.buffer.text, caret)
+            let t = word_forward_pos(&self.buffer.text, caret);
+            self.snap_forward(t)
         } else {
-            word_backward_pos(&self.buffer.text, caret)
+            let t = word_backward_pos(&self.buffer.text, caret);
+            self.snap_backward(t)
         };
         if extend || self.mark_mode {
             self.buffer.set_head(target);
@@ -3973,11 +4124,14 @@ impl EditorView {
         {
             return;
         }
+        self.ensure_decorations();
         let caret = self.buffer.cursor();
         let target = if forward {
-            next_paragraph_pos(&self.buffer.text, caret)
+            let t = next_paragraph_pos(&self.buffer.text, caret);
+            self.snap_forward(t)
         } else {
-            prev_paragraph_pos(&self.buffer.text, caret)
+            let t = prev_paragraph_pos(&self.buffer.text, caret);
+            self.snap_backward(t)
         };
         if extend || self.mark_mode {
             self.buffer.set_head(target);
@@ -4994,8 +5148,9 @@ impl EditorView {
                 };
             }
         }
-        // Below the end: end of buffer.
-        Some(self.buffer.text.len())
+        // Below the end: end of buffer (snapped out of a trailing
+        // fold whose last lines have no entries).
+        Some(self.snap_forward(self.buffer.text.len()))
     }
 
     fn fold_at(&self, pos: Point<Pixels>) -> Option<usize> {
@@ -8286,6 +8441,24 @@ fn build_layout(
                             h: visual.line_height,
                             key: line.src_start,
                         });
+                        // The "…" chip at the header line's end is a
+                        // fold hit too (click = unfold), at the same
+                        // rect paint_layout draws it (22x16, 8px past
+                        // the last row's text).
+                        if view.folds.contains(&line.src_start) {
+                            if let Some(last_row) = visual.rows.last() {
+                                fold_hits.push(FoldHit {
+                                    x: last_row.x_offset + last_row.width + 8.0,
+                                    y: y_tops[ei]
+                                        + (visual.rows.len().saturating_sub(1)) as f32
+                                            * visual.line_height
+                                        + (visual.line_height - 16.0) / 2.0,
+                                    w: 22.0,
+                                    h: 16.0,
+                                    key: line.src_start,
+                                });
+                            }
+                        }
                     }
                     collect_widgets(view, line, visual, y_tops[ei], content_w, &mut widgets);
                     // Right-edge Recalculate button on #+TBLFM: lines
@@ -10885,6 +11058,69 @@ mod tests {
         assert_eq!(at(26), Some(14), "end of begin line still toggles");
         assert_eq!(at(30), None, "block body no longer toggles");
         assert_eq!(at(38), None, "end line no longer toggles");
+    }
+
+    #[test]
+    fn caret_snaps_out_of_folded_intervals() {
+        // Regression: Right from a folded heading's end stepped
+        // into the hidden body and the caret vanished (no entry
+        // paints it, vertical motion dead-ended). Landings inside
+        // a folded interval now snap forward past it / backward
+        // to the header line end.
+        use crate::decorations::FoldKind;
+        let line = |src_start: usize, src_end: usize| LineDeco {
+            src_start,
+            src_end,
+            block: BlockClass::Body,
+            segs: Vec::new(),
+            hang_src: None,
+            cont_indent: None,
+        };
+        // * H\nbody\n#+begin_src\ncode\n#+end_src\ntail\n
+        let lines = vec![
+            line(0, 3),   // * H
+            line(4, 8),   // body
+            line(9, 20),  // #+begin_src
+            line(21, 25), // code
+            line(26, 34), // #+end_src
+            line(35, 39), // tail
+        ];
+        let folds = vec![
+            FoldRange {
+                key: 0,
+                kind: FoldKind::Subtree,
+                start: 4,
+                end: 35,
+            },
+            FoldRange {
+                key: 9,
+                kind: FoldKind::SrcBlock,
+                start: 21,
+                end: 34,
+            },
+        ];
+        let active: HashSet<usize> = [0, 9].into_iter().collect();
+        let iv = merged_fold_intervals(&folds, &active);
+        // Nested src fold merges into the subtree interval.
+        assert_eq!(iv, vec![(4, 35, 0)]);
+        // Forward from inside the fold (e.g. Right at heading end
+        // stepping to 4) lands on the first visible line after it.
+        assert_eq!(snap_pos_forward(4, &iv, &lines), 35);
+        assert_eq!(snap_pos_forward(22, &iv, &lines), 35);
+        // Backward lands at the header line end (the chip boundary).
+        assert_eq!(snap_pos_backward(22, &iv, &lines), 3);
+        // Visible positions are untouched.
+        assert_eq!(snap_pos_forward(35, &iv, &lines), 35);
+        assert_eq!(snap_pos_backward(3, &iv, &lines), 3);
+        // Unfolded src only: forward from the begin line end
+        // crosses the block body to the line after #+end_src.
+        let iv2 = merged_fold_intervals(&folds, &HashSet::from([9usize]));
+        assert_eq!(iv2, vec![(21, 34, 9)]);
+        assert_eq!(snap_pos_forward(21, &iv2, &lines), 35);
+        assert_eq!(snap_pos_backward(21, &iv2, &lines), 20);
+        // Trailing fold: forward snaps to the last visible line end
+        // (the begin line, since body and end line are hidden).
+        assert_eq!(snap_pos_forward(30, &iv2, &lines[..5]), 20);
     }
 
     fn filled_list(t: &str, caret: usize) -> (usize, usize, String) {
