@@ -1323,6 +1323,21 @@ fn dragged_prev_weight(w_prev: f32, w_next: f32, delta_w: f32) -> f32 {
 }
 
 #[cfg(test)]
+mod buffer_cycle_tests {
+    use super::*;
+
+    #[test]
+    fn next_buffer_index_wraps_both_ways() {
+        assert_eq!(next_buffer_index(0, 3, 1), Some(1));
+        assert_eq!(next_buffer_index(2, 3, 1), Some(0));
+        assert_eq!(next_buffer_index(0, 3, -1), Some(2));
+        assert_eq!(next_buffer_index(1, 3, -1), Some(0));
+        assert_eq!(next_buffer_index(0, 1, 1), Some(0));
+        assert_eq!(next_buffer_index(0, 0, 1), None);
+    }
+}
+
+#[cfg(test)]
 mod split_drag_tests {
     use super::*;
 
@@ -1634,6 +1649,16 @@ pub struct WorkspaceView {
     /// must not be fought by `scroll_to_item` on every render.
     agenda_ensure_frames: u8,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Buffer index `delta` steps from `cur` in a list of `count`
+/// buffers (wraps both ways); `None` when there are no buffers.
+fn next_buffer_index(cur: usize, count: usize, delta: i32) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let n = count as i32;
+    Some((cur as i32 + delta).rem_euclid(n) as usize)
 }
 
 impl WorkspaceView {
@@ -3387,6 +3412,18 @@ impl WorkspaceView {
         self.focus_pane(next, window, cx);
     }
 
+    /// next-buffer / previous-buffer (C-x <right>/<left>): switch
+    /// the focused window to the next/previous buffer in the
+    /// buffer list (Emacs `next-buffer` semantics — buffers, not
+    /// windows; `other-window` on C-x o covers panes).
+    fn cycle_buffer(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = next_buffer_index(self.focused_buffer_idx(), self.editors.len(), delta)
+        else {
+            return;
+        };
+        self.switch_to_buffer(idx, window, cx);
+    }
+
     fn switch_to_buffer(&mut self, buf_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(w) = self.window_of_buffer(buf_idx) {
             self.focus_pane(w, window, cx);
@@ -4644,16 +4681,10 @@ impl WorkspaceView {
                 cx.notify();
             }
             Cmd::NextBuffer => {
-                self.focus_window_by(1, window, cx);
-                self.repeat_mode = true;
-                self.repeat_cmd = Some(cmd);
-                self.repeat_kind = Some(RepeatKind::OtherWindow);
+                self.cycle_buffer(1, window, cx);
             }
             Cmd::PrevBuffer => {
-                self.focus_window_by(-1, window, cx);
-                self.repeat_mode = true;
-                self.repeat_cmd = Some(cmd);
-                self.repeat_kind = Some(RepeatKind::OtherWindow);
+                self.cycle_buffer(-1, window, cx);
             }
             Cmd::Capture => self.open_capture_picker(window, cx),
             Cmd::Refile => self.do_refile_start(window, cx),

@@ -311,8 +311,8 @@ pub fn cmd_info(cmd: Cmd) -> (&'static str, &'static str) {
         Cmd::Redo => ("undo-redo", "Redo"),
         Cmd::Abort => ("keyboard-quit", "Cancel / quit"),
         Cmd::FocusToggle => ("focus-mode", "Toggle focus mode"),
-        Cmd::NextBuffer => ("next-buffer", "Focus next window"),
-        Cmd::PrevBuffer => ("previous-buffer", "Focus previous window"),
+        Cmd::NextBuffer => ("next-buffer", "Switch to next buffer"),
+        Cmd::PrevBuffer => ("previous-buffer", "Switch to previous buffer"),
         Cmd::Capture => ("org-capture", "Capture"),
         Cmd::Refile => ("org-refile", "Refile entry"),
         Cmd::Archive => ("org-archive-subtree", "Archive subtree"),
@@ -454,8 +454,8 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         (vec![C::ctrl_alt_shift("_")], Cmd::Redo),
         (vec![C::ctrl("?")], Cmd::Redo),
         (vec![C::ctrl("g")], Cmd::Abort),
-        (vec![C::ctrl("x"), C::new("n")], Cmd::NextBuffer),
-        (vec![C::ctrl("x"), C::new("p")], Cmd::PrevBuffer),
+        // Emacs: C-x <right>/<left> cycle buffers (bound with the
+        // window commands below).
         (vec![C::ctrl("x"), C::ctrl("s")], Cmd::Save),
         (vec![C::ctrl("x"), C::ctrl("w")], Cmd::SaveAs),
         (vec![C::ctrl("x"), C::new("h")], Cmd::SelectAll),
@@ -478,14 +478,8 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         (vec![C::ctrl("x"), C::new("3")], Cmd::SplitWindowRight),
         (vec![C::ctrl("x"), C::new("up")], Cmd::EnlargeWindow),
         (vec![C::ctrl("x"), C::new("down")], Cmd::ShrinkWindow),
-        (
-            vec![C::ctrl("x"), C::new("right")],
-            Cmd::EnlargeWindowHorizontally,
-        ),
-        (
-            vec![C::ctrl("x"), C::new("left")],
-            Cmd::ShrinkWindowHorizontally,
-        ),
+        (vec![C::ctrl("x"), C::new("right")], Cmd::NextBuffer),
+        (vec![C::ctrl("x"), C::new("left")], Cmd::PrevBuffer),
         (vec![C::ctrl("x"), C::shift("^")], Cmd::EnlargeWindow),
         (vec![C::ctrl("x"), C::new("-")], Cmd::ShrinkWindow),
         // Emacs window.el: "}" enlarges, "{" shrinks (counter-intuitive
@@ -734,6 +728,27 @@ mod tests {
         );
         // Unknown chord unhandled.
         assert_eq!(km.feed(Chord::ctrl("z")), KeyOutcome::Unhandled);
+    }
+
+    #[test]
+    fn buffer_cycling_on_c_x_arrows_not_n_p() {
+        // Emacs binds next/previous-buffer to C-x <right>/<left>;
+        // C-x n/p must not cycle buffers.
+        let mut km = Keymap::new();
+        assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
+        assert_eq!(
+            km.feed(Chord::new("right")),
+            KeyOutcome::Command(Cmd::NextBuffer)
+        );
+        assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
+        assert_eq!(
+            km.feed(Chord::new("left")),
+            KeyOutcome::Command(Cmd::PrevBuffer)
+        );
+        assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
+        assert_eq!(km.feed(Chord::new("n")), KeyOutcome::Unhandled);
+        assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
+        assert_eq!(km.feed(Chord::new("p")), KeyOutcome::Unhandled);
     }
 
     #[test]
