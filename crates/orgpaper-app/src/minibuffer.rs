@@ -341,7 +341,24 @@ impl MiniState {
                         return None;
                     }
                 }
-                fuzzy_score(&query, &c.title).map(|s| (i, s))
+                // The command palette matches the description
+                // (annotation) as well as the command name, like
+                // Emacs `M-x`; annotation-only hits rank slightly
+                // below name hits. Other modes filter on titles
+                // only (file annotations must not match filenames).
+                let title_score = fuzzy_score(&query, &c.title);
+                let ann_score = if self.mode == MiniMode::Palette {
+                    fuzzy_score(&query, &c.annotation)
+                } else {
+                    None
+                };
+                let best = match (title_score, ann_score) {
+                    (Some(t), Some(a)) => Some(t.max(a.saturating_sub(2))),
+                    (Some(t), None) => Some(t),
+                    (None, Some(a)) => Some(a.saturating_sub(2)),
+                    (None, None) => None,
+                };
+                best.map(|s| (i, s))
             })
             .collect();
         // Prescient-style order among fuzzy matches: most-decayed-
@@ -710,6 +727,50 @@ impl MinibufferView {
     pub fn extend_word_right(&mut self) {
         self.selection_active = true;
         self.head = crate::editor::word_forward_pos(&self.state.input, self.head);
+    }
+
+    /// Move the caret to the previous word (Option+Left in the
+    /// macOS system profile; extends the region in mark mode).
+    pub fn move_word_left(&mut self) {
+        let t = crate::editor::word_backward_pos(&self.state.input, self.head);
+        self.move_head(t);
+    }
+
+    /// Move the caret to the next word (Option+Right on macOS).
+    pub fn move_word_right(&mut self) {
+        let t = crate::editor::word_forward_pos(&self.state.input, self.head);
+        self.move_head(t);
+    }
+
+    /// Delete from the caret to the previous word (or the active
+    /// region), as Option+Backspace does in the system profile.
+    pub fn delete_word_backward(&mut self, window: &mut Window) {
+        let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        if a != b {
+            self.replace(a, b, "");
+        } else {
+            let t = crate::editor::word_backward_pos(&self.state.input, self.head);
+            if t < self.head {
+                let head = self.head;
+                self.replace(t, head, "");
+            }
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+    }
+
+    /// Delete from the caret to the next word (Option+Delete).
+    pub fn delete_word_forward(&mut self, window: &mut Window) {
+        let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        if a != b {
+            self.replace(a, b, "");
+        } else {
+            let t = crate::editor::word_forward_pos(&self.state.input, self.head);
+            if t > self.head {
+                let head = self.head;
+                self.replace(head, t, "");
+            }
+        }
+        window.notify_text_input_changed(&self.focus_handle);
     }
 
     /// Current selection range (anchor..head, ordered).
@@ -1909,6 +1970,57 @@ mod tests {
         assert_eq!(st.selected_candidate().unwrap().title, "Quit");
         st.move_selection(1);
         assert_eq!(st.selected_candidate().unwrap().title, "Open file"); // wrap-around
+    }
+
+    #[test]
+    fn palette_matches_annotation_description() {
+        // Palette candidates carry the Emacs command name as the
+        // title and its description as the annotation (both
+        // profiles): typing the description must find the command.
+        let mut st = MiniState::hidden();
+        st.open(
+            MiniMode::Palette,
+            "> ",
+            vec![
+                Candidate::new(
+                    "find-file (Ctrl+O)",
+                    "Open file",
+                    Payload::Command("find-file".into()),
+                ),
+                Candidate::new(
+                    "save-buffer (Ctrl+S)",
+                    "Save buffer",
+                    Payload::Command("save-buffer".into()),
+                ),
+                Candidate::new(
+                    "org-archive-subtree",
+                    "Archive subtree",
+                    Payload::Command("org-archive-subtree".into()),
+                ),
+            ],
+        );
+        st.input = "open file".into();
+        st.refilter();
+        assert_eq!(st.filtered.len(), 1);
+        assert_eq!(st.selected_candidate().unwrap().title, "find-file (Ctrl+O)");
+        // Name matching still works, and non-palette modes do not
+        // match on annotations.
+        st.input = "save-buf".into();
+        st.refilter();
+        assert_eq!(st.filtered.len(), 1);
+        let mut files = MiniState::hidden();
+        files.open(
+            MiniMode::FindFile,
+            "Find file: ",
+            vec![Candidate::new(
+                "notes.org",
+                "Org file",
+                Payload::FilePath(PathBuf::from("/tmp/notes.org")),
+            )],
+        );
+        files.input = "org file".into();
+        files.refilter();
+        assert!(files.filtered.is_empty());
     }
 
     #[test]

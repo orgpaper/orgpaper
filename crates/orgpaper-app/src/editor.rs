@@ -107,10 +107,15 @@ pub fn bind_editor_keys(cx: &mut App) {
         KeyBinding::new("shift-down", EditorSelectDown, Some("Editor")),
         KeyBinding::new("home", EditorHome, Some("Editor")),
         KeyBinding::new("end", EditorEnd, Some("Editor")),
-        // No Cmd/Ctrl-C/X/A/V bindings in the Emacs profile: C-a is
-        // beginning-of-line, C-v page-down, C-y yank, M-w copy, C-w
-        // kill — all via the workspace interceptor. (A future
-        // "system" keymap profile can re-add platform bindings.)
+        // No Cmd/Ctrl-C/X/A/V bindings here: in the Emacs profile
+        // C-a is beginning-of-line, C-v page-down, C-y yank, M-w
+        // copy, C-w kill — all via the workspace interceptor. The
+        // system profile's clipboard/select-all keys are handled
+        // there too (see `handle_keystroke`), so switching profiles
+        // in `init.org` needs no rebinding at startup. Word and
+        // paragraph motion below rides Ctrl on every platform; the
+        // macOS system profile's Option variants are intercepted
+        // in the workspace before these actions can fire.
         KeyBinding::new("pageup", EditorPageUp, Some("Editor")),
         KeyBinding::new("pagedown", EditorPageDown, Some("Editor")),
         KeyBinding::new("enter", EditorNewline, Some("Editor")),

@@ -1,4 +1,7 @@
-//! Emacs keymap engine (v1 profile): normalized chords + a prefix trie.
+//! Keymap engine: normalized chords + a prefix trie, for the
+//! `emacs` and `system` profiles (`keymap_profile` in `init.org`).
+//! `system` resolves per platform: macOS uses Cmd as the primary
+//! modifier, every other platform uses Ctrl.
 //!
 //! GPUI delivers `Keystroke { modifiers, key, key_char }`. On macOS,
 //! Option+letter arrives as `alt=true`, `key` = the unmodified layout
@@ -11,11 +14,11 @@
 //! 2. non-ASCII `key` names (UA layout reports Cyrillic) consult
 //!    the Option-char table ([`OPTION_CHAR_TO_KEY`]) via `key_char`;
 //! 3. a bare `√`/`≈` character arriving as text input (IME-committed),
-//!    treated as Meta+X — only consulted by the interceptor before
-//!    it can be inserted into the document.
+//!    treated as Meta+X — Emacs profile only, consulted by the
+//!    interceptor before it can be inserted into the document.
 //!
 //! The Emacs profile does not claim Cmd (platform) keys at all —
-//! C-x C-s is Save, Cmd+S belongs to a future "system" profile.
+//! C-x C-s is Save there, and Cmd+S belongs to the system profile.
 //! Linux/Wayland delivers clean keysyms, so path 1 covers it.
 
 use std::collections::HashMap;
@@ -26,6 +29,9 @@ use gpui::Keystroke;
 pub struct Chord {
     pub ctrl: bool,
     pub alt: bool,
+    /// GPUI `platform` modifier: Cmd on macOS, Super elsewhere.
+    /// Only the system (macOS) profile claims it.
+    pub cmd: bool,
     pub shift: bool,
     pub key: String,
 }
@@ -35,6 +41,7 @@ impl Chord {
         Chord {
             ctrl: false,
             alt: false,
+            cmd: false,
             shift: false,
             key: key.to_string(),
         }
@@ -54,10 +61,41 @@ impl Chord {
         }
     }
 
+    pub fn cmd(key: &str) -> Chord {
+        Chord {
+            cmd: true,
+            ..Chord::new(key)
+        }
+    }
+
     pub fn ctrl_shift(key: &str) -> Chord {
         Chord {
             ctrl: true,
             shift: true,
+            ..Chord::new(key)
+        }
+    }
+
+    pub fn cmd_shift(key: &str) -> Chord {
+        Chord {
+            cmd: true,
+            shift: true,
+            ..Chord::new(key)
+        }
+    }
+
+    pub fn cmd_alt(key: &str) -> Chord {
+        Chord {
+            cmd: true,
+            alt: true,
+            ..Chord::new(key)
+        }
+    }
+
+    pub fn ctrl_alt(key: &str) -> Chord {
+        Chord {
+            ctrl: true,
+            alt: true,
             ..Chord::new(key)
         }
     }
@@ -76,6 +114,61 @@ impl Chord {
             shift: true,
             ..Chord::new(key)
         }
+    }
+}
+
+/// Whether the shift flag is meaningful for a canonical key: digits
+/// collapse to their shifted symbols (which imply shift), every
+/// other key — letters, symbols, named keys like `tab` — keeps it.
+fn shift_matters(key: &str) -> bool {
+    key.chars()
+        .next()
+        .map(|c| !c.is_ascii_digit())
+        .unwrap_or(false)
+}
+
+/// Keybinding profile selected by `keymap_profile` in `init.org`.
+/// `system` is split at build time: the macOS build claims Cmd
+/// (`platform`) chords, every other build claims Ctrl chords and
+/// never touches Super (which the window manager owns there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeymapProfile {
+    Emacs,
+    SystemMac,
+    SystemOther,
+}
+
+impl KeymapProfile {
+    pub fn from_config(value: &str) -> KeymapProfile {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "system" => {
+                if cfg!(target_os = "macos") {
+                    KeymapProfile::SystemMac
+                } else {
+                    KeymapProfile::SystemOther
+                }
+            }
+            // Unknown values fall back to the Emacs profile rather
+            // than leaving the app without any bindings.
+            _ => KeymapProfile::Emacs,
+        }
+    }
+
+    pub fn is_emacs(&self) -> bool {
+        matches!(self, KeymapProfile::Emacs)
+    }
+
+    pub fn is_system(&self) -> bool {
+        !self.is_emacs()
+    }
+
+    pub fn is_system_mac(&self) -> bool {
+        matches!(self, KeymapProfile::SystemMac)
+    }
+
+    /// Prompt shown in the command palette for this profile.
+    pub fn palette_prompt(&self) -> &'static str {
+        if self.is_emacs() { "M-x " } else { "> " }
     }
 }
 
@@ -161,9 +254,15 @@ pub fn canonical_key(key: &str, shift: bool) -> (String, bool) {
 }
 
 /// Normalize a GPUI keystroke into an Emacs-profile chord.
+#[allow(dead_code)]
+pub fn normalize(ks: &Keystroke) -> Option<Chord> {
+    normalize_for(ks, KeymapProfile::Emacs)
+}
+
+/// Normalize a GPUI keystroke into a chord for `profile`.
 /// Returns `None` for pure modifier presses and unbound-shape keys the
 /// profile does not want to claim (plain typing goes to IME instead).
-pub fn normalize(ks: &Keystroke) -> Option<Chord> {
+pub fn normalize_for(ks: &Keystroke, profile: KeymapProfile) -> Option<Chord> {
     let m = &ks.modifiers;
     if ks.key.len() == 1
         && ks
@@ -175,7 +274,10 @@ pub fn normalize(ks: &Keystroke) -> Option<Chord> {
     {
         return None;
     }
-    if matches!(ks.key.as_str(), "shift" | "ctrl" | "alt" | "cmd" | "fn") {
+    if matches!(
+        ks.key.as_str(),
+        "shift" | "ctrl" | "alt" | "cmd" | "fn" | "super" | "meta"
+    ) {
         return None;
     }
     let mut key = ks.key.to_lowercase();
@@ -196,8 +298,10 @@ pub fn normalize(ks: &Keystroke) -> Option<Chord> {
     // composed Option character as Meta+letter (e.g. Option+Y on a
     // UA layout arriving as ¥ text with key "н"). Unbound Meta
     // letters fall through the trie unhandled, so intentional symbol
-    // typing still reaches the document.
-    if !m.alt && !m.control && !m.platform {
+    // typing still reaches the document. Emacs profile only: in the
+    // system profile Option is a word-motion modifier and composed
+    // characters are ordinary text input.
+    if profile.is_emacs() && !m.alt && !m.control && !m.platform {
         if let Some(kc) = &ks.key_char {
             if let Some(letter) = option_char_to_key(kc) {
                 if kc != &key {
@@ -206,27 +310,33 @@ pub fn normalize(ks: &Keystroke) -> Option<Chord> {
             }
         }
     }
-    // The Emacs profile does not claim Cmd (platform) keys: Cmd+S is
-    // not Save here (C-x C-s is); a future "system" profile can map
-    // them in its own layer.
-    let ctrl = m.control;
-    let alt = m.alt;
-    if !ctrl && !alt {
+    // Modifier claiming is per profile. The Emacs profile does not
+    // claim Cmd (platform) keys: Cmd+S is not Save there (C-x C-s
+    // is). The macOS system profile claims Cmd (and keeps Ctrl/Alt
+    // for chords like Ctrl+Tab); other platforms claim Ctrl/Alt but
+    // never Super, which belongs to the window manager.
+    let (ctrl, alt, cmd) = match profile {
+        KeymapProfile::Emacs => (m.control, m.alt, false),
+        KeymapProfile::SystemMac => (m.control, m.alt, m.platform),
+        KeymapProfile::SystemOther => (m.control, m.alt, false),
+    };
+    if !ctrl && !alt && !cmd {
+        // F11 toggles focus mode in the non-macOS system profile
+        // (it has no modifier chord there to ride on).
+        if profile == KeymapProfile::SystemOther && key == "f11" {
+            return Some(Chord::new("f11"));
+        }
         return None;
     }
     let (key, shift) = canonical_key(&key, m.shift);
     Some(Chord {
         ctrl,
         alt,
-        // Shift matters for letters too (M-o vs M-O); digits collapse
-        // to their shifted symbols via canonical_key above.
-        shift: shift
-            && key.len() == 1
-            && key
-                .chars()
-                .next()
-                .map(|c| !c.is_ascii_digit())
-                .unwrap_or(false),
+        cmd,
+        // Shift matters for letters too (M-o vs M-O), and for named
+        // keys (Ctrl+Shift+Tab); digits collapse to their shifted
+        // symbols via canonical_key above.
+        shift: shift && shift_matters(&key),
         key,
     })
 }
@@ -373,13 +483,8 @@ pub fn raw_chord(ks: &gpui::Keystroke) -> Chord {
     Chord {
         ctrl: m.control,
         alt: m.alt,
-        shift: shift
-            && key.len() == 1
-            && key
-                .chars()
-                .next()
-                .map(|c| !c.is_ascii_digit())
-                .unwrap_or(false),
+        cmd: m.platform,
+        shift: shift && shift_matters(&key),
         key,
     }
 }
@@ -389,11 +494,101 @@ pub fn raw_chord(ks: &gpui::Keystroke) -> Chord {
 /// chord, so the `*` arrives bare (Shift+8) — a still-held Ctrl
 /// is accepted too. `raw_chord` canonicalizes Shift+8 to `*`.
 pub fn is_star_chord(c: &Chord) -> bool {
-    !c.alt && c.key == "*"
+    !c.alt && !c.cmd && c.key == "*"
+}
+
+/// Display name for a canonical key in system-profile notation:
+/// named keys are capitalized, single letters are uppercased.
+fn display_key(key: &str) -> String {
+    match key {
+        "tab" => return "Tab".to_string(),
+        "enter" | "return" => return "Enter".to_string(),
+        "escape" => return "Esc".to_string(),
+        "backspace" => return "Backspace".to_string(),
+        "delete" => return "Delete".to_string(),
+        "space" => return "Space".to_string(),
+        "up" => return "Up".to_string(),
+        "down" => return "Down".to_string(),
+        "left" => return "Left".to_string(),
+        "right" => return "Right".to_string(),
+        "home" => return "Home".to_string(),
+        "end" => return "End".to_string(),
+        "pageup" => return "PageUp".to_string(),
+        "pagedown" => return "PageDown".to_string(),
+        _ => {}
+    }
+    if key.len() > 1 && key.starts_with('f') && key[1..].chars().all(|c| c.is_ascii_digit()) {
+        return key.to_uppercase();
+    }
+    if key.len() == 1
+        && key
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic())
+            .unwrap_or(false)
+    {
+        return key.to_uppercase();
+    }
+    key.to_string()
+}
+
+/// Whether shift is already implied by a shifted symbol key.
+fn shifted_symbol(key: &str) -> bool {
+    key.len() == 1
+        && "<>?:{}|+_~!@#$%^&*()\"'`"
+            .chars()
+            .any(|ch| ch.to_string() == key)
+}
+
+/// Chord display for `profile`: Emacs notation (`C-x`, `M-f`,
+/// `C-_`, `M-<`), macOS symbols (`⌘S`, `⇧⌘P`, `⌥←`-style with
+/// named keys spelled out), or `Ctrl+Shift+P`-style elsewhere.
+/// A chord carrying Cmd always renders in macOS notation.
+pub fn chord_display_for(c: &Chord, profile: KeymapProfile) -> String {
+    if profile == KeymapProfile::SystemMac || c.cmd {
+        let mut s = String::new();
+        if c.ctrl {
+            s.push('⌃');
+        }
+        if c.alt {
+            s.push('⌥');
+        }
+        if c.shift && !shifted_symbol(&c.key) {
+            s.push('⇧');
+        }
+        if c.cmd {
+            s.push('⌘');
+        }
+        s.push_str(&display_key(&c.key));
+        return s;
+    }
+    if profile == KeymapProfile::SystemOther {
+        let mut parts: Vec<&str> = Vec::new();
+        if c.ctrl {
+            parts.push("Ctrl");
+        }
+        if c.alt {
+            parts.push("Alt");
+        }
+        if c.shift && !shifted_symbol(&c.key) {
+            parts.push("Shift");
+        }
+        let key = display_key(&c.key);
+        if parts.is_empty() {
+            return key;
+        }
+        return format!("{}+{key}", parts.join("+"));
+    }
+    chord_display_emacs(c)
 }
 
 /// Emacs-style display of a chord (`C-x`, `M-f`, `C-_`, `M-<`).
+#[allow(dead_code)]
 pub fn chord_display(c: &Chord) -> String {
+    chord_display_for(c, KeymapProfile::Emacs)
+}
+
+fn chord_display_emacs(c: &Chord) -> String {
     let mut s = String::new();
     if c.ctrl {
         s.push_str("C-");
@@ -469,6 +664,7 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
             vec![Chord {
                 ctrl: false,
                 alt: true,
+                cmd: false,
                 shift: true,
                 key: "o".to_string(),
             }],
@@ -503,24 +699,141 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
     ]
 }
 
-/// Parse a key-sequence string from config ("C-c a", "M-x", "C-x C-f")
-/// into chords. Returns None on malformed/empty input.
+/// Bindings for the `system` profile on one platform family.
+/// `P` is Cmd on macOS and Ctrl elsewhere; window/buffer cycling
+/// keeps Ctrl+Tab on both. Commands without a system chord (cycle
+/// TODO via Shift+arrows on a heading, schedule/deadline/clock/
+/// refile/archive, window resize, ...) deliberately have no entry:
+/// they stay reachable from the command palette and the UI. The
+/// full table lives in `docs/keybindings.org`.
+pub fn system_bindings(profile: KeymapProfile) -> Vec<(Vec<Chord>, Cmd)> {
+    use Chord as C;
+    let mac = profile.is_system_mac();
+    // Primary-modifier chord constructors for this platform.
+    let p = |key: &str| {
+        if mac { C::cmd(key) } else { C::ctrl(key) }
+    };
+    let p_shift = |key: &str| {
+        if mac {
+            C::cmd_shift(key)
+        } else {
+            C::ctrl_shift(key)
+        }
+    };
+    let p_alt = |key: &str| {
+        if mac {
+            C::cmd_alt(key)
+        } else {
+            C::ctrl_alt(key)
+        }
+    };
+    let mut out: Vec<(Vec<Chord>, Cmd)> = vec![
+        (vec![p("o")], Cmd::OpenFile),
+        (vec![p_shift("o")], Cmd::OpenDirectory),
+        (vec![p("p")], Cmd::SwitchBuffer),
+        (vec![p_shift("p")], Cmd::CommandPalette),
+        (vec![p("s")], Cmd::Save),
+        (vec![p_shift("s")], Cmd::SaveAs),
+        (vec![p("q")], Cmd::Quit),
+        (vec![p("z")], Cmd::Undo),
+        (vec![p_shift("z")], Cmd::Redo),
+        // Select-all also rides the editor clipboard handling in
+        // the workspace (primary+A); binding it here makes the
+        // palette show the key and covers non-editor surfaces.
+        (vec![p("a")], Cmd::SelectAll),
+        (vec![p("w")], Cmd::DeleteWindow),
+        (vec![C::ctrl("tab")], Cmd::NextBuffer),
+        (
+            vec![Chord {
+                ctrl: true,
+                alt: false,
+                cmd: false,
+                shift: true,
+                key: "tab".to_string(),
+            }],
+            Cmd::PrevBuffer,
+        ),
+        (vec![p_alt("right")], Cmd::OtherWindow),
+        (vec![p_alt("left")], Cmd::PrevWindow),
+        (vec![p("\\")], Cmd::SplitWindowRight),
+        // Shift+backslash arrives as "|" on most layouts and as
+        // "\"+shift on others; bind both spellings.
+        (vec![p_shift("\\")], Cmd::SplitWindowBelow),
+        (vec![p_shift("|")], Cmd::SplitWindowBelow),
+    ];
+    if !mac {
+        // F11 toggles focus mode outside macOS (no chord on macOS).
+        out.push((vec![C::new("f11")], Cmd::FocusToggle));
+        // Ctrl+Y is the traditional redo on Linux/Windows.
+        out.push((vec![C::ctrl("y")], Cmd::Redo));
+    }
+    out
+}
+
+/// All trie bindings for a profile.
+pub fn bindings_for_profile(profile: KeymapProfile) -> Vec<(Vec<Chord>, Cmd)> {
+    match profile {
+        KeymapProfile::Emacs => emacs_bindings(),
+        other => system_bindings(other),
+    }
+}
+
+/// Parse a key-sequence string from config into chords. Emacs
+/// notation ("C-c a", "M-x", "C-x C-f") and system notation
+/// ("Cmd-S", "Ctrl-Shift-P", "Primary-Q") are both accepted;
+/// `Primary-` resolves to Cmd on macOS and Ctrl elsewhere.
+/// Returns None on malformed/empty input.
 pub fn parse_key_seq(s: &str) -> Option<Vec<Chord>> {
     if s.trim().is_empty() {
         return None;
     }
+    fn strip_ci<'a>(rest: &'a str, prefix: &str) -> Option<&'a str> {
+        if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            Some(&rest[prefix.len()..])
+        } else {
+            None
+        }
+    }
     let mut out = Vec::new();
     for tok in s.split_whitespace() {
-        let (mut ctrl, mut alt, mut shift) = (false, false, false);
+        let (mut ctrl, mut alt, mut cmd, mut shift) = (false, false, false, false);
+        // Long-form prefixes (`Cmd-`, `Ctrl-`, ...) spell the key
+        // name in upper case (`Cmd-S`); that is not a shifted key.
+        // Short Emacs forms keep the convention (`M-O` is shifted).
+        let mut long_form = false;
         let mut rest = tok;
         loop {
-            if let Some(r) = rest.strip_prefix("C-") {
+            if let Some(r) = strip_ci(rest, "Primary-") {
+                if cfg!(target_os = "macos") {
+                    cmd = true;
+                } else {
+                    ctrl = true;
+                }
+                long_form = true;
+                rest = r;
+            } else if let Some(r) = strip_ci(rest, "Cmd-").or_else(|| strip_ci(rest, "Super-")) {
+                cmd = true;
+                long_form = true;
+                rest = r;
+            } else if let Some(r) = strip_ci(rest, "Ctrl-") {
+                ctrl = true;
+                long_form = true;
+                rest = r;
+            } else if let Some(r) = strip_ci(rest, "C-") {
                 ctrl = true;
                 rest = r;
-            } else if let Some(r) = rest.strip_prefix("M-") {
+            } else if let Some(r) = strip_ci(rest, "Alt-") {
+                alt = true;
+                long_form = true;
+                rest = r;
+            } else if let Some(r) = strip_ci(rest, "M-") {
                 alt = true;
                 rest = r;
-            } else if let Some(r) = rest.strip_prefix("S-") {
+            } else if let Some(r) = strip_ci(rest, "Shift-") {
+                shift = true;
+                long_form = true;
+                rest = r;
+            } else if let Some(r) = strip_ci(rest, "S-") {
                 shift = true;
                 rest = r;
             } else {
@@ -541,17 +854,12 @@ pub fn parse_key_seq(s: &str) -> Option<Vec<Chord>> {
         } else {
             key_l
         };
-        let (key, shift) = canonical_key(&key, shift || had_upper);
+        let (key, shift) = canonical_key(&key, shift || (had_upper && !long_form));
         out.push(Chord {
             ctrl,
             alt,
-            shift: shift
-                && key.len() == 1
-                && key
-                    .chars()
-                    .next()
-                    .map(|c| !c.is_ascii_digit())
-                    .unwrap_or(false),
+            cmd,
+            shift: shift && shift_matters(&key),
             key,
         });
     }
@@ -569,6 +877,7 @@ pub struct Keymap {
     bindings: HashMap<Vec<Chord>, Cmd>,
     prefixes: HashMap<Vec<Chord>, ()>,
     pending: Vec<Chord>,
+    profile: KeymapProfile,
 }
 
 impl Default for Keymap {
@@ -579,20 +888,36 @@ impl Default for Keymap {
 
 impl Keymap {
     pub fn new() -> Keymap {
-        Keymap::build(emacs_bindings())
+        Keymap::build(emacs_bindings(), KeymapProfile::Emacs)
     }
 
-    /// As above, plus sidebar/inspector/agenda toggle sequences from
-    /// config — bound *only* when the user set them explicitly in
-    /// `init.org` (`sidebar_key` / `inspector_key` / `agenda_key`).
-    /// With no explicit setting there is no keybinding at all (the
-    /// toggles remain available from the modeline and `M-x`).
+    pub fn profile(&self) -> KeymapProfile {
+        self.profile
+    }
+
+    /// Emacs profile plus sidebar/inspector/agenda toggle sequences
+    /// from config — bound *only* when the user set them explicitly
+    /// in `init.org` (`sidebar_key` / `inspector_key` /
+    /// `agenda_key`). With no explicit setting there is no
+    /// keybinding at all (the toggles remain available from the
+    /// modeline and the command palette).
     pub fn new_with_keys(
         agenda_seq: Option<Vec<Chord>>,
         sidebar_seq: Option<Vec<Chord>>,
         inspector_seq: Option<Vec<Chord>>,
     ) -> Keymap {
-        let mut bindings: Vec<(Vec<Chord>, Cmd)> = emacs_bindings()
+        Keymap::new_for_profile(KeymapProfile::Emacs, agenda_seq, sidebar_seq, inspector_seq)
+    }
+
+    /// Keymap for `profile`, plus the opt-in toggle sequences (same
+    /// rule as [`Keymap::new_with_keys`]).
+    pub fn new_for_profile(
+        profile: KeymapProfile,
+        agenda_seq: Option<Vec<Chord>>,
+        sidebar_seq: Option<Vec<Chord>>,
+        inspector_seq: Option<Vec<Chord>>,
+    ) -> Keymap {
+        let mut bindings: Vec<(Vec<Chord>, Cmd)> = bindings_for_profile(profile)
             .into_iter()
             .filter(|(_, cmd)| {
                 !matches!(
@@ -610,10 +935,10 @@ impl Keymap {
         if let Some(seq) = inspector_seq {
             bindings.push((seq, Cmd::InspectorToggle));
         }
-        Keymap::build(bindings)
+        Keymap::build(bindings, profile)
     }
 
-    fn build(all: Vec<(Vec<Chord>, Cmd)>) -> Keymap {
+    fn build(all: Vec<(Vec<Chord>, Cmd)>, profile: KeymapProfile) -> Keymap {
         let mut bindings = HashMap::new();
         let mut prefixes = HashMap::new();
         for (seq, cmd) in all {
@@ -626,6 +951,7 @@ impl Keymap {
             bindings,
             prefixes,
             pending: Vec::new(),
+            profile,
         }
     }
 
@@ -643,7 +969,13 @@ impl Keymap {
             .iter()
             .map(|(seq, cmd)| (seq.clone(), *cmd))
             .collect();
-        out.sort_by_key(|(seq, _)| seq.iter().map(chord_display).collect::<Vec<_>>().join(" "));
+        let profile = self.profile;
+        out.sort_by_key(|(seq, _)| {
+            seq.iter()
+                .map(|c| chord_display_for(c, profile))
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
         out
     }
 
@@ -661,7 +993,13 @@ impl Keymap {
                 out.push((seq.clone(), *cmd));
             }
         }
-        out.sort_by_key(|(seq, _)| seq.iter().map(chord_display).collect::<Vec<_>>().join(" "));
+        let profile = self.profile;
+        out.sort_by_key(|(seq, _)| {
+            seq.iter()
+                .map(|c| chord_display_for(c, profile))
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
         out
     }
 
@@ -784,6 +1122,7 @@ mod tests {
             chord_display(&Chord {
                 ctrl: false,
                 alt: false,
+                cmd: false,
                 shift: true,
                 key: "*".into(),
             }),
@@ -806,6 +1145,7 @@ mod tests {
             chord_display(&Chord {
                 ctrl: false,
                 alt: true,
+                cmd: false,
                 shift: true,
                 key: "o".into()
             }),
@@ -835,6 +1175,7 @@ mod tests {
             Chord {
                 ctrl: false,
                 alt: false,
+                cmd: false,
                 shift: true,
                 key: "*".into(),
             }
@@ -920,6 +1261,123 @@ mod tests {
             key_char: None,
         };
         assert_eq!(normalize(&cmd_s), None);
+    }
+
+    #[test]
+    fn system_profiles_bindings_and_display() {
+        // macOS: Cmd is primary, Ctrl+Tab still cycles buffers,
+        // focus mode has no chord.
+        let mut mac = Keymap::new_for_profile(KeymapProfile::SystemMac, None, None, None);
+        assert_eq!(mac.feed(Chord::cmd("s")), KeyOutcome::Command(Cmd::Save));
+        assert_eq!(
+            mac.feed(Chord::cmd_shift("p")),
+            KeyOutcome::Command(Cmd::CommandPalette)
+        );
+        assert_eq!(
+            mac.feed(Chord::cmd("w")),
+            KeyOutcome::Command(Cmd::DeleteWindow)
+        );
+        assert_eq!(
+            mac.feed(Chord::ctrl("tab")),
+            KeyOutcome::Command(Cmd::NextBuffer)
+        );
+        assert_eq!(
+            mac.feed(Chord {
+                ctrl: true,
+                alt: false,
+                cmd: false,
+                shift: true,
+                key: "tab".into(),
+            }),
+            KeyOutcome::Command(Cmd::PrevBuffer)
+        );
+        assert_eq!(
+            mac.feed(Chord::cmd_alt("right")),
+            KeyOutcome::Command(Cmd::OtherWindow)
+        );
+        assert!(
+            !system_bindings(KeymapProfile::SystemMac)
+                .iter()
+                .any(|(_, c)| *c == Cmd::FocusToggle),
+            "macOS system profile has no focus-mode chord (F11 is other platforms)"
+        );
+        // Other platforms: Ctrl is primary, F11 toggles focus mode,
+        // Ctrl+Y redoes, and Super is never claimed.
+        let mut other = Keymap::new_for_profile(KeymapProfile::SystemOther, None, None, None);
+        assert_eq!(other.feed(Chord::ctrl("s")), KeyOutcome::Command(Cmd::Save));
+        assert_eq!(
+            other.feed(Chord::new("f11")),
+            KeyOutcome::Command(Cmd::FocusToggle)
+        );
+        assert_eq!(other.feed(Chord::ctrl("y")), KeyOutcome::Command(Cmd::Redo));
+        // Display forms.
+        assert_eq!(
+            chord_display_for(&Chord::cmd("s"), KeymapProfile::SystemMac),
+            "⌘S"
+        );
+        assert_eq!(
+            chord_display_for(&Chord::cmd_shift("p"), KeymapProfile::SystemMac),
+            "⇧⌘P"
+        );
+        assert_eq!(
+            chord_display_for(&Chord::ctrl_shift("p"), KeymapProfile::SystemOther),
+            "Ctrl+Shift+P"
+        );
+        assert_eq!(
+            chord_display_for(&Chord::ctrl("tab"), KeymapProfile::SystemOther),
+            "Ctrl+Tab"
+        );
+        assert!(KeymapProfile::from_config("system").is_system());
+        assert_eq!(KeymapProfile::from_config("bogus"), KeymapProfile::Emacs);
+    }
+
+    #[test]
+    fn system_normalize_and_parse() {
+        use gpui::{Keystroke, Modifiers};
+        let cmd_s = Keystroke {
+            modifiers: Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            key: "s".to_string(),
+            key_char: None,
+        };
+        assert_eq!(
+            normalize_for(&cmd_s, KeymapProfile::SystemMac),
+            Some(Chord::cmd("s"))
+        );
+        // The Emacs profile still does not claim Cmd.
+        assert_eq!(normalize_for(&cmd_s, KeymapProfile::Emacs), None);
+        // Bare Option-char translation is Emacs-only: in the system
+        // profile the same keystroke is plain text (no chord).
+        let ua_y = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "н".to_string(),
+            key_char: Some("¥".to_string()),
+        };
+        assert_eq!(normalize_for(&ua_y, KeymapProfile::SystemMac), None);
+        // Ctrl+Shift+Tab keeps its shift (named key).
+        let ctrl_shift_tab = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "tab".to_string(),
+            key_char: None,
+        };
+        let chord = normalize_for(&ctrl_shift_tab, KeymapProfile::SystemOther).unwrap();
+        assert!(chord.ctrl && chord.shift && chord.key == "tab");
+        // Config parsing: system notation and Primary-.
+        assert_eq!(parse_key_seq("Cmd-S"), Some(vec![Chord::cmd("s")]));
+        assert_eq!(
+            parse_key_seq("Ctrl-Shift-P"),
+            Some(vec![Chord::ctrl_shift("p")])
+        );
+        let primary = parse_key_seq("Primary-Q").unwrap();
+        assert_eq!(primary.len(), 1);
+        assert!(primary[0].cmd || primary[0].ctrl);
+        assert_eq!(primary[0].key, "q");
     }
 
     #[test]

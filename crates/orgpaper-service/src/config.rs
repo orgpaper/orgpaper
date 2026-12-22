@@ -150,7 +150,9 @@ pub struct AppConfig {
     pub inspector_key: Option<String>,
     #[serde(default)]
     pub theme: ThemeChoice,
-    /// Keybinding profile name; v1 ships `emacs` only.
+    /// Keybinding profile name: `emacs` (default) or `system`
+    /// (Cmd on macOS, Ctrl on other platforms). See
+    /// `docs/keybindings.org` in the repository for the full table.
     #[serde(default = "default_keymap")]
     pub keymap_profile: String,
     /// Start with global line numbers on (global-line-number-mode).
@@ -863,17 +865,26 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
     out.push_str(
         "#+end_src\n\n\
          * Keybindings\n\n\
-         The keymap profile determines the keyboard shortcuts. Version >= 1 supports only the Emacs profile.\n\n\
-         =sidebar_key= toggles the Files sidebar. =inspector_key= toggles the inspector. =agenda_key= toggles the agenda panel. None of them has a keybinding unless you set one here explicitly.\n\n\
+         The keymap profile determines the keyboard shortcuts. =emacs= (the default) uses Emacs-style keys. =system= uses the platform convention: Cmd on macOS, Ctrl elsewhere. See the repository's =docs/keybindings.org= for the full table of both profiles.\n\n\
+         =sidebar_key= toggles the Files sidebar. =inspector_key= toggles the inspector. =agenda_key= toggles the agenda panel. None of them has a keybinding unless you set one here explicitly. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=).\n\n\
          #+begin_src toml\n",
     );
     out.push_str(&format!(
         "keymap_profile = {}\n",
         quoted(&cfg.keymap_profile)
     ));
-    out.push_str(&key_line("sidebar_key", &cfg.sidebar_key, "C-c s"));
-    out.push_str(&key_line("inspector_key", &cfg.inspector_key, "C-c i"));
-    out.push_str(&key_line("agenda_key", &cfg.agenda_key, "C-c a"));
+    let (sidebar_ex, inspector_ex, agenda_ex) = if cfg.keymap_profile == "system" {
+        if cfg!(target_os = "macos") {
+            ("Cmd-B", "Cmd-I", "Cmd-Shift-A")
+        } else {
+            ("Ctrl-B", "Ctrl-I", "Ctrl-Shift-A")
+        }
+    } else {
+        ("C-c s", "C-c i", "C-c a")
+    };
+    out.push_str(&key_line("sidebar_key", &cfg.sidebar_key, sidebar_ex));
+    out.push_str(&key_line("inspector_key", &cfg.inspector_key, inspector_ex));
+    out.push_str(&key_line("agenda_key", &cfg.agenda_key, agenda_ex));
     out.push_str("#+end_src\n\n");
     out.push_str(
         "* Spelling\n\n\

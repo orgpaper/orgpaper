@@ -28,7 +28,9 @@ use orgpaper_service::{OrgService, ThemeChoice};
 use crate::buffer::Buffer;
 use crate::datefmt::DateLocale;
 use crate::editor::{EditorView, TableContext};
-use crate::keymap::{Chord, Cmd, KeyOutcome, Keymap, normalize};
+use crate::keymap::{
+    Chord, Cmd, KeyOutcome, Keymap, KeymapProfile, chord_display_for, normalize_for,
+};
 use crate::minibuffer::{Candidate, MiniMode, MinibufferView, Payload};
 use crate::scrollbar::ScrollbarVis;
 use crate::theme::{Theme, space};
@@ -55,8 +57,9 @@ impl SbKind {
 fn make_keymap(service: &OrgService) -> Keymap {
     let cfg = service.config();
     // Opt-in keys only: an unset sidebar/inspector/agenda key means
-    // no keybinding (modeline buttons and M-x still work).
-    Keymap::new_with_keys(
+    // no keybinding (modeline buttons and the palette still work).
+    Keymap::new_for_profile(
+        KeymapProfile::from_config(&cfg.keymap_profile),
         cfg.agenda_key
             .as_deref()
             .and_then(crate::keymap::parse_key_seq),
@@ -81,6 +84,7 @@ fn contextual_c_c_completions(ctx: Option<TableContext>) -> Vec<(Vec<Chord>, Cmd
     let star = Chord {
         ctrl: false,
         alt: false,
+        cmd: false,
         shift: true,
         key: "*".into(),
     };
@@ -97,22 +101,50 @@ fn contextual_c_c_completions(ctx: Option<TableContext>) -> Vec<(Vec<Chord>, Cmd
     }
 }
 
-/// Commands that always appear in the `M-x` palette even when they
-/// have no keybinding (the line-number toggles never do; the
+/// Commands that always appear in the command palette even when
+/// they have no keybinding (the line-number toggles never do; the
 /// agenda/sidebar/inspector toggles only when explicitly configured
 /// — in that case they already appear from the bindings list, with
-/// their keys, and are filtered out here by `seen`).
-fn palette_always_commands(seen: &[Cmd]) -> Vec<Cmd> {
-    [
+/// their keys, and are filtered out here by `seen`). Archive has no
+/// chord in either profile, so it comes from here. In the system
+/// profile the Emacs-only chords (schedule/deadline/clock/refile,
+/// mark exchange, window resizing, ...) are unbound, so they are
+/// listed here too and drop out via `seen` whenever they are bound.
+/// Key that toggles the explanation panel in confirm prompts:
+/// `C-h` in the Emacs profile, `?` in the system profile.
+fn confirm_help_key(profile: KeymapProfile) -> &'static str {
+    if profile.is_emacs() { "C-h" } else { "?" }
+}
+
+fn palette_always_commands(seen: &[Cmd], profile: KeymapProfile) -> Vec<Cmd> {
+    let mut always = vec![
         Cmd::LineNumberMode,
         Cmd::GlobalLineNumberMode,
         Cmd::AgendaToggle,
         Cmd::SidebarToggle,
         Cmd::InspectorToggle,
-    ]
-    .into_iter()
-    .filter(|c| !seen.contains(c))
-    .collect()
+        Cmd::Archive,
+    ];
+    if profile.is_system() {
+        always.extend([
+            Cmd::CycleTodo,
+            Cmd::InspectorScheduled,
+            Cmd::InspectorDeadline,
+            Cmd::ClockToggle,
+            Cmd::Refile,
+            Cmd::KillBuffer,
+            Cmd::ExchangeMark,
+            Cmd::DeleteOtherWindows,
+            Cmd::EnlargeWindow,
+            Cmd::ShrinkWindow,
+            Cmd::EnlargeWindowHorizontally,
+            Cmd::ShrinkWindowHorizontally,
+            Cmd::BalanceWindows,
+            Cmd::Abort,
+            Cmd::FocusToggle,
+        ]);
+    }
+    always.into_iter().filter(|c| !seen.contains(c)).collect()
 }
 
 #[cfg(test)]
@@ -168,21 +200,54 @@ mod contextual_completions_tests {
     #[test]
     fn palette_always_lists_unbound_toggles() {
         // Nothing bound (no explicit *_key in init.org): all three
-        // toggles still listed for M-x, without a keybinding.
-        let cmds = palette_always_commands(&[]);
+        // toggles still listed in the palette, without a keybinding.
+        let cmds = palette_always_commands(&[], KeymapProfile::Emacs);
         for cmd in [Cmd::AgendaToggle, Cmd::SidebarToggle, Cmd::InspectorToggle] {
-            assert!(cmds.contains(&cmd), "{cmd:?} missing from M-x palette");
+            assert!(cmds.contains(&cmd), "{cmd:?} missing from palette");
         }
+        // Archive has no chord in either profile: always listed.
+        assert!(cmds.contains(&Cmd::Archive), "archive missing from palette");
+        assert_eq!(
+            crate::keymap::cmd_info(Cmd::Archive).0,
+            "org-archive-subtree"
+        );
         // One explicitly bound: it is already in the bindings list
         // (seen) and must not be duplicated; the rest remain.
-        let cmds = palette_always_commands(&[Cmd::SidebarToggle]);
+        let cmds = palette_always_commands(&[Cmd::SidebarToggle], KeymapProfile::Emacs);
         assert!(!cmds.contains(&Cmd::SidebarToggle));
         assert!(cmds.contains(&Cmd::AgendaToggle));
         assert!(cmds.contains(&Cmd::InspectorToggle));
         // All three bound: none duplicated, line-numbers still there.
-        let cmds =
-            palette_always_commands(&[Cmd::AgendaToggle, Cmd::SidebarToggle, Cmd::InspectorToggle]);
-        assert_eq!(cmds, vec![Cmd::LineNumberMode, Cmd::GlobalLineNumberMode]);
+        let cmds = palette_always_commands(
+            &[Cmd::AgendaToggle, Cmd::SidebarToggle, Cmd::InspectorToggle],
+            KeymapProfile::Emacs,
+        );
+        assert_eq!(
+            cmds,
+            vec![Cmd::LineNumberMode, Cmd::GlobalLineNumberMode, Cmd::Archive]
+        );
+        // System profile: the Emacs-only chords are unbound, so
+        // their commands must still be listed; bound ones drop out.
+        let cmds = palette_always_commands(&[], KeymapProfile::SystemOther);
+        for cmd in [
+            Cmd::CycleTodo,
+            Cmd::InspectorScheduled,
+            Cmd::InspectorDeadline,
+            Cmd::ClockToggle,
+            Cmd::Refile,
+            Cmd::KillBuffer,
+            Cmd::ExchangeMark,
+            Cmd::DeleteOtherWindows,
+            Cmd::Abort,
+            Cmd::FocusToggle,
+        ] {
+            assert!(cmds.contains(&cmd), "{cmd:?} missing from system palette");
+        }
+        let cmds = palette_always_commands(&[Cmd::FocusToggle], KeymapProfile::SystemOther);
+        assert!(
+            !cmds.contains(&Cmd::FocusToggle),
+            "F11-bound focus toggle must not be duplicated"
+        );
     }
 }
 
@@ -2177,7 +2242,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if ks.modifiers.control && !ks.modifiers.alt && ks.key == "g" {
+        let profile = self.keymap.profile();
+        if profile.is_emacs() && ks.modifiers.control && !ks.modifiers.alt && ks.key == "g" {
             // C-g: abort, restore the starting point.
             let origin = self.search_origin;
             self.finish_search(cx);
@@ -2194,15 +2260,35 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
-        if ks.modifiers.control && !ks.modifiers.platform && ks.key == "s" {
-            self.search_backward = false;
-            self.search_jump(true, cx);
-            return true;
-        }
-        if ks.modifiers.control && !ks.modifiers.platform && ks.key == "r" {
-            self.search_backward = true;
-            self.search_jump(true, cx);
-            return true;
+        if profile.is_emacs() {
+            if ks.modifiers.control && !ks.modifiers.platform && ks.key == "s" {
+                self.search_backward = false;
+                self.search_jump(true, cx);
+                return true;
+            }
+            if ks.modifiers.control && !ks.modifiers.platform && ks.key == "r" {
+                self.search_backward = true;
+                self.search_jump(true, cx);
+                return true;
+            }
+        } else {
+            // System profile: Cmd/Ctrl+G and F3 jump to the next
+            // match, with Shift to the previous one.
+            if ks.key == "f3" {
+                self.search_backward = ks.modifiers.shift;
+                self.search_jump(true, cx);
+                return true;
+            }
+            let primary = if profile.is_system_mac() {
+                ks.modifiers.platform && !ks.modifiers.alt
+            } else {
+                ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+            };
+            if primary && ks.key == "g" {
+                self.search_backward = ks.modifiers.shift;
+                self.search_jump(true, cx);
+                return true;
+            }
         }
         if ks.key == "backspace" {
             self.search_query.pop();
@@ -3693,7 +3779,10 @@ impl WorkspaceView {
         if changed {
             self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
             self.open_confirm_yn(
-                &format!("{name} changed on disk; really edit the buffer? (y, n, r or C-h) "),
+                &format!(
+                    "{name} changed on disk; really edit the buffer? (y, n, r or {}) ",
+                    confirm_help_key(self.keymap.profile())
+                ),
                 window,
                 cx,
             );
@@ -4086,9 +4175,11 @@ impl WorkspaceView {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Emacs-style: title is the command name (find-file), the
-        // annotation carries the description and its keybinding.
-        use crate::keymap::{chord_display, cmd_info};
+        // Title is the command name (find-file), the annotation
+        // carries the description; matching considers both (like
+        // Emacs `M-x`), in either profile.
+        use crate::keymap::cmd_info;
+        let profile = self.keymap.profile();
         let mut seen: Vec<Cmd> = Vec::new();
         let mut cands: Vec<Candidate> = Vec::new();
         for (seq, cmd) in self.keymap.bindings_list() {
@@ -4096,7 +4187,11 @@ impl WorkspaceView {
                 continue;
             }
             seen.push(cmd);
-            let keys = seq.iter().map(chord_display).collect::<Vec<_>>().join(" ");
+            let keys = seq
+                .iter()
+                .map(|c| chord_display_for(c, profile))
+                .collect::<Vec<_>>()
+                .join(" ");
             let (name, desc) = cmd_info(cmd);
             cands.push(Candidate::new(
                 format!("{name} ({keys})"),
@@ -4191,7 +4286,7 @@ impl WorkspaceView {
         // user set agenda_key/sidebar_key/inspector_key explicitly
         // (then they already appear above, with their keys, and are
         // not duplicated here).
-        for cmd in palette_always_commands(&seen) {
+        for cmd in palette_always_commands(&seen, profile) {
             let (name, desc) = cmd_info(cmd);
             cands.push(Candidate::new(
                 name,
@@ -4200,7 +4295,13 @@ impl WorkspaceView {
             ));
         }
         cands.sort_by(|a, b| a.title.cmp(&b.title));
-        self.open_minibuffer(MiniMode::Palette, "M-x ", cands, window, cx);
+        self.open_minibuffer(
+            MiniMode::Palette,
+            profile.palette_prompt(),
+            cands,
+            window,
+            cx,
+        );
     }
 
     fn open_buffer_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6508,7 +6609,10 @@ impl WorkspaceView {
             if changed {
                 self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
                 self.open_confirm_yn(
-                    &format!("{name} changed on disk; really edit the buffer? (y, n, r or C-h) "),
+                    &format!(
+                        "{name} changed on disk; really edit the buffer? (y, n, r or {}) ",
+                        confirm_help_key(self.keymap.profile())
+                    ),
                     window,
                     cx,
                 );
@@ -7646,7 +7750,8 @@ impl WorkspaceView {
         prefix: &[Chord],
         cx: &mut Context<Self>,
     ) -> Vec<(Vec<Chord>, Cmd)> {
-        if prefix != [Chord::ctrl("c")] {
+        // The C-c sequences exist only in the Emacs profile.
+        if !self.keymap.profile().is_emacs() || prefix != [Chord::ctrl("c")] {
             return Vec::new();
         }
         let ctx = self.caret_table_context(cx);
@@ -7734,7 +7839,14 @@ impl WorkspaceView {
         match self.caret_table_context(cx) {
             Some(TableContext::FormulaLine { .. }) => self.recalc_line_from_context(cx),
             Some(_) => {}
-            None => self.set_status("C-c C-c can do nothing useful here", cx),
+            None => {
+                let what = if self.keymap.profile().is_emacs() {
+                    "C-c C-c"
+                } else {
+                    "org-ctrl-c-ctrl-c"
+                };
+                self.set_status(format!("{what} can do nothing useful here"), cx)
+            }
         }
         cx.notify();
     }
@@ -8132,17 +8244,30 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        let profile = self.keymap.profile();
         if ks.key == "shift" {
             self.set_shift_held(true, cx);
         }
         // Minibuffer keys first.
         if self.minibuffer.read(cx).is_open() {
             // Confirm prompts answer on a single keypress (y/n/r/s/d/c);
-            // C-h toggles the explanation panel.
+            // C-h (Emacs) or ? (system) toggles the explanation panel.
             if self.minibuffer.read(cx).state.mode == MiniMode::Confirm {
-                if ks.modifiers.control
+                if profile.is_emacs()
+                    && ks.modifiers.control
                     && !ks.modifiers.alt
                     && (ks.key == "h" || ks.key == "backspace")
+                {
+                    self.confirm_help = !self.confirm_help;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if profile.is_system()
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                    && (ks.key == "?" || ks.key_char.as_deref() == Some("?"))
                 {
                     self.confirm_help = !self.confirm_help;
                     cx.stop_propagation();
@@ -8246,8 +8371,14 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
-                "backspace" if is_file && ks.modifiers.control && !ks.modifiers.alt => {
-                    // C-Backspace is the C-w alias in find-file.
+                "backspace"
+                    if is_file
+                        && ks.modifiers.control
+                        && !ks.modifiers.alt
+                        && !profile.is_system_mac() =>
+                {
+                    // C-Backspace is the C-w alias in find-file (on
+                    // macOS system it stays plain word deletion).
                     self.find_file_kill_component(cx);
                     cx.stop_propagation();
                     return;
@@ -8258,7 +8389,7 @@ impl WorkspaceView {
             // The C-x prefix was recorded on the previous
             // keystroke (below); any other key drops it and is
             // then processed normally.
-            if self.minibuffer_ctrl_x_pending {
+            if profile.is_emacs() && self.minibuffer_ctrl_x_pending {
                 self.minibuffer_ctrl_x_pending = false;
                 if ks.key == "h"
                     && !ks.modifiers.control
@@ -8273,10 +8404,11 @@ impl WorkspaceView {
                     return;
                 }
             }
-            if let Some(chord) = normalize(ks) {
+            if let Some(chord) = normalize_for(ks, profile) {
                 // C-Space (set-mark, as in the editor): anchor the
                 // region at the caret; motion then extends it.
-                if ks.modifiers.control
+                if profile.is_emacs()
+                    && ks.modifiers.control
                     && !ks.modifiers.alt
                     && !ks.modifiers.platform
                     && (ks.key == "space" || ks.key == " " || ks.key == "@")
@@ -8288,12 +8420,12 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
-                if chord == Chord::ctrl("x") {
+                if profile.is_emacs() && chord == Chord::ctrl("x") {
                     self.minibuffer_ctrl_x_pending = true;
                     cx.stop_propagation();
                     return;
                 }
-                if chord == Chord::ctrl("g") {
+                if profile.is_emacs() && chord == Chord::ctrl("g") {
                     self.pending_confirm = None;
                     self.close_minibuffer(window, cx);
                     cx.stop_propagation();
@@ -8312,7 +8444,7 @@ impl WorkspaceView {
                 // C-a/C-e/C-b/C-f move the input caret (without
                 // these they fell through to the editor section
                 // below and moved the hidden editor caret).
-                if chord == Chord::ctrl("a") {
+                if profile.is_emacs() && chord == Chord::ctrl("a") {
                     self.minibuffer.update(cx, |mb, mcx| {
                         mb.go_to_start();
                         mcx.notify();
@@ -8320,7 +8452,7 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
-                if chord == Chord::ctrl("e") {
+                if profile.is_emacs() && chord == Chord::ctrl("e") {
                     self.minibuffer.update(cx, |mb, mcx| {
                         mb.go_to_end();
                         mcx.notify();
@@ -8328,7 +8460,7 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
-                if chord == Chord::ctrl("b") {
+                if profile.is_emacs() && chord == Chord::ctrl("b") {
                     self.minibuffer.update(cx, |mb, mcx| {
                         mb.move_left();
                         mcx.notify();
@@ -8336,7 +8468,7 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
-                if chord == Chord::ctrl("f") {
+                if profile.is_emacs() && chord == Chord::ctrl("f") {
                     self.minibuffer.update(cx, |mb, mcx| {
                         mb.move_right();
                         mcx.notify();
@@ -8353,7 +8485,7 @@ impl WorkspaceView {
                 // editor's M-w/C-w/C-y, via the shared kill ring +
                 // system clipboard). No platform Ctrl/Cmd-C/X/V in
                 // the Emacs profile, mirroring the editor.
-                if chord == Chord::alt("w") {
+                if profile.is_emacs() && chord == Chord::alt("w") {
                     // M-w: copy the region, then deactivate it
                     // (collapse to the caret), like editor copy-region.
                     self.minibuffer.update(cx, |mb, mcx| {
@@ -8366,7 +8498,7 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
-                if chord == Chord::ctrl("w") {
+                if profile.is_emacs() && chord == Chord::ctrl("w") {
                     // C-w: kill the region (file modes handled above).
                     self.minibuffer.update(cx, |mb, mcx| {
                         if let Some(killed) = mb.cut_selection(window) {
@@ -8377,7 +8509,7 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     return;
                 }
-                if chord == Chord::ctrl("y") {
+                if profile.is_emacs() && chord == Chord::ctrl("y") {
                     // C-y: yank the kill-ring head (synced from the
                     // system clipboard), replacing the region.
                     self.minibuffer.update(cx, |mb, mcx| {
@@ -8388,6 +8520,120 @@ impl WorkspaceView {
                     });
                     cx.stop_propagation();
                     return;
+                }
+                // System profile clipboard/caret keys over the input
+                // text: primary (Cmd macOS / Ctrl elsewhere) + A/C/X/V,
+                // Cmd+Left/Right to the line ends on macOS, and
+                // words via Option (macOS) / Alt. C-n/C-p above keep
+                // working in every profile, alongside Up/Down.
+                if profile.is_system() {
+                    let mac = profile.is_system_mac();
+                    let primary = if mac { chord.cmd } else { chord.ctrl };
+                    let handled = if primary && !chord.alt && !chord.shift {
+                        match chord.key.as_str() {
+                            "a" => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    mb.select_all();
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "c" => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    if let Some(text) = mb.selected_text() {
+                                        crate::editor::copy_to_kill_ring(mcx, &text);
+                                    }
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "x" => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    if let Some(killed) = mb.cut_selection(window) {
+                                        crate::editor::copy_to_kill_ring(mcx, &killed);
+                                    }
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "v" => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    if let Some(text) = crate::editor::yank_head(mcx) {
+                                        mb.paste_text(window, &text);
+                                    }
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "left" if mac => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    mb.go_to_start();
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "right" if mac => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    mb.go_to_end();
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else if chord.alt && !chord.ctrl && !chord.cmd {
+                        match chord.key.as_str() {
+                            "left" if mac && chord.shift => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    mb.extend_word_left();
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "right" if mac && chord.shift => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    mb.extend_word_right();
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "left" if mac => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    mb.move_word_left();
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "right" if mac => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    mb.move_word_right();
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "backspace" => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    mb.delete_word_backward(window);
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            "delete" => {
+                                self.minibuffer.update(cx, |mb, mcx| {
+                                    mb.delete_word_forward(window);
+                                    mcx.notify();
+                                });
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if handled {
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
             }
             return;
@@ -8486,8 +8732,15 @@ impl WorkspaceView {
         // Emacs repeat-mode with repeat MAPS (not just the last key):
         // after any resize command, ^ } { - v all resize; after
         // other-window, o/O cycle. Any other key exits repeat-mode
-        // and is processed normally.
-        if self.repeat_mode && self.keymap.pending_len() == 0 {
+        // and is processed normally. System-profile commands repeat
+        // by simply pressing their chord again, so stale repeat
+        // state (set by exec_command) is dropped here.
+        if !profile.is_emacs() && self.repeat_mode {
+            self.repeat_mode = false;
+            self.repeat_cmd = None;
+            self.repeat_kind = None;
+        }
+        if profile.is_emacs() && self.repeat_mode && self.keymap.pending_len() == 0 {
             let raw = crate::keymap::raw_chord(ks);
             let repeated = if !raw.ctrl && !raw.alt {
                 match self.repeat_kind {
@@ -8544,7 +8797,7 @@ impl WorkspaceView {
                     return;
                 }
                 self.which_wait = false;
-            } else if raw == Chord::ctrl("h") {
+            } else if profile.is_emacs() && raw == Chord::ctrl("h") {
                 self.which_wait = true;
                 cx.stop_propagation();
                 cx.notify();
@@ -8555,7 +8808,7 @@ impl WorkspaceView {
         // Emacs single-chord editor keys. Skipped while a C-x/C-c
         // prefix is pending (those sequences belong to the keymap
         // trie below — e.g. C-x C-s is Save, not search).
-        if self.keymap.pending_len() == 0 {
+        if profile.is_emacs() && self.keymap.pending_len() == 0 {
             if ks.modifiers.control
                 && !ks.modifiers.alt
                 && !ks.modifiers.platform
@@ -8598,7 +8851,7 @@ impl WorkspaceView {
                 cx.stop_propagation();
                 return;
             }
-            if let Some(chord) = normalize(ks) {
+            if let Some(chord) = normalize_for(ks, profile) {
                 let ed = self.focused_editor();
                 let handled = match chord {
                     c if c == Chord::ctrl("f") => {
@@ -8694,12 +8947,14 @@ impl WorkspaceView {
                         == Chord {
                             ctrl: false,
                             alt: true,
+                            cmd: false,
                             shift: true,
                             key: "<".to_string(),
                         }
                         || c == Chord {
                             ctrl: false,
                             alt: true,
+                            cmd: false,
                             shift: true,
                             key: "¬".to_string(),
                         } =>
@@ -8711,12 +8966,14 @@ impl WorkspaceView {
                         == Chord {
                             ctrl: false,
                             alt: true,
+                            cmd: false,
                             shift: true,
                             key: ">".to_string(),
                         }
                         || c == Chord {
                             ctrl: false,
                             alt: true,
+                            cmd: false,
                             shift: true,
                             key: "≥".to_string(),
                         } =>
@@ -8725,6 +8982,95 @@ impl WorkspaceView {
                         true
                     }
                     _ => false,
+                };
+                if handled {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+
+        // System-profile editor keys, handled here (not via GPUI
+        // KeyBindings) so switching `keymap_profile` in `init.org`
+        // takes effect without rebinding at startup: clipboard and
+        // select-all on the primary modifier, Cmd+Left/Right to the
+        // line ends on macOS, and word/paragraph motion plus word
+        // deletion on Alt (everywhere; Ctrl+arrows on Linux ride the
+        // editor GPUI bindings). Emacs motions (C-f/C-b/..., kill
+        // line/region, yank) are deliberately absent here.
+        if profile.is_system() && self.keymap.pending_len() == 0 {
+            let mac = profile.is_system_mac();
+            let primary_down = if mac {
+                ks.modifiers.platform && !ks.modifiers.alt
+            } else {
+                ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+            };
+            if primary_down && !ks.modifiers.shift && ks.key == "f" {
+                self.start_search(false, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(chord) = normalize_for(ks, profile) {
+                let primary = if mac { chord.cmd } else { chord.ctrl };
+                let ed = self.focused_editor();
+                let handled = if primary && !chord.alt && !chord.shift {
+                    match chord.key.as_str() {
+                        "c" => {
+                            ed.update(cx, |e, ecx| e.copy_selection(window, ecx));
+                            true
+                        }
+                        "x" => {
+                            ed.update(cx, |e, ecx| e.cut_selection(window, ecx));
+                            true
+                        }
+                        "v" => {
+                            ed.update(cx, |e, ecx| e.paste_from_clipboard(window, ecx));
+                            true
+                        }
+                        "a" => {
+                            ed.update(cx, |e, ecx| e.select_all_cmd(ecx));
+                            true
+                        }
+                        "left" if mac => {
+                            ed.update(cx, |e, ecx| e.cmd_home(window, ecx));
+                            true
+                        }
+                        "right" if mac => {
+                            ed.update(cx, |e, ecx| e.cmd_end(window, ecx));
+                            true
+                        }
+                        _ => false,
+                    }
+                } else if chord.alt && !chord.ctrl && !chord.cmd {
+                    match (chord.key.as_str(), chord.shift) {
+                        ("left", shift) => {
+                            ed.update(cx, |e, ecx| e.move_word_extend(false, shift, ecx));
+                            true
+                        }
+                        ("right", shift) => {
+                            ed.update(cx, |e, ecx| e.move_word_extend(true, shift, ecx));
+                            true
+                        }
+                        ("up", shift) => {
+                            ed.update(cx, |e, ecx| e.move_paragraph(false, shift, ecx));
+                            true
+                        }
+                        ("down", shift) => {
+                            ed.update(cx, |e, ecx| e.move_paragraph(true, shift, ecx));
+                            true
+                        }
+                        ("backspace", _) => {
+                            ed.update(cx, |e, ecx| e.kill_word(false, ecx));
+                            true
+                        }
+                        ("delete", _) => {
+                            ed.update(cx, |e, ecx| e.kill_word(true, ecx));
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
                 };
                 if handled {
                     cx.stop_propagation();
@@ -8772,11 +9118,16 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        // Ctrl+RET: new heading after the current subtree (Emacs
-        // `org-insert-heading-respect-content`, bound to C-<return>).
+        // Primary+RET: new heading after the current subtree (Emacs
+        // `org-insert-heading-respect-content`, C-<return>; Cmd+RET
+        // in the macOS system profile, Ctrl+RET elsewhere).
         // Alt+RET: next list item (`org-meta-return` on an item).
-        if ks.key == "enter" && ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
-        {
+        let heading_key = if profile.is_system_mac() {
+            ks.modifiers.platform && !ks.modifiers.alt && !ks.modifiers.control
+        } else {
+            ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+        };
+        if ks.key == "enter" && heading_key {
             let ed = self.focused_editor();
             ed.update(cx, |e, ecx| e.insert_heading_after_subtree(ecx));
             cx.stop_propagation();
@@ -8847,7 +9198,7 @@ impl WorkspaceView {
                 return;
             }
             // Esc does not leave focus mode — the modeline Focus
-            // button (or C-c C-f) toggles it.
+            // button (or its profile keybinding) toggles it.
             return;
         }
 
@@ -8855,7 +9206,11 @@ impl WorkspaceView {
         // org-ctrl-c-star): intercepted before the global trie, like
         // the TAB/RET table keys above, because their meaning
         // depends on the caret — they are not global bindings.
-        if self.keymap.pending_len() == 1 && self.keymap.pending_chords() == vec![Chord::ctrl("c")]
+        // Emacs profile only; system users reach the same actions
+        // from the palette and context menus.
+        if profile.is_emacs()
+            && self.keymap.pending_len() == 1
+            && self.keymap.pending_chords() == vec![Chord::ctrl("c")]
         {
             let raw = crate::keymap::raw_chord(ks);
             // C-c *'s second chord is the bare `*` key (the prefix
@@ -8894,7 +9249,7 @@ impl WorkspaceView {
         let chord_opt = if self.keymap.pending_len() > 0 {
             Some(crate::keymap::raw_chord(ks))
         } else {
-            normalize(ks)
+            normalize_for(ks, profile)
         };
         if let Some(chord) = chord_opt {
             // M-x via bare Option-char (normalize covers alt + key_char).
@@ -11545,11 +11900,12 @@ impl WorkspaceView {
                 row = row.child(div().text_color(t.error).child("(failed)"));
             }
         } else if self.keymap.pending_len() > 0 {
+            let profile = self.keymap.profile();
             let mut seq = self
                 .keymap
                 .pending_chords()
                 .iter()
-                .map(crate::keymap::chord_display)
+                .map(|c| chord_display_for(c, profile))
                 .collect::<Vec<_>>()
                 .join(" ");
             if self.which_wait {
@@ -11673,13 +12029,14 @@ impl WorkspaceView {
             return div().into_any_element();
         }
         let prefix = self.keymap.pending_chords();
+        let profile = self.keymap.profile();
         // Trie bindings plus the contextual C-c sequences the
         // current caret context offers.
         let mut comps = self.keymap.completions(&prefix);
         comps.extend(self.contextual_completions(&prefix, cx));
         comps.sort_by_key(|(seq, _)| {
             seq.iter()
-                .map(crate::keymap::chord_display)
+                .map(|c| chord_display_for(c, profile))
                 .collect::<Vec<_>>()
                 .join(" ")
         });
@@ -11693,7 +12050,7 @@ impl WorkspaceView {
         let mut rows: Vec<(String, String)> = Vec::new();
         for (seq, cmd) in &comps {
             let next = &seq[prefix.len()];
-            let key = crate::keymap::chord_display(next);
+            let key = chord_display_for(next, profile);
             if rows.iter().any(|(k, _)| *k == key) {
                 continue;
             }
@@ -11715,7 +12072,7 @@ impl WorkspaceView {
             .collect();
         let seq_disp = prefix
             .iter()
-            .map(crate::keymap::chord_display)
+            .map(|c| chord_display_for(c, profile))
             .collect::<Vec<_>>()
             .join(" ");
         let mut panel = div()
@@ -13835,7 +14192,11 @@ impl Render for WorkspaceView {
                     } else {
                         "Focus".into()
                     },
-                    "Toggle focus mode (C-c C-f)",
+                    match self.keymap.profile() {
+                        KeymapProfile::Emacs => "Toggle focus mode (C-c C-f)",
+                        KeymapProfile::SystemMac => "Toggle focus mode",
+                        KeymapProfile::SystemOther => "Toggle focus mode (F11)",
+                    },
                     true,
                     None,
                     TitleAction::Focus,
