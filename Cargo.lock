@@ -3684,9 +3684,9 @@ dependencies = [
 [[package]]
 name = "orgpaper-core"
 version = "0.4.0"
-source = "git+https://github.com/orgpaper/orgpaper-core?tag=v0.4.0#75b5ae8d51feada1e73e3eb02f10f48f54725b49"
 dependencies = [
  "orgcst",
+ "regex",
  "serde",
  "unicode-width",
  "xxhash-rust",
@@ -3718,6 +3718,7 @@ dependencies = [
  "spellbook",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
+ "uuid",
  "xxhash-rust",
 ]
 

@@ -14,10 +14,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orgpaper_core::agenda::{AgendaItem, AgendaKind, AgendaView, agenda as core_agenda};
 use orgpaper_core::capture::{CaptureCtx, CaptureTarget, expand as expand_capture, insert_capture};
-use orgpaper_core::config::CoreConfig;
+use orgpaper_core::config::{CoreConfig, FutureRepeats};
 use orgpaper_core::date::{Date, DateTime};
 use orgpaper_core::link::{Resolution, classify_link_for};
-use orgpaper_core::model::{Entry, EntryRef, parse_entries};
+use orgpaper_core::matcher::AgendaMatcher;
+use orgpaper_core::model::{Entry, EntryRef, extract_entries, parse_entries};
 use orgpaper_core::ops::{Edited, Now, OpError};
 use orgpaper_core::spell::SpellChecker as _;
 
@@ -53,8 +54,44 @@ pub struct AgendaHit {
     /// `HH:MM` or `HH:MM-HH:MM` of the driving timestamp, if timed.
     pub time_label: Option<String>,
     /// Agenda line label: "Scheduled:", "Deadline:", "In 2 d.:",
-    /// "Sched.:" (overdue), or "" for plain events/TODO list rows.
+    /// "Sched.:" (overdue), "Sched. 3x:" (repeater fired N times),
+    /// "Day 2/7" (multi-day range events), or "" otherwise.
     pub label: String,
+    /// Effective effort (local or inherited), as written.
+    pub effort: Option<String>,
+    /// Title of the level-1 ancestor (the entry itself at level 1);
+    /// drives the `^` top-headline agenda filter.
+    pub top_headline: String,
+}
+
+/// Which planning slot an operation targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanningSlot {
+    Scheduled,
+    Deadline,
+}
+
+/// One agenda query: a view plus an optional entry matcher and
+/// per-section settings overrides (custom commands).
+#[derive(Debug, Clone)]
+pub struct AgendaQuery {
+    pub view: AgendaView,
+    pub matcher: Option<AgendaMatcher>,
+    pub warning_days: Option<i64>,
+    pub future_repeats: Option<FutureRepeats>,
+    pub dedup: Option<bool>,
+}
+
+impl AgendaQuery {
+    pub fn new(view: AgendaView) -> AgendaQuery {
+        AgendaQuery {
+            view,
+            matcher: None,
+            warning_days: None,
+            future_repeats: None,
+            dedup: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +155,9 @@ pub struct OrgService {
     spell: Mutex<SpellService>,
     watcher_rx: Mutex<Option<mpsc::Receiver<Vec<PathBuf>>>>,
     _watcher: Mutex<Option<WatcherHandle>>,
+    protocol_rx: Mutex<Option<mpsc::Receiver<String>>>,
+    protocol_local: Mutex<Vec<String>>,
+    _protocol_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     known_dirty: Mutex<HashSet<PathBuf>>,
     /// Minibuffer frecency stats (prescient-style): key (`cmd:<name>`,
     /// `file:<path>`, `dir:<path>`) -> (decayed count, last use unix).
@@ -156,6 +196,9 @@ impl OrgService {
             spell: Mutex::new(spell),
             watcher_rx: Mutex::new(None),
             _watcher: Mutex::new(None),
+            protocol_rx: Mutex::new(None),
+            protocol_local: Mutex::new(Vec::new()),
+            _protocol_thread: Mutex::new(None),
             known_dirty: Mutex::new(HashSet::new()),
             frecency: Mutex::new(frecency),
             first_run_welcome,
@@ -350,10 +393,66 @@ impl OrgService {
 
     pub fn index_text(&self, path: &Path, text: &str, hash: u64) -> Result<usize, String> {
         let path = canon_path(path);
-        let entries = parse_entries(text, &path, &self.config().core);
+        let core = self.effective_core_config(&path, text);
+        let doc = orgcst::parse_with(text, &core.parse_config());
+        let entries = extract_entries(&doc, &path, &core);
+        let bodies: Vec<String> = entries.iter().map(|e| entry_body(text, e)).collect();
+        let category = doc.category().map(|s| s.trim().to_string());
         let n = entries.len();
-        self.index.upsert_file(&path, hash, &entries)?;
+        self.index
+            .upsert_file(&path, hash, &entries, &bodies, category.as_deref())?;
         Ok(n)
+    }
+
+    /// The core config effective for one file: the global config
+    /// with `#+SETUPFILE:` TODO sequences merged in (the file's own
+    /// `#+TODO:` lines still win inside its document, per orgcst
+    /// resolution). Setup chains are depth-capped and cycle-safe;
+    /// an unreadable or cyclic setup file leaves the global config
+    /// in effect (the file still indexes).
+    fn effective_core_config(&self, path: &Path, text: &str) -> CoreConfig {
+        let base = self.config().core.clone();
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        visited.insert(canon_path(path));
+        let mut merged: Option<Vec<orgpaper_core::config::TodoSequenceCfg>> = None;
+        let mut queue: Vec<PathBuf> = setup_files_of(text, path);
+        let mut depth = 0;
+        while let Some(p) = queue.first().cloned() {
+            queue.remove(0);
+            let cp = canon_path(&p);
+            if visited.contains(&cp) || depth >= 8 {
+                continue;
+            }
+            visited.insert(cp.clone());
+            depth += 1;
+            let Ok(stext) = fsio::read_text(&p) else {
+                continue;
+            };
+            let sdoc = orgcst::parse_with(&stext, &base.parse_config());
+            let seqs = CoreConfig::sequences_from_orgcst(sdoc.config().todo_sequences());
+            if !seqs.is_empty() {
+                let has_todo_line = stext.lines().any(|l| {
+                    let t = l.trim_start();
+                    t.len() >= 6 && t[..6].eq_ignore_ascii_case("#+todo")
+                });
+                if has_todo_line {
+                    merged = Some(seqs);
+                }
+            }
+            for sub in setup_files_of(&stext, &p) {
+                if !visited.contains(&canon_path(&sub)) {
+                    queue.push(sub);
+                }
+            }
+        }
+        match merged {
+            Some(seqs) => {
+                let mut cfg = base;
+                cfg.todo = seqs;
+                cfg
+            }
+            None => base,
+        }
     }
 
     /// Scan `org_dir`: reindex changed Org files, drop vanished ones.
@@ -384,6 +483,112 @@ impl OrgService {
     }
 
     // -- watcher --------------------------------------------------------------
+
+    /// Start the org-protocol listener: a Unix socket in the data
+    /// dir (`org-protocol.sock`) accepting one URL per line from
+    /// short-lived client processes (the `.desktop` handler simply
+    /// forwards the URL here when an instance is already running;
+    /// see `forward_to_running_instance`).
+    pub fn start_protocol(&self) {
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader};
+            use std::os::unix::net::UnixListener;
+            let dir = crate::config::data_dir();
+            if std::fs::create_dir_all(&dir).is_err() {
+                return;
+            }
+            let sock = dir.join("org-protocol.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = match UnixListener::bind(&sock) {
+                Ok(l) => l,
+                Err(_) => return,
+            };
+            let (tx, rx) = mpsc::channel::<String>();
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { continue };
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok() {
+                        let line = line.trim().to_string();
+                        if !line.is_empty() {
+                            let _ = tx.send(line);
+                        }
+                    }
+                }
+            });
+            if let Ok(mut slot) = self.protocol_rx.lock() {
+                *slot = Some(rx);
+            }
+            if let Ok(mut slot) = self._protocol_thread.lock() {
+                *slot = Some(handle);
+            }
+            // Same-process URL (launched with an org-protocol: arg):
+            // handled by the app via `initial_protocol_url`.
+            let _ = sock;
+        }
+        #[cfg(not(unix))]
+        {}
+    }
+
+    pub fn register_org_protocol(&self, exe: &Path) -> Result<(), String> {
+        self.platform.register_org_protocol(exe)
+    }
+
+    /// Queue a URL received as this process's own launch argument.
+    pub fn queue_protocol_url(&self, url: String) {
+        // Reuse the socket channel when present; otherwise stash it
+        // in the lock slot as a pre-created channel with one item.
+        let mut guard = match self.protocol_rx.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if guard.is_none() {
+            let (tx, rx) = mpsc::channel::<String>();
+            let _ = tx.send(url);
+            *guard = Some(rx);
+        } else {
+            // The listener thread owns the channel sender; queue
+            // locally instead (drained by poll_protocol).
+            if let Ok(mut q) = self.protocol_local.lock() {
+                q.push(url);
+            }
+        }
+    }
+
+    /// Drain queued org-protocol URLs (one per line from clients).
+    pub fn poll_protocol(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(mut q) = self.protocol_local.lock() {
+            out.append(&mut *q);
+        }
+        if let Ok(guard) = self.protocol_rx.lock() {
+            if let Some(rx) = guard.as_ref() {
+                while let Ok(u) = rx.try_recv() {
+                    out.push(u);
+                }
+            }
+        }
+        out
+    }
+
+    /// Forward a URL to a running instance over its socket; when no
+    /// instance answers, returns false (caller launches a new one,
+    /// which receives the URL as its own initial request).
+    pub fn forward_to_running_instance(url: &str) -> bool {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::net::UnixStream;
+            let sock = crate::config::data_dir().join("org-protocol.sock");
+            if let Ok(mut s) = UnixStream::connect(&sock) {
+                let _ = writeln!(s, "{url}");
+                return true;
+            }
+        }
+        false
+    }
 
     pub fn start_watcher(&self, debounce_ms: u64) -> Result<(), String> {
         if self._watcher.lock().map(|w| w.is_some()).unwrap_or(false) {
@@ -637,7 +842,23 @@ impl OrgService {
     // -- agenda / search ------------------------------------------------------
 
     pub fn agenda(&self, view: AgendaView, today: Date) -> Vec<AgendaHit> {
+        self.agenda_query(&AgendaQuery::new(view), today)
+    }
+
+    /// Stuck projects for an explicit projects matcher.
+    pub fn agenda_stuck(&self, matcher: &AgendaMatcher, today: Date) -> Vec<AgendaHit> {
         let cfg = self.config();
+        let entries = self.index.all_entries();
+        let items = orgpaper_core::agenda::stuck_projects(&entries, matcher, today, &cfg.core);
+        self.agenda_hits(&entries, items, &cfg)
+    }
+
+    fn agenda_hits(
+        &self,
+        entries: &[Entry],
+        items: Vec<AgendaItem>,
+        cfg: &crate::config::AppConfig,
+    ) -> Vec<AgendaHit> {
         // org-agenda-files: when configured, agenda only searches
         // those files (paths relative to org_dir unless absolute).
         let files_filter: Option<std::collections::HashSet<PathBuf>> = if cfg
@@ -653,9 +874,6 @@ impl OrgService {
                     .collect(),
             )
         };
-        let entries = self.index.all_entries();
-        let items: Vec<AgendaItem> = core_agenda(&entries, view, today, &cfg.core);
-        let mut category_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
         items
             .into_iter()
             .filter(|it| match &files_filter {
@@ -664,7 +882,7 @@ impl OrgService {
             })
             .map(|it| {
                 let e = &entries[it.entry];
-                let category = agenda_category(e, &entries, self, &mut category_cache);
+                let category = agenda_category(e, self);
                 let time_label = match it.kind {
                     AgendaKind::Scheduled => e.scheduled.as_ref().and_then(fmt_ts_time),
                     AgendaKind::Deadline => e.deadline.as_ref().and_then(fmt_ts_time),
@@ -688,13 +906,135 @@ impl OrgService {
                     category,
                     tags: e.tags_all.clone(),
                     time_label,
+                    effort: e.effective_effort().map(|s| s.to_string()),
+                    top_headline: top_headline_title(entries, it.entry),
                 }
             })
             .collect()
     }
 
+    /// Run one agenda query (view + optional matcher + settings
+    /// overrides) and enrich the hits for display.
+    pub fn agenda_query(&self, query: &AgendaQuery, today: Date) -> Vec<AgendaHit> {
+        let mut cfg = self.config().clone();
+        if let Some(w) = query.warning_days {
+            cfg.core.deadline_warning_days = w;
+        }
+        if let Some(fr) = query.future_repeats {
+            cfg.core.future_repeats = fr;
+        }
+        if let Some(d) = query.dedup {
+            cfg.core.agenda_dedup = d;
+        }
+        let entries = self.index.all_entries();
+        let items = core_agenda(
+            &entries,
+            query.view,
+            today,
+            &cfg.core,
+            query.matcher.as_ref(),
+        );
+        self.agenda_hits(&entries, items, &cfg)
+    }
+
     pub fn search_entries(&self, query: &str) -> Vec<Entry> {
         self.index.search_entries(query)
+    }
+
+    /// Persist the last-used agenda view key (sticky-lite).
+    pub fn save_agenda_state(&self, key: &str) {
+        let p = self.locations.agenda_state_file();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&p, format!("{key}\n"));
+    }
+
+    /// The last-used agenda view key, if any.
+    pub fn load_agenda_state(&self) -> Option<String> {
+        let p = self.locations.agenda_state_file();
+        let s = std::fs::read_to_string(p).ok()?;
+        let key = s.trim().to_string();
+        if key.is_empty() { None } else { Some(key) }
+    }
+
+    /// Full-text body search (`b:` in the search prompt).
+    pub fn search_body(&self, query: &str) -> Vec<crate::index::BodyHit> {
+        self.index.search_body(query)
+    }
+
+    /// Agenda search view (`org-search-view`): entries whose title,
+    /// tags or body match every word (words are Emacs regexps over
+    /// the title, literal terms over tags and body via FTS).
+    /// `agenda_files` scoping applies as for other views.
+    pub fn search_hits(
+        &self,
+        words: &str,
+        todo_only: bool,
+        show_done: bool,
+        today: Date,
+    ) -> Vec<AgendaHit> {
+        let cfg = self.config();
+        let entries = self.index.all_entries();
+        let terms: Vec<String> = words.split_whitespace().map(|s| s.to_string()).collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let title_expr = terms
+            .iter()
+            .map(|t| format!("/{t}/"))
+            .collect::<Vec<_>>()
+            .join("+");
+        let title_matcher = AgendaMatcher::compile(&title_expr).ok();
+        let by_key: HashMap<(PathBuf, usize), usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| ((e.file.clone(), e.start), i))
+            .collect();
+        let mut picked: HashSet<usize> = HashSet::new();
+        for (i, e) in entries.iter().enumerate() {
+            let title_hit = title_matcher
+                .as_ref()
+                .map(|m| m.matches(&entries, i, &cfg.core))
+                .unwrap_or(false);
+            let tag_hit = terms.iter().all(|t| {
+                e.tags_all
+                    .iter()
+                    .any(|tag| tag.to_ascii_lowercase().contains(&t.to_ascii_lowercase()))
+            });
+            if title_hit || tag_hit {
+                picked.insert(i);
+            }
+        }
+        for hit in self.index.search_body(words) {
+            if let Some(&i) = by_key.get(&(hit.entry.file.clone(), hit.entry.start)) {
+                picked.insert(i);
+            }
+        }
+        let mut idxs: Vec<usize> = picked
+            .into_iter()
+            .filter(|&i| {
+                let e = &entries[i];
+                !effectively_commented(&entries, i)
+                    && (!todo_only || e.todo.is_some())
+                    && (show_done || !e.is_done)
+            })
+            .collect();
+        idxs.sort_by(|&a, &b| {
+            entries[a]
+                .file
+                .cmp(&entries[b].file)
+                .then(entries[a].start.cmp(&entries[b].start))
+        });
+        let items = idxs
+            .into_iter()
+            .map(|entry| AgendaItem {
+                entry,
+                kind: AgendaKind::Search,
+                date: today,
+            })
+            .collect();
+        self.agenda_hits(&entries, items, &cfg)
     }
 
     pub fn all_entries(&self) -> Vec<Entry> {
@@ -763,10 +1103,11 @@ impl OrgService {
     fn perform(
         &self,
         path: &Path,
-        f: impl FnOnce(&str) -> Result<Edited, OpError>,
+        f: impl FnOnce(&str, &CoreConfig) -> Result<Edited, OpError>,
     ) -> Result<Edited, String> {
         let (text, hash) = self.read_file(path).map_err(|e| e.to_string())?;
-        let edited = f(&text).map_err(|e| e.to_string())?;
+        let core = self.effective_core_config(path, &text);
+        let edited = f(&text, &core).map_err(|e| e.to_string())?;
         if edited.text != text {
             self.write_file(path, &edited.text, Some(hash))
                 .map_err(|e| e.to_string())?;
@@ -781,15 +1122,63 @@ impl OrgService {
         state: Option<&str>,
         now: Now,
     ) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::set_todo(text, path, &self.config().core, start, state, now)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::set_todo(text, path, core, start, state, now)
         })
     }
 
     pub fn op_cycle_todo(&self, path: &Path, start: usize, now: Now) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::cycle_todo(text, path, &self.config().core, start, now)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::cycle_todo(text, path, core, start, now)
         })
+    }
+
+    pub fn op_set_todo_with_note(
+        &self,
+        path: &Path,
+        start: usize,
+        state: Option<&str>,
+        note: Option<&str>,
+        now: Now,
+    ) -> Result<Edited, String> {
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::set_todo_with_note(text, path, core, start, state, note, now)
+        })
+    }
+
+    /// Whether the transition needs a note prompt first (see core
+    /// `todo_note_requirement`); `None` = no prompt needed.
+    pub fn todo_note_requirement(
+        &self,
+        path: &Path,
+        start: usize,
+        new_state: Option<&str>,
+    ) -> Option<orgpaper_core::ops::NoteRequirement> {
+        let (text, _) = self.read_file(path).ok()?;
+        let core = self.effective_core_config(path, &text);
+        orgpaper_core::ops::todo_note_requirement(&text, path, &core, start, new_state)
+    }
+
+    /// Effective TODO sequences of a file (its own `#+TODO:` lines
+    /// over setup-file over global), for note/state pickers.
+    pub fn file_todo_sequences(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<orgpaper_core::config::TodoSequenceCfg>, String> {
+        let (text, _) = self.read_file(path)?;
+        let core = self.effective_core_config(path, &text);
+        let doc = orgcst::parse_with(&text, &core.parse_config());
+        Ok(CoreConfig::sequences_from_orgcst(
+            doc.config().todo_sequences(),
+        ))
+    }
+
+    pub fn entry_has_running_clock(&self, path: &Path, start: usize) -> bool {
+        let Ok((text, _)) = self.read_file(path) else {
+            return false;
+        };
+        let core = self.effective_core_config(path, &text);
+        orgpaper_core::ops::has_running_clock(&text, &core, start)
     }
 
     pub fn op_cycle_priority(
@@ -798,8 +1187,8 @@ impl OrgService {
         start: usize,
         down: bool,
     ) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::cycle_priority(text, path, &self.config().core, start, down)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::cycle_priority(text, path, core, start, down)
         })
     }
 
@@ -809,8 +1198,8 @@ impl OrgService {
         start: usize,
         priority: Option<orgpaper_core::model::Priority>,
     ) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::set_priority(text, &self.config().core, start, priority)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::set_priority(text, core, start, priority)
         })
     }
 
@@ -820,8 +1209,8 @@ impl OrgService {
         start: usize,
         tags: &[String],
     ) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::set_tags(text, &self.config().core, start, tags)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::set_tags(text, core, start, tags)
         })
     }
 
@@ -832,32 +1221,110 @@ impl OrgService {
         key: &str,
         value: Option<&str>,
     ) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::set_property(text, &self.config().core, start, key, value)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::set_property(text, core, start, key, value)
         })
     }
 
     pub fn op_toggle_checkbox(&self, path: &Path, offset: usize) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::toggle_checkbox(text, &self.config().core, offset)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::toggle_checkbox(text, core, offset)
         })
     }
 
     pub fn op_clock_in(&self, path: &Path, start: usize, now: Now) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::clock_in(text, &self.config().core, start, now)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::clock_in(text, core, start, now)
         })
     }
 
     pub fn op_clock_out(&self, path: &Path, start: usize, now: Now) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::clock_out(text, &self.config().core, start, now)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::clock_out(text, core, start, now)
         })
     }
 
+    pub fn op_clock_cancel(&self, path: &Path, start: usize) -> Result<Edited, String> {
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::clock_cancel(text, core, start)
+        })
+    }
+
+    pub fn op_kill_entry(&self, path: &Path, start: usize) -> Result<Edited, String> {
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::kill_entry(text, path, core, start)
+        })
+    }
+
+    /// Set/clear one planning slot (`SCHEDULED:`/`DEADLINE:`) to a
+    /// plain date (agenda `>`-prompt and Schedule/Deadline actions).
+    pub fn op_set_planning_date(
+        &self,
+        path: &Path,
+        start: usize,
+        slot: PlanningSlot,
+        date: Option<Date>,
+    ) -> Result<Edited, String> {
+        use orgcst::SlotPatch;
+        let patch: orgpaper_core::model::TimestampData = match date {
+            Some(d) => orgpaper_core::model::TimestampData::simple(d),
+            None => orgpaper_core::model::TimestampData::simple(Date::new(2000, 1, 1).unwrap()),
+        };
+        self.perform(path, move |text, core| {
+            let sp = match date {
+                Some(_) => SlotPatch::Set(patch.clone()),
+                None => SlotPatch::Clear,
+            };
+            let (sched, dead, closed) = match slot {
+                PlanningSlot::Scheduled => (sp, SlotPatch::Keep, SlotPatch::Keep),
+                PlanningSlot::Deadline => (SlotPatch::Keep, sp, SlotPatch::Keep),
+            };
+            orgpaper_core::ops::set_planning(text, core, start, sched, dead, closed)
+        })
+    }
+
+    pub fn op_shift_planning(
+        &self,
+        path: &Path,
+        start: usize,
+        slot: PlanningSlot,
+        delta_days: i64,
+    ) -> Result<Edited, String> {
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::shift_planning(
+                text,
+                path,
+                core,
+                start,
+                match slot {
+                    PlanningSlot::Scheduled => orgpaper_core::ops::PlanningSlot::Scheduled,
+                    PlanningSlot::Deadline => orgpaper_core::ops::PlanningSlot::Deadline,
+                },
+                delta_days,
+            )
+        })
+    }
+
+    pub fn op_add_note(
+        &self,
+        path: &Path,
+        start: usize,
+        note: &str,
+        now: Now,
+    ) -> Result<Edited, String> {
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::add_note(text, core, start, note, now)
+        })
+    }
+
+    /// A fresh UUID for `:ID:` properties (`org-id-new`).
+    pub fn new_uuid() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
     pub fn op_update_cookies(&self, path: &Path) -> Result<Edited, String> {
-        self.perform(path, |text| {
-            orgpaper_core::ops::update_statistics_cookies(text, &self.config().core)
+        self.perform(path, |text, core| {
+            orgpaper_core::ops::update_statistics_cookies(text, core)
         })
     }
 
@@ -919,6 +1386,26 @@ impl OrgService {
         let inserted = insert_capture(&existing, &self.config().core, &target, &expanded);
         self.write_file(&file, &inserted.text, Some(hash))
             .map_err(|e| e.to_string())?;
+        // `capture_id = "id"`: stamp a fresh :ID: on the captured
+        // entry when it has none, so it can be linked reliably.
+        if self.config().capture_id == "id" {
+            let core = self.effective_core_config(&file, &inserted.text);
+            let entries = parse_entries(&inserted.text, &file, &core);
+            if let Some(e) = entries.iter().rev().find(|e| e.start <= inserted.cursor) {
+                if e.id.is_none() {
+                    if let Ok(edited) = orgpaper_core::ops::set_property(
+                        &inserted.text,
+                        &core,
+                        e.start,
+                        "ID",
+                        Some(&Self::new_uuid()),
+                    ) {
+                        let h2 = fsio::hash_text(&inserted.text);
+                        let _ = self.write_file(&file, &edited.text, Some(h2));
+                    }
+                }
+            }
+        }
         Ok((file, inserted.cursor))
     }
 
@@ -1347,62 +1834,122 @@ fn fmt_ts_time(ts: &orgpaper_core::model::TimestampData) -> Option<String> {
     })
 }
 
-/// Agenda category for an entry: inherited `:CATEGORY:` property
-/// (deepest ancestor wins), else the file's `#+CATEGORY:`, else the
-/// file stem (Emacs org-agenda rules).
-fn agenda_category(
-    e: &Entry,
-    entries: &[Entry],
-    svc: &OrgService,
-    cache: &mut HashMap<PathBuf, Option<String>>,
-) -> String {
-    let own_or_ancestor = |ent: &Entry| {
-        ent.properties
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("CATEGORY"))
-            .map(|(_, v)| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
-    if let Some(c) = own_or_ancestor(e) {
+/// Agenda category for an entry (Emacs rules): the effective
+/// `:CATEGORY:` property (own, else inherited from the deepest
+/// ancestor, else file-level defaults — all resolved by the model),
+/// else the file's indexed `#+CATEGORY:`, else the file stem. No
+/// file is re-read here: the category is indexed at upsert time.
+fn agenda_category(e: &Entry, svc: &OrgService) -> String {
+    if let Some(c) = e
+        .effective_property("CATEGORY")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
         return c;
     }
-    let mut best: Option<(usize, String)> = None;
-    for a in entries {
-        if a.file == e.file && a.start < e.start && a.subtree_end > e.start && a.level < e.level {
-            if let Some(c) = own_or_ancestor(a) {
-                if best
-                    .as_ref()
-                    .map(|(lvl, _)| a.level >= *lvl)
-                    .unwrap_or(true)
-                {
-                    best = Some((a.level, c));
-                }
-            }
-        }
-    }
-    if let Some((_, c)) = best {
+    if let Some(c) = svc.index.file_category(&e.file) {
         return c;
-    }
-    let file_cat = cache.entry(e.file.clone()).or_insert_with(|| {
-        let Ok((text, _)) = svc.read_file(&e.file) else {
-            return None;
-        };
-        let mut found = None;
-        for line in text.lines() {
-            let t = line.trim_start();
-            if t.len() >= 10 && t[..10].eq_ignore_ascii_case("#+category") {
-                found = Some(t[10..].trim().trim_matches('"').to_string());
-            }
-        }
-        found
-    });
-    if let Some(c) = file_cat {
-        return c.clone();
     }
     e.file
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "General".to_string())
+}
+
+/// Level-1 ancestor title of `entries[idx]` (itself at level 1).
+fn top_headline_title(entries: &[Entry], idx: usize) -> String {
+    let e = &entries[idx];
+    if e.level == 1 {
+        return e.title.clone();
+    }
+    let mut top = String::new();
+    for a in &entries[..idx] {
+        if a.file == e.file && a.level == 1 && a.start < e.start && e.start < a.subtree_end {
+            top = a.title.clone();
+        }
+    }
+    top
+}
+
+/// The entry's own-section-plus-subtree text between the heading
+/// line and the subtree end, minus the planning line and the
+/// PROPERTIES drawer — the FTS body. Raw (un-normalized) so byte
+/// offsets into the file stay meaningful.
+fn entry_body(text: &str, e: &Entry) -> String {
+    let slice = &text[e.heading_end.min(text.len())..e.subtree_end.min(text.len())];
+    let mut lines = slice.lines();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut first = true;
+    let mut in_properties = false;
+    for line in &mut lines {
+        let t = line.trim_start();
+        if first {
+            first = false;
+            let up = t.to_ascii_uppercase();
+            if up.starts_with("SCHEDULED:")
+                || up.starts_with("DEADLINE:")
+                || up.starts_with("CLOSED:")
+            {
+                continue;
+            }
+        }
+        if in_properties {
+            if t.eq_ignore_ascii_case(":END:") {
+                in_properties = false;
+            }
+            continue;
+        }
+        if t.eq_ignore_ascii_case(":PROPERTIES:") {
+            in_properties = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+/// `#+SETUPFILE:` targets declared before the first heading,
+/// resolved relative to the declaring file (with `%s` = the
+/// declaring file's name, as Org does).
+fn setup_files_of(text: &str, of_file: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with('*') {
+            break;
+        }
+        if t.len() >= 11 && t[..11].eq_ignore_ascii_case("#+setupfile") {
+            let raw = t[11..].trim().trim_matches('"').trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let stem = of_file
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let expanded = raw.replace("%s", &stem);
+            let p = expand_tilde_path(&expanded);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                of_file
+                    .parent()
+                    .map(|d| d.join(p))
+                    .unwrap_or_else(|| PathBuf::from(expanded))
+            };
+            out.push(resolved);
+        }
+    }
+    out
+}
+
+fn expand_tilde_path(s: &str) -> PathBuf {
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(s)
 }
 
 fn agenda_label(
@@ -1429,13 +1976,71 @@ fn agenda_label(
             let Some(ts) = &e.scheduled else {
                 return "Scheduled:".to_string();
             };
+            // Repeater count: occurrences fired up to this one
+            // (base occurrence counts as the first firing).
+            if ts.repeater.is_some() {
+                if let (Some(base), Some(occ)) = (
+                    ts.date_parsed(),
+                    orgpaper_core::agenda::latest_on_or_before(ts, date),
+                ) {
+                    let fired = orgpaper_core::agenda::occurrences_in(ts, base, occ).len();
+                    if fired >= 2 && occ >= base {
+                        return format!("Sched. {fired}x:");
+                    }
+                }
+            }
             match orgpaper_core::agenda::latest_on_or_before(ts, date) {
                 Some(occ) if occ < date => "Sched.:".to_string(),
                 _ => "Scheduled:".to_string(),
             }
         }
+        AgendaKind::Timestamp => {
+            // Multi-day range events: "Day k/N" within the range.
+            for ts in &e.body_timestamps {
+                if !ts.is_range {
+                    continue;
+                }
+                let Some(end_s) = &ts.end_date else {
+                    continue;
+                };
+                let start_s = &ts.date;
+                let (Some(start), Some(end)) = (
+                    orgpaper_core::date::Date::parse(start_s),
+                    orgpaper_core::date::Date::parse(end_s),
+                ) else {
+                    continue;
+                };
+                let total = end.to_days() - start.to_days() + 1;
+                if total > 1 && date >= start && date <= end {
+                    let day = date.to_days() - start.to_days() + 1;
+                    return format!("Day {day}/{total}");
+                }
+            }
+            String::new()
+        }
         _ => String::new(),
     }
+}
+
+fn effectively_commented(entries: &[Entry], i: usize) -> bool {
+    let e = &entries[i];
+    if e.commented {
+        return true;
+    }
+    let mut j = i;
+    while j > 0 {
+        j -= 1;
+        let a = &entries[j];
+        if a.file == e.file
+            && a.start < e.start
+            && e.start < a.subtree_end
+            && a.level < e.level
+            && a.commented
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_org_path(org_dir: &Path, file: &str) -> PathBuf {

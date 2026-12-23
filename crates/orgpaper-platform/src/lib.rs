@@ -135,6 +135,13 @@ pub trait Platform: Send + Sync {
     fn native_menu_supported(&self) -> bool {
         false
     }
+
+    /// Register the `org-protocol:` URL scheme handler for this app
+    /// (best effort; e.g. a Linux `.desktop` entry pointing back at
+    /// the running binary). Default: unsupported here.
+    fn register_org_protocol(&self, _exe: &Path) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Environment-based locale id: `LC_ALL` (the override everything)

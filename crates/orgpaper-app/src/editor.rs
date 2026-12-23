@@ -1831,9 +1831,37 @@ impl EditorView {
             }
         };
         if !self.folds_seeded {
+            // `#+STARTUP: overview|folded` folds every heading;
+            // `content|showall|showeverything` opens everything
+            // (and suppresses the drawer default below). Other
+            // STARTUP values are ignored (documented gap).
+            let startup = doc_rc
+                .keywords()
+                .filter(|kw| kw.key_eq("startup"))
+                .filter_map(|kw| {
+                    doc_rc
+                        .slice(kw.value().content_range())
+                        .split_whitespace()
+                        .next()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                })
+                .last();
+            let startup_open_all = matches!(
+                startup.as_deref(),
+                Some("content" | "showall" | "showeverything")
+            );
+            if matches!(startup.as_deref(), Some("overview" | "folded")) {
+                for task in doc_rc.tasks() {
+                    if let Some(outline) = task.as_outline() {
+                        let hs =
+                            u32::from(orgcst::AstNode::range(&outline.heading()).start()) as usize;
+                        self.folds.insert(hs);
+                    }
+                }
+            }
             // Drawers start folded (PROPERTIES included) unless the
-            // fold_drawers setting is off.
-            if self.core_cfg.fold_drawers {
+            // fold_drawers setting is off or STARTUP opens all.
+            if self.core_cfg.fold_drawers && !startup_open_all {
                 for f in &dec.folds {
                     if f.kind == crate::decorations::FoldKind::Drawer {
                         self.folds.insert(f.key);

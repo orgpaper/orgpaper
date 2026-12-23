@@ -7,5 +7,10 @@ pub mod service;
 pub mod spell;
 pub mod watcher;
 
-pub use config::{AppConfig, Locations, SpellSaveLanguages, ThemeChoice};
-pub use service::{AgendaHit, FileEntry, OrgService, ServiceEvent, now_utc};
+pub use config::{
+    AgendaCommandCfg, AgendaSettingsCfg, AppConfig, Locations, SpellSaveLanguages, ThemeChoice,
+};
+pub use index::BodyHit;
+pub use service::{
+    AgendaHit, AgendaQuery, FileEntry, OrgService, PlanningSlot, ServiceEvent, now_utc,
+};

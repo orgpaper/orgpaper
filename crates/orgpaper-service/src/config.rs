@@ -114,6 +114,67 @@ impl<'de> Deserialize<'de> for SpellPathConfig {
     }
 }
 
+/// Per-section settings of an agenda command entry. All fields are
+/// optional overrides of the global core settings for that section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgendaSettingsCfg {
+    #[serde(default)]
+    pub dedup: Option<bool>,
+    #[serde(default, rename = "warning-days")]
+    pub warning_days: Option<i64>,
+    /// `all | next | none` (`org-agenda-show-future-repeats`).
+    #[serde(default, rename = "future-repeats")]
+    pub future_repeats: Option<String>,
+    #[serde(default, rename = "show-done")]
+    pub show_done: Option<bool>,
+}
+
+/// One declarative agenda command (`[[agenda_command]]` tables, the
+/// analogue of Emacs `org-agenda-custom-commands`). No code: only a
+/// view type, a matcher string and settings. `type = "block"` with
+/// `parts` builds a composite multi-section agenda.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgendaCommandCfg {
+    pub key: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `agenda | todo | alltodo | tags | tags-todo | search | stuck | block`.
+    #[serde(rename = "type")]
+    pub typ: String,
+    /// Matcher / keyword expression for the searching types.
+    #[serde(default, rename = "match")]
+    pub match_: String,
+    /// Span for `agenda` sections: `day|week|fortnight|month|year` or days.
+    #[serde(default)]
+    pub span: Option<orgpaper_core::config::AgendaSpan>,
+    /// `today | monday` anchoring for `agenda` sections.
+    #[serde(default, rename = "start-day")]
+    pub start_day: Option<String>,
+    #[serde(default)]
+    pub settings: Option<AgendaSettingsCfg>,
+    /// Block parts (`[[agenda_command.parts]]`).
+    #[serde(default)]
+    pub parts: Vec<AgendaCommandCfg>,
+}
+
+impl AgendaCommandCfg {
+    /// Display name: configured, else built from type + match.
+    pub fn display_name(&self) -> String {
+        if let Some(n) = &self.name {
+            if !n.is_empty() {
+                return n.clone();
+            }
+        }
+        if self.match_.is_empty() {
+            self.typ.clone()
+        } else {
+            format!("{} {}", self.typ, self.match_)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureTemplateCfg {
     /// Single-key selector used by the capture(minibuffer) UI.
@@ -191,6 +252,12 @@ pub struct AppConfig {
     pub agenda_key: Option<String>,
     #[serde(default = "default_capture_templates")]
     pub capture_templates: Vec<CaptureTemplateCfg>,
+    /// Custom agenda commands (`[[agenda_command]]` tables).
+    #[serde(default)]
+    pub agenda_commands: Vec<AgendaCommandCfg>,
+    /// Add an `:ID:` property to captured entries (`off | id`).
+    #[serde(default = "default_capture_id")]
+    pub capture_id: String,
     #[serde(default, deserialize_with = "expand_tilde_list")]
     pub pinned_docs: Vec<PathBuf>,
     #[serde(default, deserialize_with = "expand_tilde_list")]
@@ -257,6 +324,10 @@ fn default_keymap() -> String {
     "emacs".to_string()
 }
 
+fn default_capture_id() -> String {
+    "off".to_string()
+}
+
 pub fn default_home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
@@ -316,6 +387,8 @@ impl Default for AppConfig {
             spell_path: Default::default(),
             spell_save_languages: SpellSaveLanguages::default(),
             capture_templates: default_capture_templates(),
+            agenda_commands: Vec::new(),
+            capture_id: default_capture_id(),
             pinned_docs: Vec::new(),
             recent_files: Vec::new(),
             core: CoreConfig::default(),
@@ -383,6 +456,15 @@ impl Locations {
             .parent()
             .map(|p| p.join("frecency.tsv"))
             .unwrap_or_else(|| PathBuf::from("frecency.tsv"))
+    }
+
+    /// Last-used agenda command (sticky-lite): the data dir, like
+    /// frecency — machine-local UI state, rewritten on view change.
+    pub fn agenda_state_file(&self) -> PathBuf {
+        self.index_db
+            .parent()
+            .map(|p| p.join("agenda-state.txt"))
+            .unwrap_or_else(|| PathBuf::from("agenda-state.txt"))
     }
 
     pub fn ensure_dirs(&self) -> Result<(), String> {
@@ -776,6 +858,11 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
     ));
     behavior_toml.push_str(&one("future_repeats", &cfg.core.future_repeats));
     behavior_toml.push_str(&one("agenda_dedup", &cfg.core.agenda_dedup));
+    behavior_toml.push_str(&one("agenda_span", &cfg.core.agenda_span));
+    behavior_toml.push_str(&one("log_into_drawer", &cfg.core.log_into_drawer));
+    behavior_toml.push_str(&one("log_state_time", &cfg.core.log_state_time));
+    behavior_toml.push_str(&one("stuck_match", &cfg.core.stuck_match));
+    behavior_toml.push_str(&one("stuck_next", &cfg.core.stuck_next));
     behavior_toml.push_str(&one("tag_inheritance", &cfg.core.tag_inheritance));
     behavior_toml.push_str(&one(
         "tags_exclude_from_inheritance",
@@ -797,7 +884,53 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         &cfg.core.checkbox_hierarchical_statistics,
     ));
 
-    let mut capture_toml = String::new();
+    fn render_agenda_command(cmd: &AgendaCommandCfg, header: &str, out: &mut String) {
+        out.push_str(&format!("{header}\n"));
+        out.push_str(&format!("key = {}\n", quoted(&cmd.key)));
+        if let Some(n) = &cmd.name {
+            out.push_str(&format!("name = {}\n", quoted(n)));
+        }
+        out.push_str(&format!("type = {}\n", quoted(&cmd.typ)));
+        if !cmd.match_.is_empty() {
+            out.push_str(&format!("match = {}\n", quoted(&cmd.match_)));
+        }
+        if let Some(span) = &cmd.span {
+            match span {
+                orgpaper_core::config::AgendaSpan::Custom(n) => {
+                    out.push_str(&format!("span = {n}\n"))
+                }
+                other => out.push_str(&format!("span = {}\n", quoted(&other.name()))),
+            }
+        }
+        if let Some(sd) = &cmd.start_day {
+            out.push_str(&format!("start-day = {}\n", quoted(sd)));
+        }
+        if let Some(s) = &cmd.settings {
+            out.push_str("[settings]\n");
+            if let Some(v) = s.dedup {
+                out.push_str(&format!("dedup = {v}\n"));
+            }
+            if let Some(v) = s.warning_days {
+                out.push_str(&format!("warning-days = {v}\n"));
+            }
+            if let Some(v) = &s.future_repeats {
+                out.push_str(&format!("future-repeats = {}\n", quoted(v)));
+            }
+            if let Some(v) = s.show_done {
+                out.push_str(&format!("show-done = {v}\n"));
+            }
+        }
+        for part in &cmd.parts {
+            render_agenda_command(part, "[[agenda_command.parts]]", out);
+        }
+        out.push('\n');
+    }
+    let mut agenda_commands_toml = String::new();
+    for c in &cfg.agenda_commands {
+        render_agenda_command(c, "[[agenda_command]]", &mut agenda_commands_toml);
+    }
+
+    let mut capture_toml = format!("capture_id = {}\n\n", quoted(&cfg.capture_id));
     for t in &cfg.capture_templates {
         capture_toml.push_str("[[capture_templates]]\n");
         capture_toml.push_str(&format!(
@@ -928,10 +1061,12 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         "#+end_src\n\n\
          * Agenda\n\n\
          =agenda_files= lists the files searched by the agenda. Paths are relative to =org_dir= unless they are absolute.\n\n\
-         =agenda_key= toggles the agenda panel (see Keybindings above).\n\n\
+         =agenda_key= opens the agenda dispatcher (see Keybindings above).\n\n\
+         Custom agenda commands appear in the dispatcher beside the built-in views. Types are =agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck= and =block= (with =parts=). =match= is a matcher expression. Settings override the global behavior keys for that section.\n\n\
          #+begin_src toml\n",
     );
     out.push_str(&format!("agenda_files = {agenda_files_toml}\n"));
+    out.push_str(&agenda_commands_toml);
     out.push_str("#+end_src\n\n");
     out.push_str(
         "* TODOs\n\n\

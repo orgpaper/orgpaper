@@ -6,56 +6,66 @@ Application-side notes for the agenda panel. Query semantics live
 in the core repository (=orgpaper-core/docs/agenda.org=); this file
 records only how the UI maps onto them.
 
-Status snapshot: 2026-12-19.
+Status snapshot: 2026-12-23.
 
-* What the panel shows today
+* What the panel shows
 
-Three tabs (keys in parentheses); the panel toggles with the
-modeline button, =M-x org-agenda=, or an explicitly configured
-=agenda_key= in =init.org= (no default keybinding):
+The panel is opened through the dispatcher (=M-x org-agenda=, the
+configured =agenda_key=, or the modeline Agenda button when the
+panel is closed). The dispatcher lists the built-in views and any
+custom =[[agenda_command]]= entries; one letter at the prompt runs
+it immediately, typing filters the list.
 
-| Tab (key)        | Core view                | Content                            |
-|------------------+--------------------------+------------------------------------|
-| Agenda (=a=)       | =AgendaView::Week{monday}= | Mon-Sun day groups for =agenda_date= |
-| TODOs (=t=)        | =AgendaView::All=          | flat list of all live TODO entries |
-| Agenda+TODOs (=n=) | Week ++ All              | both lists concatenated            |
+| Dispatcher key | Core view                | Content                            |
+|----------------+--------------------------+------------------------------------|
+| =a=            | =Span{week}=             | Mon-Sun day groups for =agenda_date= |
+| =t=            | =All=                   | flat list of all live TODO entries |
+| =T=            | =All= + =TODO="kw"=      | live TODO entries of one keyword   |
+| =n=            | =Span= ++ =All=          | both lists concatenated            |
+| =m= / =M=      | =Search=                | matcher hits (all / TODO only)     |
+| =s= / =S=      | search (title/tags/FTS) | word hits, =b:= prefix = body      |
+| =#=            | stuck projects          | projects without a NEXT descendant |
 
-The modeline shows "Agenda N today · M overdue", computed from the
-=Today= view (=refresh_stats=). =Today= is no longer a panel.
+Custom commands render as one or more sections (block commands
+concatenate sections with headers). The modeline shows "Agenda N
+today · M overdue", computed from the =Today= view. The panel
+state (view, date, filter) survives close/reopen within a session,
+and the last-used view is restored on the next launch.
 
-Navigation: Up/Down arrows (or =C-n= / =C-p=) move the selection;
-=Shift+Left/Right= shift the displayed date by a day (the
-==, <== and ==> markers on the selected row show the offset from
-the origin week); plain =a= =t= =n= switch tabs; RET opens the entry and hides the panel, TAB
-opens and keeps it, double-click opens. A tag chip (set from an
-entry's tags) post-filters both lists.
+Inside the panel the Emacs =org-agenda-mode= keys apply (see
+=docs/keybindings.org=, "Agenda panel"): =n/p= motion, =t= TODO
+change, =I/O/X= clock, =C-c C-w= refile, =r/g= rebuild, =j/.= date
+jump, =f/b= span shift, =v= view dispatch, =/= filters, bulk marks
+with =B=. The same actions are available as a right-click menu on
+each row and by their Emacs command names in =M-x=. Panel
+operations save the affected buffer first when it is dirty, write
+through the service (hash-checked), and refresh the panel.
 
-Row format (service =AgendaHit=): category (left,
-truncated), time (=HH:MM= or =HH:MM-HH:MM=), label (=Deadline:=,
-=In N d.:=, =Scheduled:=, =Sched.:=), TODO keyword, priority chip,
-title, tags, date chip on the selected row. Deadline rows are red,
-scheduled accent-colored, everything else muted; DONE titles faint.
+Freshness: the watcher poll also compares the wall-clock date, so
+at midnight the counters and the open week re-query without any
+file event.
 
-* Views not implemented
-
-=Upcoming{days}=, =Anytime=, =Someday= and =Logbook{days}= are not
-implemented: they were removed from the core query enum (no UI
-ever wired them - the panel was reworked around Week+All). The
-view set is fixed: =Today= (modeline), =Week= and =All= (panel).
+Row format (service =AgendaHit=): category (left, truncated),
+time (=HH:MM= or =HH:MM-HH:MM=), label (=Deadline:=, =In N d.:=,
+=Sched. Nx:= for repeated firings, =Day k/N= for range events,
+=Scheduled:=), TODO keyword, priority chip, title, tags, effort
+chip, marks, and a date chip on the selected row. Deadline rows
+are red, scheduled accent-colored, everything else muted; DONE
+titles faint.
 
 * Config keys that shape the panel
 
 From =init.org= (TOML blocks): =agenda_files= (default
-=inbox.org=, =agenda.org=), =agenda_key=, plus core keys
-=deadline_warning_days=, =future_repeats=, =agenda_dedup=
-(core repo, =docs/agenda.org=).
+=inbox.org=, =agenda.org=), =agenda_key=, =agenda_span=
+(=day|week|fortnight|month|year|N=), =[[agenda_command]]= tables
+with =key=, =name=, =type=, =match=, =span=, =start-day=,
+=settings= (dedup, warning-days, future-repeats, show-done), plus
+core keys =deadline_warning_days=, =future_repeats=,
+=agenda_dedup= (core repository, =docs/agenda.org=).
 
 * Not shown yet
 
-- Clock-report grid, habit graphs, effort-based views (non-goals v1).
-- Multi-day event spans ("Day 1/7") and repeater counts ("Sched.
-  Nx:") - labels are always the plain forms. Events with time
-  ranges take their time label from the first matching occurrence.
-- Search/agenda commands by tag/regexp/property (the tag chip is a
-  simple post-filter over Week/All hits).
+- Clock-report grid and habit graphs (non-goals v1).
+- Log view (needs state-change data; logging writes the lines,
+  the view is not wired).
 - Diary/holiday entries (diary timestamps never enter the model).

@@ -2610,8 +2610,8 @@ fn body_segs_with_base(
         ));
     }
     // Radio-link occurrences: prose matching a <<<target>>> definition
-    // (not a tree node; the query in orgcst finds them). Muted text —
-    // visual only in v1, no follow action.
+    // (not a tree node; the query in orgcst finds them). Followed with
+    // Ctrl+click / org-open-at-point to the definition.
     for &(os, oe) in &store.radio_occs {
         if os >= ls && oe <= le {
             specials.push(Seg::plain(

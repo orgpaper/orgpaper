@@ -40,6 +40,16 @@ fn main() {
     if std::env::var_os("ORGPAPER_CRASH_TEST").is_some() {
         panic!("orgpaper crash-test trigger (ORGPAPER_CRASH_TEST)");
     }
+    // org-protocol: a second launch with an org-protocol: URL
+    // forwards it to the running instance over its socket and exits.
+    let protocol_url = std::env::args()
+        .nth(1)
+        .filter(|a| a.starts_with("org-protocol:"));
+    if let Some(url) = &protocol_url {
+        if OrgService::forward_to_running_instance(url) {
+            return;
+        }
+    }
     let service = match OrgService::with_default_locations() {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -48,6 +58,14 @@ fn main() {
         }
     };
     let _ = service.start_watcher(300);
+    service.start_protocol();
+    if let Some(exe) = std::env::current_exe().ok() {
+        let _ = service.register_org_protocol(&exe);
+    }
+    // A URL we launched with is queued for the workspace poll loop.
+    if let Some(url) = protocol_url {
+        service.queue_protocol_url(url);
+    }
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Register the embedded fonts before any window/text is

@@ -91,6 +91,16 @@ pub enum Payload {
     SpellBufferOnly,
     /// Spell-language confirm step: write `#+SPELL_LANGUAGES`.
     SpellSaveToFile,
+    /// Agenda dispatcher key (`a`, `t`, `T`, `m`, … or a custom key).
+    AgendaDispatchKey(String),
+    /// TODO keyword chosen for an agenda hit (`None` = no keyword).
+    AgendaTodo(Option<String>),
+    /// TODO keyword chosen for the dispatcher `T` view.
+    AgendaTodoKeyword(String),
+    /// Single tag chosen from the tag-filter picker.
+    AgendaFilterTag(String),
+    /// Heading chosen as a refile target (empty = end of file).
+    RefileHeading(String),
 }
 
 #[derive(Debug, Clone)]
@@ -485,6 +495,7 @@ pub struct MinibufferView {
     /// Synchronous find-file candidate provider (re-lists the
     /// directory named by the input on every keystroke).
     find_provider: Option<std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>>,
+    search_provider: Option<std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>>,
     /// Latest frecency snapshot from the service; copied into the
     /// state at open so `refilter` (and live find-file re-listing)
     /// sort by it for the whole session of the prompt.
@@ -522,6 +533,7 @@ impl MinibufferView {
         MinibufferView {
             focus_handle: cx.focus_handle(),
             find_provider: None,
+            search_provider: None,
             frecency: HashMap::new(),
             input_scroll_dx: 0.0,
             state: MiniState::hidden(),
@@ -614,9 +626,23 @@ impl MinibufferView {
         self.find_provider = Some(provider);
     }
 
+    pub fn set_search_provider(
+        &mut self,
+        provider: std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>,
+    ) {
+        self.search_provider = Some(provider);
+    }
+
     fn refresh_find_candidates(&mut self) {
         if self.state.is_file_mode() {
             if let Some(provider) = &self.find_provider {
+                let cands = provider(&self.state.input.clone());
+                self.state.candidates = cands;
+                self.state.refilter();
+            }
+        }
+        if self.state.mode == MiniMode::SearchEntries {
+            if let Some(provider) = &self.search_provider {
                 let cands = provider(&self.state.input.clone());
                 self.state.candidates = cands;
                 self.state.refilter();

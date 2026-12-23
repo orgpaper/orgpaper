@@ -7,15 +7,9 @@ This file lists features that are not yet supported or are planned for later ver
 
 ** Org keywords and file settings
 
-- =#+SETUPFILE:= is not supported. orgcst does not load setup files, so declarations such as =#+TODO:= inside a setup file have no effect on the current file.
+- =#+SETUPFILE:= TODO sequences are merged (setup chains are resolved by the service with cycle protection and a depth cap), but =#+TAGS:=, =#+PRIORITIES:=, =#+FILETAGS:= and =#+PROPERTY:= declarations inside setup files are not merged yet. Define those globally in =init.org= meanwhile.
 
-  Workaround: define TODO sequences globally in =init.org=, using =[[todo]]= tables.
-
-  Proper support needs recursive loading of setup files, protection against circular references, and merging of their =#+TODO:=, =#+TAGS:=, =#+PRIORITIES:= and =#+FILETAGS:= declarations with those of the current file.
-
-- =#+PROPERTY:= defaults are parsed as ordinary properties but are not yet used as default values in the UI. For example, values defined through =Effort_ALL= do not appear in inspector completion lists. This needs file-level property defaults collected in the core and exposed to the inspector.
-
-- =#+PRIORITIES:= declarations are honored by priority cycling (keyboard =Shift+Up/Down=, chip click, inspector chips), and agenda sorting uses priority letters. Still pending: the *effective* priority of a cookie-less entry in the agenda comes from the config default, not from the document's declared default.
+- =#+PROPERTY:= defaults appear in effective property reads (inherited =Effort=, =CATEGORY=, matcher properties), but inspector completion lists do not yet offer =Effort_ALL= values.
 
 Supported keywords:
 
@@ -28,9 +22,8 @@ Supported keywords:
 ** Agenda
 
 - Clock report grid: hourly bars with a current-time marker, similar to =org-agenda-clockreport=. The existing day and week views work without it.
-- Upcoming, Anytime, Someday and Logbook agenda views are not implemented. They were removed from the core query enum, and no UI ever wired them. The panel has the fixed Week and All tabs, plus the modeline Today counts.
-- Timestamp events with time ranges: start and end times are taken from the first matching occurrence. Multi-day events are not yet displayed with day markers such as =Day 1/7=.
-- Repeater counts (=Sched. Nx:=) are not displayed yet. Repeated timestamps use the regular =Sched.= / =Scheduled:= labels.
+- Anytime, Someday and Logbook agenda views are not implemented. The panel has the dispatcher views plus the modeline Today counts.
+- Timestamp events with time ranges: the time label comes from the first matching occurrence. Multi-day events show =Day k/N= markers, but the label does not distinguish which occurrence of a repeater a timed range belongs to.
 
 ** Capture
 
@@ -55,7 +48,7 @@ Tag prompts (=%^g=) and date prompts (=%^t=) run through the minibuffer.
 
 - Splitting a buffer into multiple panes keeps the text synchronized, but each pane keeps its own undo history. Undo operations are not shared between panes.
 - Inline images inside table cells are not rendered. An image link in a cell shows as ordinary link-styled cell text, while standalone image lines in body text preview as images. Rendering images inside the table widget, including sizing rows to image heights, is not implemented.
-- Diary-sexp timestamps (=<%%(diary...)>=) are not supported.
-- Table recalculation limits: =C-c C-c= inside a table itself and the =C-u= prefix forms (=C-u C-c *= for the whole table, =org-table-iterate=) are not implemented, and there is no cell-only recalculation (the row is the unit, as in Emacs). Whole-table recalculation is available from the table context menu; see =docs/table.org= in the orgpaper-core repo.
-- =org-log-done = "note"= does not yet prompt for a state-change note. It behaves like =time= and only adds the =CLOSED:= timestamp.
+- Diary-sexp timestamps (=<%%(diary...)>=) are not supported and will not be evaluated: the no-sexp policy (see "Agenda" above) rejects computing them. Plain dates inside a diary stamp are still never matched as calendar entries.
+- Table recalculation limits: =org-table-iterate= is not implemented, and there is no cell-only recalculation (the row is the unit, as in Emacs). =C-c C-c= inside a table aligns and recalculates the current row; =C-u C-c C-c= recalculates the whole table; see =docs/table.org= in the orgpaper-core repo.
+- Log view over LOGBOOK state lines is not wired: state-change notes are written (per-keyword =@/=!/= marks, =org-log-done = "note"=, =C-u org-todo= forcing, and the =log_state_time= config), and core can parse them back (=state_log_lines=), but there is no agenda log view yet.
 - Window chrome presets for other desktop environments are not prescribed yet. Implemented today (Linux): GNOME gets a close button only with a 15px corner radius, KDE gets minimize, maximize and close with a 5px radius, and other environments get all buttons with square corners; maximized and fullscreen windows are always square (detection: =desktop_environment()= in =orgpaper-platform=). Still to decide separately: Cinnamon, Xfce, MATE and other traditional environments (which headerbar buttons and in what order, corner radius, spacing and icon sizes, and whether client-side decorations stay forced or the environment draws its own titlebar), and tiling window managers (Sway, Hyprland, i3, and so on), where a tiled window should have no titlebar at all — no app-drawn headerbar, drag area or window buttons, square corners, and the freed space goes to the content. Tiling detection (session or WM environment, or window state) and a titlebar-less layout mode are not implemented.

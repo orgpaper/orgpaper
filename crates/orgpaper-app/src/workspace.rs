@@ -16,13 +16,14 @@ use gpui::{
 use orgpaper_core::agenda::AgendaKind;
 use orgpaper_core::agenda::AgendaView;
 use orgpaper_core::capture::{CaptureCtx, CaptureLink, PromptKind, PromptRequest};
-use orgpaper_core::config::CoreConfig;
+use orgpaper_core::config::{AgendaSpan, CoreConfig};
 use orgpaper_core::date::Date;
 use orgpaper_core::link::SearchOption;
-use orgpaper_core::model::{Priority, TimestampData};
+use orgpaper_core::matcher::AgendaMatcher;
+use orgpaper_core::model::{EntryRef, Priority, TimestampData};
 use orgpaper_core::spell::{LanguageId, LanguageSource, ResolvedLanguages, resolve_requested};
 use orgpaper_service::SpellSaveLanguages;
-use orgpaper_service::service::{AgendaHit, FileEntry, ServiceEvent};
+use orgpaper_service::service::{AgendaHit, AgendaQuery, FileEntry, ServiceEvent};
 use orgpaper_service::{OrgService, ThemeChoice};
 
 use crate::buffer::Buffer;
@@ -116,11 +117,112 @@ fn confirm_help_key(profile: KeymapProfile) -> &'static str {
     if profile.is_emacs() { "C-h" } else { "?" }
 }
 
+/// Map a global `Cmd` (M-x / palette) to the panel command it
+/// names, so keys, context menu and M-x share one dispatch.
+fn cmd_to_agenda_command(cmd: Cmd) -> Option<AgendaCommand> {
+    Some(match cmd {
+        Cmd::AgendaQuit => AgendaCommand::Quit,
+        Cmd::AgendaRedo => AgendaCommand::Redo,
+        Cmd::AgendaTodo => AgendaCommand::Todo,
+        Cmd::AgendaClockIn => AgendaCommand::ClockIn,
+        Cmd::AgendaClockOut => AgendaCommand::ClockOut,
+        Cmd::AgendaClockCancel => AgendaCommand::ClockCancel,
+        Cmd::AgendaLater => AgendaCommand::Later,
+        Cmd::AgendaEarlier => AgendaCommand::Earlier,
+        Cmd::AgendaGotoToday => AgendaCommand::GotoToday,
+        Cmd::AgendaGotoDate => AgendaCommand::GotoDate,
+        Cmd::AgendaDayView => AgendaCommand::DayView,
+        Cmd::AgendaWeekView => AgendaCommand::WeekView,
+        Cmd::AgendaFortnightView => AgendaCommand::FortnightView,
+        Cmd::AgendaMonthView => AgendaCommand::MonthView,
+        Cmd::AgendaYearView => AgendaCommand::YearView,
+        Cmd::AgendaResetView => AgendaCommand::ResetView,
+        Cmd::AgendaViewDispatch => AgendaCommand::ViewDispatch,
+        Cmd::AgendaFilter => AgendaCommand::Filter,
+        Cmd::AgendaFilterByTag => AgendaCommand::FilterByTag,
+        Cmd::AgendaFilterByRegexp => AgendaCommand::FilterByRegexp,
+        Cmd::AgendaFilterByEffort => AgendaCommand::FilterByEffort,
+        Cmd::AgendaFilterByCategory => AgendaCommand::FilterByCategory,
+        Cmd::AgendaFilterByTopHeadline => AgendaCommand::FilterByTopHeadline,
+        Cmd::AgendaFilterRemoveAll => AgendaCommand::FilterRemoveAll,
+        Cmd::AgendaRefile => AgendaCommand::Refile,
+        Cmd::AgendaKill => AgendaCommand::Kill,
+        Cmd::AgendaArchive => AgendaCommand::ArchiveCmd,
+        Cmd::AgendaSchedule => AgendaCommand::Schedule,
+        Cmd::AgendaDeadline => AgendaCommand::DeadlineCmd,
+        Cmd::AgendaDatePrompt => AgendaCommand::DatePrompt,
+        Cmd::AgendaPriorityUp => AgendaCommand::PriorityUp,
+        Cmd::AgendaPriorityDown => AgendaCommand::PriorityDown,
+        Cmd::AgendaSetPriority => AgendaCommand::SetPriority,
+        Cmd::AgendaSetTags => AgendaCommand::SetTags,
+        Cmd::AgendaSetEffort => AgendaCommand::SetEffort,
+        Cmd::AgendaAddNote => AgendaCommand::AddNote,
+        Cmd::AgendaShowEntry => AgendaCommand::ShowEntry,
+        Cmd::AgendaRecenter => AgendaCommand::Recenter,
+        Cmd::AgendaSaveAll => AgendaCommand::SaveAll,
+        Cmd::AgendaFollowMode => AgendaCommand::FollowToggle,
+        Cmd::AgendaAppendView => AgendaCommand::AppendView,
+        Cmd::AgendaDeleteOtherWindows => AgendaCommand::DeleteOtherWindows,
+        _ => return None,
+    })
+}
+
 fn palette_always_commands(seen: &[Cmd], profile: KeymapProfile) -> Vec<Cmd> {
     let mut always = vec![
         Cmd::LineNumberMode,
         Cmd::GlobalLineNumberMode,
-        Cmd::AgendaToggle,
+        Cmd::AgendaDispatch,
+        Cmd::AgendaQuit,
+        Cmd::AgendaRedo,
+        Cmd::AgendaTodo,
+        Cmd::AgendaClockIn,
+        Cmd::AgendaClockOut,
+        Cmd::AgendaClockCancel,
+        Cmd::AgendaLater,
+        Cmd::AgendaEarlier,
+        Cmd::AgendaGotoToday,
+        Cmd::AgendaGotoDate,
+        Cmd::AgendaDayView,
+        Cmd::AgendaWeekView,
+        Cmd::AgendaFortnightView,
+        Cmd::AgendaMonthView,
+        Cmd::AgendaYearView,
+        Cmd::AgendaResetView,
+        Cmd::AgendaViewDispatch,
+        Cmd::AgendaFilter,
+        Cmd::AgendaFilterByTag,
+        Cmd::AgendaFilterByRegexp,
+        Cmd::AgendaFilterByEffort,
+        Cmd::AgendaFilterByCategory,
+        Cmd::AgendaFilterByTopHeadline,
+        Cmd::AgendaFilterRemoveAll,
+        Cmd::AgendaRefile,
+        Cmd::AgendaKill,
+        Cmd::AgendaArchive,
+        Cmd::AgendaSchedule,
+        Cmd::AgendaDeadline,
+        Cmd::AgendaDatePrompt,
+        Cmd::AgendaPriorityUp,
+        Cmd::AgendaPriorityDown,
+        Cmd::AgendaSetPriority,
+        Cmd::AgendaSetTags,
+        Cmd::AgendaSetEffort,
+        Cmd::AgendaAddNote,
+        Cmd::AgendaShowEntry,
+        Cmd::AgendaRecenter,
+        Cmd::AgendaSaveAll,
+        Cmd::AgendaFollowMode,
+        Cmd::AgendaAppendView,
+        Cmd::AgendaDeleteOtherWindows,
+        Cmd::AgendaList,
+        Cmd::TodoList,
+        Cmd::TodoListSelect,
+        Cmd::TagsView,
+        Cmd::TagsTodoView,
+        Cmd::SearchView,
+        Cmd::SearchTodoView,
+        Cmd::StuckProjects,
+        Cmd::OrgIdNew,
         Cmd::SidebarToggle,
         Cmd::InspectorToggle,
         Cmd::Archive,
@@ -202,7 +304,11 @@ mod contextual_completions_tests {
         // Nothing bound (no explicit *_key in init.org): all three
         // toggles still listed in the palette, without a keybinding.
         let cmds = palette_always_commands(&[], KeymapProfile::Emacs);
-        for cmd in [Cmd::AgendaToggle, Cmd::SidebarToggle, Cmd::InspectorToggle] {
+        for cmd in [
+            Cmd::AgendaDispatch,
+            Cmd::SidebarToggle,
+            Cmd::InspectorToggle,
+        ] {
             assert!(cmds.contains(&cmd), "{cmd:?} missing from palette");
         }
         // Archive has no chord in either profile: always listed.
@@ -215,17 +321,27 @@ mod contextual_completions_tests {
         // (seen) and must not be duplicated; the rest remain.
         let cmds = palette_always_commands(&[Cmd::SidebarToggle], KeymapProfile::Emacs);
         assert!(!cmds.contains(&Cmd::SidebarToggle));
-        assert!(cmds.contains(&Cmd::AgendaToggle));
+        assert!(cmds.contains(&Cmd::AgendaDispatch));
         assert!(cmds.contains(&Cmd::InspectorToggle));
-        // All three bound: none duplicated, line-numbers still there.
+        // All three toggles bound: none duplicated, line-numbers and
+        // the always-listed agenda *commands* (M-x parity) remain.
         let cmds = palette_always_commands(
-            &[Cmd::AgendaToggle, Cmd::SidebarToggle, Cmd::InspectorToggle],
+            &[
+                Cmd::AgendaDispatch,
+                Cmd::SidebarToggle,
+                Cmd::InspectorToggle,
+            ],
             KeymapProfile::Emacs,
         );
-        assert_eq!(
-            cmds,
-            vec![Cmd::LineNumberMode, Cmd::GlobalLineNumberMode, Cmd::Archive]
-        );
+        assert!(!cmds.contains(&Cmd::AgendaDispatch));
+        assert!(!cmds.contains(&Cmd::SidebarToggle));
+        assert!(!cmds.contains(&Cmd::InspectorToggle));
+        assert!(cmds.contains(&Cmd::LineNumberMode));
+        assert!(cmds.contains(&Cmd::Archive));
+        assert!(cmds.contains(&Cmd::AgendaTodo));
+        assert!(cmds.contains(&Cmd::AgendaClockIn));
+        assert!(cmds.contains(&Cmd::TagsView));
+        assert!(cmds.contains(&Cmd::OrgIdNew));
         // System profile: the Emacs-only chords are unbound, so
         // their commands must still be listed; bound ones drop out.
         let cmds = palette_always_commands(&[], KeymapProfile::SystemOther);
@@ -291,15 +407,187 @@ pub fn bind_app_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
 }
 
-/// Agenda panel tabs (keys a / t / n while focused).
+/// Built-in agenda views, chosen in the dispatcher (`a`/`t`/`n`
+/// there — inside the panel those letters are agenda commands:
+/// `t` is `org-agenda-todo`, `n` next-line, `a` archive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgendaTab {
-    /// Week agenda (`a`).
+    /// Week agenda (dispatcher `a`).
     Agenda,
-    /// Global TODO list (`t`).
+    /// Global TODO list (dispatcher `t`).
     Todos,
-    /// Week agenda + global TODO list (`n`).
+    /// Week agenda + global TODO list (dispatcher `n`, Emacs's
+    /// default custom command).
     Combined,
+}
+
+/// Which agenda command the panel currently shows.
+#[derive(Debug, Clone, PartialEq)]
+enum AgendaSpecKey {
+    Builtin(AgendaTab),
+    Custom(String),
+    Tags { raw: String, todo_only: bool },
+    Search { raw: String, todo_only: bool },
+    TodoSelect { keyword: String },
+    Stuck { raw: String },
+}
+
+/// How one section's hits are produced.
+#[derive(Debug, Clone)]
+enum AgendaQueryKind {
+    Core(Box<AgendaQuery>),
+    SearchText { words: String, todo_only: bool },
+    Stuck { matcher: AgendaMatcher },
+}
+
+/// One section template of the current command (before refresh).
+#[derive(Debug, Clone)]
+struct QuerySpec {
+    kind: AgendaQueryKind,
+    title: Option<String>,
+    grouped_by_day: bool,
+    span: Option<(Date, u32)>,
+}
+
+/// One rendered section of the panel.
+#[derive(Debug, Clone)]
+struct AgendaSection {
+    title: Option<String>,
+    hits: Vec<AgendaHit>,
+    grouped_by_day: bool,
+    span: Option<(Date, u32)>,
+}
+
+/// Identity of one agenda line for marks and selection restore.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AgendaMark {
+    entry_ref: EntryRef,
+    kind: AgendaKind,
+    date: Date,
+}
+
+impl From<&AgendaHit> for AgendaMark {
+    fn from(h: &AgendaHit) -> AgendaMark {
+        AgendaMark {
+            entry_ref: h.entry_ref.clone(),
+            kind: h.kind,
+            date: h.date,
+        }
+    }
+}
+
+/// How opening an agenda hit treats focus/panel visibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgendaOpenMode {
+    SwitchTo,
+    Goto,
+    Show,
+    ShowRecenter,
+}
+
+/// Panel-local pending key prefix (`v` view dispatch, `B` bulk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgendaPending {
+    ViewDispatch,
+    BulkAction,
+}
+
+/// All agenda panel state. The render path only reads it; every
+/// mutation goes through `refresh_agenda_hits` / `exec_agenda_command`.
+struct AgendaState {
+    open: bool,
+    height: f32,
+    focused: bool,
+    /// Built-in tab mirror (mouse tabs highlight); meaningful only
+    /// when `spec_key` is `Builtin`.
+    tab: AgendaTab,
+    spec_key: AgendaSpecKey,
+    /// Sections appended with `A` (`org-agenda` append view).
+    extra_specs: Vec<QuerySpec>,
+    sections: Vec<AgendaSection>,
+    date: Date,
+    /// Date the view was opened at (for ==>/<== markers).
+    origin: Date,
+    shifted: bool,
+    span: AgendaSpan,
+    selected: usize,
+    matcher: Option<AgendaMatcher>,
+    filter_raw: Option<String>,
+    category_filter: Option<String>,
+    marks: HashSet<AgendaMark>,
+    pending: Option<AgendaPending>,
+    digit_arg: Option<i64>,
+    follow: bool,
+    ensure_frames: u8,
+    /// Date of the last `refresh_stats` (midnight re-query check).
+    stats_date: Date,
+    /// Remote-edit undo stack: (file, before text, after text).
+    undo_stack: Vec<(PathBuf, String, String)>,
+}
+
+impl AgendaState {
+    fn new(today: Date, span: AgendaSpan) -> AgendaState {
+        AgendaState {
+            open: false,
+            height: 280.0,
+            focused: false,
+            tab: AgendaTab::Agenda,
+            spec_key: AgendaSpecKey::Builtin(AgendaTab::Agenda),
+            extra_specs: Vec::new(),
+            sections: Vec::new(),
+            date: today,
+            origin: today,
+            shifted: false,
+            span,
+            selected: 0,
+            matcher: None,
+            filter_raw: None,
+            category_filter: None,
+            marks: HashSet::new(),
+            pending: None,
+            digit_arg: None,
+            follow: false,
+            ensure_frames: 0,
+            stats_date: today,
+            undo_stack: Vec::new(),
+        }
+    }
+
+    fn selectable_count(&self) -> usize {
+        self.sections.iter().map(|s| s.hits.len()).sum()
+    }
+
+    fn flat_hit(&self, idx: usize) -> Option<AgendaHit> {
+        let mut base = 0usize;
+        for s in &self.sections {
+            if idx < base + s.hits.len() {
+                let _ = base;
+                return s.hits.get(idx - base).cloned();
+            }
+            base += s.hits.len();
+        }
+        None
+    }
+
+    fn flat_hits(&self) -> Vec<AgendaHit> {
+        self.sections
+            .iter()
+            .flat_map(|s| s.hits.iter().cloned())
+            .collect()
+    }
+
+    fn flat_position(&self, mark: &AgendaMark) -> Option<usize> {
+        let mut idx = 0usize;
+        for s in &self.sections {
+            for h in &s.hits {
+                if AgendaMark::from(h) == *mark {
+                    return Some(idx);
+                }
+                idx += 1;
+            }
+        }
+        None
+    }
 }
 
 impl AgendaTab {
@@ -310,14 +598,165 @@ impl AgendaTab {
             AgendaTab::Combined => "Agenda + TODOs",
         }
     }
+}
 
-    fn key(self) -> &'static str {
-        match self {
-            AgendaTab::Agenda => "a",
-            AgendaTab::Todos => "t",
-            AgendaTab::Combined => "n",
-        }
-    }
+/// C-u prefix-argument state: `C-u` repeats multiply by 4; digits
+/// after an active prefix accumulate a numeric argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixArg {
+    Universal(u32),
+    Numeric(i64),
+}
+
+/// A minibuffer prompt in flight for an agenda action; the accept
+/// handler branches on this before the generic paths.
+enum PendingAgendaPrompt {
+    GotoDate,
+    FilterText,
+    FilterRegexp,
+    FilterEffort,
+    TagsExpr {
+        todo_only: bool,
+    },
+    SearchWords {
+        todo_only: bool,
+    },
+    StuckExpr,
+    TodoNote {
+        hit: AgendaHit,
+        state: Option<String>,
+    },
+    Planning {
+        slot: orgpaper_service::PlanningSlot,
+        hit: AgendaHit,
+    },
+    Priority {
+        hit: AgendaHit,
+    },
+    Tags {
+        hit: AgendaHit,
+    },
+    Effort {
+        hit: AgendaHit,
+    },
+    DatePrompt {
+        hit: AgendaHit,
+    },
+    AddNote {
+        hit: AgendaHit,
+    },
+    BulkTodo,
+    BulkSchedule {
+        deadline: bool,
+    },
+    BulkRefile {
+        hits: Vec<AgendaHit>,
+    },
+    BulkRegexpMark,
+}
+
+/// Bulk-action kinds (`B` prompt second key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkKind {
+    Todo,
+    Archive,
+    Refile,
+    Schedule,
+    Deadline,
+}
+
+/// Panel commands: the single dispatch surface behind the agenda
+/// keys, the context menu and M-x (`org-agenda-*` names).
+#[derive(Debug, Clone, PartialEq)]
+enum AgendaCommand {
+    Motion(i32),
+    SwitchTo,
+    Goto,
+    ShowEntry,
+    Recenter,
+    Later,
+    Earlier,
+    GotoToday,
+    GotoDate,
+    DayView,
+    WeekView,
+    FortnightView,
+    MonthView,
+    YearView,
+    ResetView,
+    ViewDispatch,
+    CancelPending,
+    Redo,
+    Todo,
+    ClockIn,
+    ClockOut,
+    ClockCancel,
+    Refile,
+    Kill,
+    ArchiveCmd,
+    Schedule,
+    DeadlineCmd,
+    DatePrompt,
+    DateShift(i64),
+    PriorityUp,
+    PriorityDown,
+    SetPriority,
+    SetTags,
+    SetEffort,
+    AddNote,
+    BulkMark,
+    BulkMarkAll,
+    BulkUnmark,
+    BulkUnmarkAll,
+    BulkMarkRegexp,
+    BulkActionPending,
+    BulkDo(BulkKind),
+    Filter,
+    FilterByTag,
+    FilterByRegexp,
+    FilterByEffort,
+    FilterByCategory,
+    FilterByTopHeadline,
+    FilterRemoveAll,
+    SaveAll,
+    Quit,
+    FollowToggle,
+    AppendView,
+    DeleteOtherWindows,
+    Digit(i64),
+    UniversalArg,
+    Undo,
+}
+
+/// One agenda context-menu action (GUI facade over `AgendaCommand`).
+#[derive(Debug, Clone, PartialEq)]
+enum AgendaMenuAction {
+    Open,
+    OpenKeepPanel,
+    SetTodo(Option<String>),
+    Schedule,
+    Deadline,
+    ClockIn,
+    ClockOut,
+    CopyLink,
+    FilterByTag(String),
+    Refile,
+    Archive,
+    Kill,
+    ClosePanel,
+}
+
+#[derive(Debug, Clone)]
+enum AgendaMenuItem {
+    Action {
+        label: String,
+        action: AgendaMenuAction,
+    },
+    Separator,
+    Submenu {
+        label: String,
+        items: Vec<(String, AgendaMenuAction)>,
+    },
 }
 
 /// Monday of the week containing `d` (ISO weeks start Monday).
@@ -333,6 +772,51 @@ fn monday_of(d: Date) -> Date {
         orgpaper_core::date::Weekday::Sun => 6,
     };
     d.add_days(-offset)
+}
+
+/// Percent-decode a query component (`%XX`, `+` = space).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            match u8::from_str_radix(hex, 16) {
+                Ok(v) => {
+                    out.push(v);
+                    i += 3;
+                }
+                Err(_) => {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Display a path with the home directory collapsed to `~`.
+fn tilde_display(path: &Path) -> String {
+    let s = path.display().to_string();
+    let home = dirs_home();
+    let hs = home.display().to_string();
+    if let Some(rest) = s.strip_prefix(&hs) {
+        if rest.is_empty() {
+            return "~".to_string();
+        }
+        if rest.starts_with('/') {
+            return format!("~{rest}");
+        }
+    }
+    s
 }
 
 /// ISO week number (1-53) of the week containing `d`.
@@ -492,6 +976,7 @@ enum FilesMenuAction {
 enum NativeAction {
     Editor(EditorMenuAction),
     Files(FilesMenuAction, PathBuf),
+    Agenda(AgendaMenuAction),
 }
 
 #[derive(Debug, Clone)]
@@ -513,6 +998,7 @@ enum FilesMenuItem {
 enum PopupModel {
     Editor(Vec<EditorMenuItem>),
     Files(Vec<FilesMenuItem>, PathBuf),
+    Agenda(Vec<AgendaMenuItem>, AgendaHit),
 }
 
 fn popup_base_height(model: &PopupModel) -> f32 {
@@ -535,6 +1021,14 @@ fn popup_base_height(model: &PopupModel) -> f32 {
                 h += match it {
                     FilesMenuItem::Action { .. } => 33.0,
                     FilesMenuItem::ClipRow { .. } => 99.0,
+                };
+            }
+        }
+        PopupModel::Agenda(items, _) => {
+            for it in items {
+                h += match it {
+                    AgendaMenuItem::Action { .. } | AgendaMenuItem::Submenu { .. } => 33.0,
+                    AgendaMenuItem::Separator => 9.0,
                 };
             }
         }
@@ -562,6 +1056,10 @@ fn popup_window_height(model: &PopupModel) -> f32 {
             _ => h,
         }),
         PopupModel::Files(_, _) => base,
+        PopupModel::Agenda(items, _) => items.iter().fold(base, |h, it| match it {
+            AgendaMenuItem::Submenu { items: sub, .. } => h.max(popup_submenu_height(sub.len())),
+            _ => h,
+        }),
     }
 }
 
@@ -569,6 +1067,7 @@ fn popup_model_width(model: &PopupModel) -> f32 {
     match model {
         PopupModel::Editor(_) => 248.0,
         PopupModel::Files(_, _) => 232.0,
+        PopupModel::Agenda(_, _) => 232.0,
     }
 }
 
@@ -964,6 +1463,127 @@ impl Render for ContextPopupView {
                     }
                 }
             }
+            PopupModel::Agenda(items, _hit) => {
+                let drilled = open_sub
+                    .and_then(|idx| items.get(idx))
+                    .and_then(|it| match it {
+                        AgendaMenuItem::Submenu { label, items } => {
+                            Some((label.clone(), items.clone()))
+                        }
+                        _ => None,
+                    });
+                if let Some((sub_label, sub_items)) = drilled {
+                    let ent = this.clone();
+                    root = root.child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px(px(space(3.0)))
+                            .py(px(space(1.5)))
+                            .child(
+                                div()
+                                    .id("popup-agenda-submenu-back")
+                                    .absolute()
+                                    .left(px(space(2.0)))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_size(px(16.0))
+                                    .text_color(t.muted)
+                                    .hover(|s| s.bg(t.selection))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_ev: &MouseDownEvent,
+                                              _window: &mut Window,
+                                              cx: &mut App| {
+                                            let ent2 = ent.clone();
+                                            ent2.update(cx, |v, cx| {
+                                                v.open_submenu = None;
+                                                cx.notify();
+                                            });
+                                            cx.stop_propagation();
+                                        },
+                                    )
+                                    .child("‹"),
+                            )
+                            .child(div().text_size(px(13.0)).text_color(t.ink).child(sub_label)),
+                    );
+                    for (slabel, sact) in sub_items {
+                        root = root.child(row(
+                            slabel,
+                            true,
+                            ws.clone(),
+                            std::sync::Arc::new(move |w, win, c| {
+                                w.exec_agenda_menu_action(sact.clone(), win, c)
+                            }),
+                        ));
+                    }
+                } else {
+                    for (idx, item) in items.into_iter().enumerate() {
+                        match item {
+                            AgendaMenuItem::Separator => {
+                                root = root.child(
+                                    div()
+                                        .h(px(1.0))
+                                        .w_full()
+                                        .bg(t.border)
+                                        .mx(px(space(2.0)))
+                                        .my(px(space(1.0))),
+                                );
+                            }
+                            AgendaMenuItem::Action { label, action } => {
+                                root = root.child(row(
+                                    label,
+                                    true,
+                                    ws.clone(),
+                                    std::sync::Arc::new(move |w, win, c| {
+                                        w.exec_agenda_menu_action(action.clone(), win, c)
+                                    }),
+                                ));
+                            }
+                            AgendaMenuItem::Submenu { label, items: sub } => {
+                                let n = sub.len() as f32 * 33.0 + 36.0;
+                                let ent3 = this.clone();
+                                root = root.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(space(3.0)))
+                                        .py(px(space(1.5)))
+                                        .rounded_sm()
+                                        .text_size(px(13.0))
+                                        .text_color(t.ink)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.selection))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            move |_ev: &MouseDownEvent,
+                                                  _window: &mut Window,
+                                                  cx: &mut App| {
+                                                ent3.update(cx, |v, cx| {
+                                                    v.open_submenu = Some(idx);
+                                                    v.pending_height = Some(n + 10.0);
+                                                    cx.notify();
+                                                });
+                                                cx.stop_propagation();
+                                            },
+                                        )
+                                        .child(label)
+                                        .child(div().text_color(t.faint).child("›")),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             PopupModel::Files(items, path) => {
                 for item in items {
                     match item {
@@ -1150,6 +1770,10 @@ enum ConfirmKind {
     /// parents), then retry write-file? (The buffer is re-derived
     /// from the focused editor on retry, like write-file itself.)
     CreateDirForSaveAs { path: PathBuf },
+    /// Agenda `C-k`: delete the hit's subtree after confirming.
+    AgendaKill { hit: AgendaHit },
+    /// Agenda `a`: archive the hit's subtree after confirming.
+    AgendaArchive { hit: AgendaHit },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1390,6 +2014,121 @@ fn dragged_prev_weight(w_prev: f32, w_next: f32, delta_w: f32) -> f32 {
 }
 
 #[cfg(test)]
+mod agenda_key_tests {
+    use super::*;
+    use gpui::{Keystroke, Modifiers};
+
+    fn ks(key: &str) -> Keystroke {
+        Keystroke {
+            key: key.to_string(),
+            key_char: None,
+            modifiers: Modifiers::default(),
+        }
+    }
+    fn shift(key: &str) -> Keystroke {
+        Keystroke {
+            key: key.to_string(),
+            key_char: None,
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        }
+    }
+    fn ctrl(key: &str) -> Keystroke {
+        Keystroke {
+            key: key.to_string(),
+            key_char: None,
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        }
+    }
+    fn cmd_for(k: &Keystroke) -> Option<AgendaCommand> {
+        WorkspaceView::agenda_key_command_for(None, None, false, k)
+    }
+
+    #[test]
+    fn panel_letters_are_commands_not_tabs() {
+        // The Phase-0 invariant: t/n/a are agenda commands now.
+        assert_eq!(cmd_for(&ks("t")), Some(AgendaCommand::Todo));
+        assert_eq!(cmd_for(&ks("n")), Some(AgendaCommand::Motion(1)));
+        assert_eq!(cmd_for(&ks("p")), Some(AgendaCommand::Motion(-1)));
+        assert_eq!(cmd_for(&ks("a")), Some(AgendaCommand::ArchiveCmd));
+        assert_eq!(cmd_for(&ks("q")), Some(AgendaCommand::Quit));
+        assert_eq!(cmd_for(&ks("x")), Some(AgendaCommand::Quit));
+        assert_eq!(cmd_for(&ks("escape")), Some(AgendaCommand::CancelPending));
+        assert_eq!(cmd_for(&ks("enter")), Some(AgendaCommand::SwitchTo));
+        assert_eq!(cmd_for(&ks("tab")), Some(AgendaCommand::Goto));
+        assert_eq!(cmd_for(&ks(" ")), Some(AgendaCommand::ShowEntry));
+    }
+
+    #[test]
+    fn motion_clock_spans_and_filters() {
+        assert_eq!(cmd_for(&ks("down")), Some(AgendaCommand::Motion(1)));
+        assert_eq!(cmd_for(&ctrl("n")), Some(AgendaCommand::Motion(1)));
+        assert_eq!(cmd_for(&ctrl("p")), Some(AgendaCommand::Motion(-1)));
+        assert_eq!(cmd_for(&shift("I")), Some(AgendaCommand::ClockIn));
+        assert_eq!(cmd_for(&shift("O")), Some(AgendaCommand::ClockOut));
+        assert_eq!(cmd_for(&shift("X")), Some(AgendaCommand::ClockCancel));
+        assert_eq!(cmd_for(&ks("f")), Some(AgendaCommand::Later));
+        assert_eq!(cmd_for(&ks("b")), Some(AgendaCommand::Earlier));
+        assert_eq!(cmd_for(&ks(".")), Some(AgendaCommand::GotoToday));
+        assert_eq!(cmd_for(&ks("j")), Some(AgendaCommand::GotoDate));
+        assert_eq!(cmd_for(&ks("r")), Some(AgendaCommand::Redo));
+        assert_eq!(cmd_for(&ks("g")), Some(AgendaCommand::Redo));
+        assert_eq!(cmd_for(&ks("/")), Some(AgendaCommand::Filter));
+        assert_eq!(cmd_for(&ks("\\")), Some(AgendaCommand::FilterByTag));
+        assert_eq!(cmd_for(&ks("=")), Some(AgendaCommand::FilterByRegexp));
+        assert_eq!(cmd_for(&ks("m")), Some(AgendaCommand::BulkMark));
+        assert_eq!(cmd_for(&ks("u")), Some(AgendaCommand::BulkUnmark));
+        assert_eq!(cmd_for(&ctrl("w")), Some(AgendaCommand::Refile));
+        assert_eq!(cmd_for(&ctrl("k")), Some(AgendaCommand::Kill));
+        assert_eq!(cmd_for(&ctrl("u")), Some(AgendaCommand::UniversalArg));
+        assert_eq!(cmd_for(&ctrl("_")), Some(AgendaCommand::Undo));
+    }
+
+    #[test]
+    fn pending_prefixes_and_fallthrough() {
+        let v = Some(AgendaPending::ViewDispatch);
+        assert_eq!(
+            WorkspaceView::agenda_key_command_for(v, None, false, &ks("m")),
+            Some(AgendaCommand::MonthView)
+        );
+        assert_eq!(
+            WorkspaceView::agenda_key_command_for(v, None, false, &ks(" ")),
+            Some(AgendaCommand::ResetView)
+        );
+        let b = Some(AgendaPending::BulkAction);
+        assert_eq!(
+            WorkspaceView::agenda_key_command_for(b, None, false, &ks("t")),
+            Some(AgendaCommand::BulkDo(BulkKind::Todo))
+        );
+        // Global sequences fall through: C-c a (dispatcher), M-x.
+        assert_eq!(cmd_for(&ctrl("a")), None);
+        let altx = Keystroke {
+            key: "x".to_string(),
+            key_char: None,
+            modifiers: Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(cmd_for(&altx), None);
+        // Digits accumulate after C-u / first digit.
+        assert_eq!(
+            WorkspaceView::agenda_key_command_for(None, None, true, &ks("3")),
+            Some(AgendaCommand::Digit(3))
+        );
+        assert_eq!(
+            WorkspaceView::agenda_key_command_for(None, Some(3), false, &ks("0")),
+            Some(AgendaCommand::Digit(0))
+        );
+    }
+}
+
+#[cfg(test)]
 mod buffer_cycle_tests {
     use super::*;
 
@@ -1605,18 +2344,18 @@ pub struct WorkspaceView {
     inspector_width: f32,
     /// Priority dropdown expanded in the inspector (wide ranges).
     inspector_priority_open: bool,
-    agenda_open: bool,
-    agenda_height: f32,
-    agenda_tab: AgendaTab,
-    agenda_date: Date,
-    /// Date the agenda view was opened at (for ==>/ <== / == marks).
-    agenda_origin: Date,
-    agenda_shifted: bool,
-    agenda_selected: usize,
-    agenda_focused: bool,
-    agenda_tag_filter: Option<String>,
-    agenda_week_hits: Vec<AgendaHit>,
-    agenda_todo_hits: Vec<AgendaHit>,
+    agenda: AgendaState,
+    /// Prompt in flight for an agenda action (todo note, date jump,
+    /// filter expression, planning, bulk target, …).
+    pending_agenda_prompt: Option<PendingAgendaPrompt>,
+    /// Dispatcher picker currently opening in append mode (`A`).
+    pending_agenda_append: bool,
+    /// C-u universal-argument state (consumed by the next command).
+    prefix_arg: Option<PrefixArg>,
+    /// Open agenda context menu (right-click): position + fallback
+    /// items + the hit it was built for.
+    agenda_menu: Option<(Point<Pixels>, Vec<AgendaMenuItem>, AgendaHit)>,
+    agenda_menu_submenu: Option<usize>,
     today_count: usize,
     overdue_count: usize,
     focus_mode: bool,
@@ -1711,10 +2450,6 @@ pub struct WorkspaceView {
     /// Last-seen scroll offset y per `SbKind`, to wake the thumb when the
     /// offset changes without any mouse movement (wheel, keyboard).
     sb_seen_y: [f32; 2],
-    /// Frames left to re-assert `scroll_to_item` for the selected agenda
-    /// row after a programmatic selection change. Mouse-wheel scrolling
-    /// must not be fought by `scroll_to_item` on every render.
-    agenda_ensure_frames: u8,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1857,17 +2592,12 @@ impl WorkspaceView {
             inspector_open: false,
             inspector_width: 288.0,
             inspector_priority_open: false,
-            agenda_open: false,
-            agenda_height: 260.0,
-            agenda_tab: AgendaTab::Agenda,
-            agenda_date: service.today(),
-            agenda_origin: service.today(),
-            agenda_shifted: false,
-            agenda_selected: 0,
-            agenda_focused: false,
-            agenda_tag_filter: None,
-            agenda_week_hits: Vec::new(),
-            agenda_todo_hits: Vec::new(),
+            agenda: AgendaState::new(service.today(), service.core_config().agenda_span),
+            pending_agenda_prompt: None,
+            pending_agenda_append: false,
+            prefix_arg: None,
+            agenda_menu: None,
+            agenda_menu_submenu: None,
             today_count: 0,
             overdue_count: 0,
             focus_mode: false,
@@ -1930,13 +2660,46 @@ impl WorkspaceView {
             editor_menu_sb: ScrollbarVis::default(),
             sb_drag: None,
             sb_seen_y: [0.0; 2],
-            agenda_ensure_frames: 0,
             _subscriptions: Vec::new(),
         };
         {
             let shared = ws.find_base_shared.clone();
             let svc = service.clone();
             ws.minibuffer.update(cx, |mb, _mcx| {
+                let svc2 = svc.clone();
+                mb.set_search_provider(std::sync::Arc::new(move |input: &str| {
+                    if let Some(q) = input.strip_prefix("b:") {
+                        let q = q.trim();
+                        if q.is_empty() {
+                            return Vec::new();
+                        }
+                        return svc2
+                            .search_body(q)
+                            .into_iter()
+                            .map(|h| {
+                                Candidate::new(
+                                    h.entry.title.clone(),
+                                    h.snippet.clone(),
+                                    Payload::SearchEntry(h.entry.file.clone(), h.offset),
+                                )
+                            })
+                            .collect();
+                    }
+                    svc2.search_entries(input)
+                        .iter()
+                        .take(500)
+                        .map(|e| {
+                            Candidate::new(
+                                e.title.clone(),
+                                e.file
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                Payload::SearchEntry(e.file.clone(), e.start),
+                            )
+                        })
+                        .collect()
+                }));
                 mb.set_find_provider(std::sync::Arc::new(move |input: &str| {
                     let base = shared
                         .lock()
@@ -1951,6 +2714,13 @@ impl WorkspaceView {
         ws.wire_all_editors(cx);
         ws.apply_line_numbers(cx);
         ws.rebuild_sidebar_rows();
+        // Sticky-lite: restore the last-used agenda view (panel
+        // stays closed; the date re-anchors to today).
+        if let Some(name) = service.load_agenda_state() {
+            if let Some(key) = Self::agenda_spec_from_name(&name) {
+                ws.agenda.spec_key = key;
+            }
+        }
         ws.refresh_stats();
         ws.echo_spell_diagnostics(cx);
         // Service event bridge: poll the watcher on a timer.
@@ -1962,10 +2732,23 @@ impl WorkspaceView {
                         .timer(Duration::from_millis(300))
                         .await;
                     let events = svc.poll_events();
-                    if events.is_empty() {
-                        continue;
-                    }
-                    let _ = this.update(cx, |ws, cx| ws.on_service_events(events, cx));
+                    let today = svc.today();
+                    let protocol_urls = svc.poll_protocol();
+                    let _ = this.update(cx, |ws, cx| {
+                        for url in &protocol_urls {
+                            ws.handle_protocol_url(url, cx);
+                        }
+                        // Midnight freshness: the wall-clock date
+                        // moved since the last stats refresh, so
+                        // counters and the open week re-query even
+                        // without any file event.
+                        if ws.agenda.stats_date != today {
+                            ws.refresh_stats();
+                        }
+                        if !events.is_empty() {
+                            ws.on_service_events(events, cx);
+                        }
+                    });
                 }
             },
         )
@@ -3112,60 +3895,338 @@ impl WorkspaceView {
         let hits = self.service.agenda(AgendaView::Today, today);
         self.today_count = hits.len();
         self.overdue_count = hits.iter().filter(|h| h.date < today).count();
+        self.agenda.stats_date = today;
         self.refresh_agenda_hits();
     }
 
-    fn refresh_agenda_hits(&mut self) {
-        let today = self.service.today();
-        let monday = monday_of(self.agenda_date);
-        let mut week = self
-            .service
-            .agenda(AgendaView::Week { start: monday }, today);
-        let mut todos = self.service.agenda(AgendaView::All, today);
-        if let Some(tag) = &self.agenda_tag_filter {
-            let keep = |h: &AgendaHit| h.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
-            week.retain(keep);
-            todos.retain(keep);
-        }
-        self.agenda_week_hits = week;
-        self.agenda_todo_hits = todos;
-        let n = self.agenda_selectable_count();
-        if self.agenda_selected >= n {
-            let clamped = n.saturating_sub(1);
-            if clamped != self.agenda_selected {
-                self.agenda_ensure_frames = 2;
+    /// The section templates for the current command (+ appended
+    /// sections), with the live filter layered over core queries.
+    fn agenda_specs(&self) -> Vec<QuerySpec> {
+        let mut specs = self.agenda_specs_for_key(&self.agenda.spec_key);
+        specs.extend(self.agenda.extra_specs.iter().cloned());
+        if let Some(f) = &self.agenda.matcher {
+            for spec in &mut specs {
+                if let AgendaQueryKind::Core(q) = &mut spec.kind {
+                    q.matcher = Some(match q.matcher.take() {
+                        Some(m) => m.and(f),
+                        None => f.clone(),
+                    });
+                }
             }
-            self.agenda_selected = clamped;
         }
+        specs
     }
 
-    /// Number of selectable entry lines in the current tab.
-    fn agenda_selectable_count(&self) -> usize {
-        match self.agenda_tab {
-            AgendaTab::Agenda => self.agenda_week_hits.len(),
-            AgendaTab::Todos => self.agenda_todo_hits.len(),
-            AgendaTab::Combined => self.agenda_week_hits.len() + self.agenda_todo_hits.len(),
-        }
-    }
-
-    fn agenda_selected_hit(&self) -> Option<AgendaHit> {
-        let idx = self.agenda_selected;
-        match self.agenda_tab {
-            AgendaTab::Agenda => self.agenda_week_hits.get(idx).cloned(),
-            AgendaTab::Todos => self.agenda_todo_hits.get(idx).cloned(),
-            AgendaTab::Combined => {
-                let w = self.agenda_week_hits.len();
-                if idx < w {
-                    self.agenda_week_hits.get(idx).cloned()
-                } else {
-                    self.agenda_todo_hits.get(idx - w).cloned()
+    fn agenda_specs_for_key(&self, key: &AgendaSpecKey) -> Vec<QuerySpec> {
+        let date = self.agenda.date;
+        let span = self.agenda.span;
+        let core = |view: AgendaView,
+                    title: Option<String>,
+                    grouped: bool,
+                    span: Option<(Date, u32)>| QuerySpec {
+            kind: AgendaQueryKind::Core(Box::new(AgendaQuery::new(view))),
+            title,
+            grouped_by_day: grouped,
+            span,
+        };
+        let span_spec = |span: AgendaSpan, title: Option<String>| {
+            let (start, days) = span.anchored(date);
+            core(
+                AgendaView::Span { start, days },
+                title,
+                true,
+                Some((start, days)),
+            )
+        };
+        match key {
+            AgendaSpecKey::Builtin(AgendaTab::Agenda) => vec![span_spec(span, None)],
+            AgendaSpecKey::Builtin(AgendaTab::Todos) => {
+                vec![core(
+                    AgendaView::All,
+                    Some("Global list of TODO items of type: ALL".to_string()),
+                    false,
+                    None,
+                )]
+            }
+            AgendaSpecKey::Builtin(AgendaTab::Combined) => vec![
+                span_spec(span, None),
+                core(
+                    AgendaView::All,
+                    Some("Global list of TODO items of type: ALL".to_string()),
+                    false,
+                    None,
+                ),
+            ],
+            AgendaSpecKey::TodoSelect { keyword } => vec![{
+                let mut q = AgendaQuery::new(AgendaView::All);
+                q.matcher =
+                    AgendaMatcher::compile(&format!("TODO=\"{}\"", keyword.replace('"', ""))).ok();
+                QuerySpec {
+                    kind: AgendaQueryKind::Core(Box::new(q)),
+                    title: Some(format!("Global list of TODO items of type: {keyword}")),
+                    grouped_by_day: false,
+                    span: None,
+                }
+            }],
+            AgendaSpecKey::Tags { raw, todo_only } => vec![{
+                let mut q = AgendaQuery::new(AgendaView::Search {
+                    todo_only: *todo_only,
+                    show_done: false,
+                });
+                q.matcher = AgendaMatcher::compile(raw).ok();
+                QuerySpec {
+                    kind: AgendaQueryKind::Core(Box::new(q)),
+                    title: Some(format!(
+                        "Headlines matching {raw} in {}",
+                        tilde_display(&self.service.config().org_dir)
+                    )),
+                    grouped_by_day: false,
+                    span: None,
+                }
+            }],
+            AgendaSpecKey::Search { raw, todo_only } => vec![QuerySpec {
+                kind: AgendaQueryKind::SearchText {
+                    words: raw.clone(),
+                    todo_only: *todo_only,
+                },
+                title: Some(format!(
+                    "Search: {raw} in {}",
+                    tilde_display(&self.service.config().org_dir)
+                )),
+                grouped_by_day: false,
+                span: None,
+            }],
+            AgendaSpecKey::Stuck { raw } => vec![QuerySpec {
+                kind: AgendaQueryKind::Stuck {
+                    matcher: AgendaMatcher::compile(raw).unwrap_or_else(|_| AgendaMatcher::all()),
+                },
+                title: Some("Stuck projects".to_string()),
+                grouped_by_day: false,
+                span: None,
+            }],
+            AgendaSpecKey::Custom(k) => {
+                let found = self
+                    .service
+                    .config()
+                    .agenda_commands
+                    .iter()
+                    .find(|c| &c.key == k)
+                    .cloned();
+                match found {
+                    Some(cmd) => self.agenda_specs_for_command(&cmd),
+                    None => Vec::new(),
                 }
             }
         }
     }
 
-    /// RET/TAB on the selected agenda line: open its entry in the
-    /// focused editor window. RET hides the agenda; TAB keeps it.
+    fn agenda_specs_for_command(&self, cmd: &orgpaper_service::AgendaCommandCfg) -> Vec<QuerySpec> {
+        let date = self.agenda.date;
+        let title = Some(cmd.display_name());
+        let settings_apply = |q: &mut AgendaQuery, cmd: &orgpaper_service::AgendaCommandCfg| {
+            if let Some(s) = &cmd.settings {
+                q.warning_days = s.warning_days;
+                q.dedup = s.dedup;
+                q.future_repeats = s.future_repeats.as_deref().map(|v| match v {
+                    "next" => orgpaper_core::config::FutureRepeats::Next,
+                    "none" => orgpaper_core::config::FutureRepeats::None,
+                    _ => orgpaper_core::config::FutureRepeats::All,
+                });
+            }
+        };
+        let show_done = |cmd: &orgpaper_service::AgendaCommandCfg| {
+            cmd.settings
+                .as_ref()
+                .and_then(|s| s.show_done)
+                .unwrap_or(false)
+        };
+        let core_spec = |view: AgendaView,
+                         c: &orgpaper_service::AgendaCommandCfg,
+                         title: Option<String>,
+                         grouped: bool,
+                         span: Option<(Date, u32)>| {
+            let mut q = AgendaQuery::new(view);
+            settings_apply(&mut q, c);
+            QuerySpec {
+                kind: AgendaQueryKind::Core(Box::new(q)),
+                title,
+                grouped_by_day: grouped,
+                span,
+            }
+        };
+        match cmd.typ.as_str() {
+            "block" => cmd
+                .parts
+                .iter()
+                .flat_map(|p| self.agenda_specs_for_command(p))
+                .collect(),
+            "agenda" => {
+                let span = cmd
+                    .span
+                    .unwrap_or_else(|| self.service.core_config().agenda_span);
+                let start = match cmd.start_day.as_deref() {
+                    Some("today") => date,
+                    _ => span.align(date),
+                };
+                let days = span.days(start);
+                vec![core_spec(
+                    AgendaView::Span { start, days },
+                    cmd,
+                    title,
+                    true,
+                    Some((start, days)),
+                )]
+            }
+            "todo" => {
+                let mut spec = core_spec(AgendaView::All, cmd, title, false, None);
+                if let AgendaQueryKind::Core(q) = &mut spec.kind {
+                    let kws: Vec<&str> = cmd
+                        .match_
+                        .split('|')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !kws.is_empty() {
+                        q.matcher =
+                            AgendaMatcher::compile(&format!("TODO=\"{}\"", kws.join("|"))).ok();
+                    }
+                }
+                vec![spec]
+            }
+            "alltodo" => vec![core_spec(AgendaView::All, cmd, title, false, None)],
+            "tags" | "tags-todo" => {
+                let mut spec = core_spec(
+                    AgendaView::Search {
+                        todo_only: cmd.typ == "tags-todo",
+                        show_done: show_done(cmd),
+                    },
+                    cmd,
+                    title,
+                    false,
+                    None,
+                );
+                if let AgendaQueryKind::Core(q) = &mut spec.kind {
+                    q.matcher = AgendaMatcher::compile(&cmd.match_).ok();
+                }
+                vec![spec]
+            }
+            "search" => vec![QuerySpec {
+                kind: AgendaQueryKind::SearchText {
+                    words: cmd.match_.clone(),
+                    todo_only: false,
+                },
+                title,
+                grouped_by_day: false,
+                span: None,
+            }],
+            "stuck" => vec![QuerySpec {
+                kind: AgendaQueryKind::Stuck {
+                    matcher: {
+                        let expr = if cmd.match_.is_empty() {
+                            self.service.core_config().stuck_match.clone()
+                        } else {
+                            cmd.match_.clone()
+                        };
+                        AgendaMatcher::compile(&expr).unwrap_or_else(|_| AgendaMatcher::all())
+                    },
+                },
+                title,
+                grouped_by_day: false,
+                span: None,
+            }],
+            _ => Vec::new(),
+        }
+    }
+
+    fn refresh_agenda_hits(&mut self) {
+        self.refresh_agenda_hits_inner(None);
+    }
+
+    fn refresh_agenda_hits_inner(&mut self, restore: Option<AgendaMark>) {
+        let today = self.service.today();
+        let specs = self.agenda_specs();
+        let mut sections: Vec<AgendaSection> = Vec::new();
+        for spec in &specs {
+            let mut hits = match &spec.kind {
+                AgendaQueryKind::Core(q) => self.service.agenda_query(q, today),
+                AgendaQueryKind::SearchText { words, todo_only } => {
+                    self.service.search_hits(words, *todo_only, false, today)
+                }
+                AgendaQueryKind::Stuck { matcher } => self.service.agenda_stuck(matcher, today),
+            };
+            if let Some(cat) = &self.agenda.category_filter {
+                let cat = cat.clone();
+                hits.retain(|h| h.category.eq_ignore_ascii_case(&cat));
+            }
+            sections.push(AgendaSection {
+                title: spec.title.clone(),
+                hits,
+                grouped_by_day: spec.grouped_by_day,
+                span: spec.span,
+            });
+        }
+        self.agenda.sections = sections;
+        let n = self.agenda.selectable_count();
+        let mut moved = false;
+        if let Some(mark) = &restore {
+            if let Some(pos) = self.agenda.flat_position(mark) {
+                moved = pos != self.agenda.selected;
+                self.agenda.selected = pos;
+            }
+        }
+        if self.agenda.selected >= n {
+            let clamped = n.saturating_sub(1);
+            moved |= clamped != self.agenda.selected;
+            self.agenda.selected = clamped;
+        }
+        if moved && n > 0 {
+            self.agenda.ensure_frames = 2;
+        }
+    }
+
+    fn agenda_selected_hit(&self) -> Option<AgendaHit> {
+        self.agenda.flat_hit(self.agenda.selected)
+    }
+
+    /// RET/TAB/SPC on an agenda line: open its entry in the focused
+    /// editor window. `SwitchTo` hides the panel and moves focus;
+    /// `Goto` keeps the panel and moves focus; `Show` keeps both
+    /// the panel and panel focus (preview), optionally recentering.
+    fn agenda_open_hit(
+        &mut self,
+        hit: &AgendaHit,
+        mode: AgendaOpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_replace(&hit.entry_ref.file, None, cx);
+        let start = hit.entry_ref.start;
+        let ed = self.focused_editor();
+        let recenter = mode == AgendaOpenMode::ShowRecenter;
+        ed.update(cx, |e, ecx| {
+            e.buffer.collapse(start.min(e.buffer.text.len()));
+            if recenter {
+                e.center_caret(ecx);
+            }
+            ecx.notify();
+        });
+        match mode {
+            AgendaOpenMode::SwitchTo => {
+                self.agenda.open = false;
+                self.agenda.focused = false;
+                self.focus_editor_view(window, cx);
+            }
+            AgendaOpenMode::Goto => {
+                self.agenda.focused = false;
+                self.focus_editor_view(window, cx);
+            }
+            AgendaOpenMode::Show | AgendaOpenMode::ShowRecenter => {
+                self.agenda.focused = true;
+            }
+        }
+        cx.notify();
+    }
+
     fn agenda_open_selected(
         &mut self,
         hide_agenda: bool,
@@ -3175,19 +4236,12 @@ impl WorkspaceView {
         let Some(hit) = self.agenda_selected_hit() else {
             return;
         };
-        self.open_file_replace(&hit.entry_ref.file, None, cx);
-        let start = hit.entry_ref.start;
-        let ed = self.focused_editor();
-        ed.update(cx, |e, ecx| {
-            e.buffer.collapse(start.min(e.buffer.text.len()));
-            ecx.notify();
-        });
-        if hide_agenda {
-            self.agenda_open = false;
-        }
-        self.agenda_focused = false;
-        self.focus_editor_view(window, cx);
-        cx.notify();
+        let mode = if hide_agenda {
+            AgendaOpenMode::SwitchTo
+        } else {
+            AgendaOpenMode::Goto
+        };
+        self.agenda_open_hit(&hit, mode, window, cx);
     }
 
     fn on_service_events(&mut self, events: Vec<ServiceEvent>, cx: &mut Context<Self>) {
@@ -3487,7 +4541,7 @@ impl WorkspaceView {
         if leaf_buf_of(&self.win_tree, win_id).is_none() {
             return;
         }
-        self.agenda_focused = false;
+        self.agenda.focused = false;
         self.win_focus = win_id;
         self.ensure_pane_editors(cx);
         let handle = self.pane_editor_for(win_id).read(cx).focus_handle(cx);
@@ -4325,8 +5379,11 @@ impl WorkspaceView {
     }
 
     fn open_search_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entries = self.service.all_entries();
-        let cands: Vec<Candidate> = entries
+        // Candidates are driven live by the search provider (title
+        // search, or FTS body search for `b:` queries).
+        let cands: Vec<Candidate> = self
+            .service
+            .search_entries("")
             .iter()
             .take(500)
             .map(|e| {
@@ -4342,7 +5399,7 @@ impl WorkspaceView {
             .collect();
         self.open_minibuffer(
             MiniMode::SearchEntries,
-            "Search entries: ",
+            "Search entries (b: = body): ",
             cands,
             window,
             cx,
@@ -4575,6 +5632,40 @@ impl WorkspaceView {
         self.open_find_file(MiniMode::FindFile, "Refile to file: ", window, cx);
     }
 
+    /// Second refile stage: choose the target heading from the
+    /// destination file's headlines (fuzzy list), or type a name
+    /// (empty = end of file).
+    fn open_refile_heading_picker(
+        &mut self,
+        dest: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cands = vec![Candidate::new(
+            "(end of file)",
+            dest.display().to_string(),
+            Payload::RefileHeading(String::new()),
+        )];
+        let dest_c = canon_or(dest.to_path_buf());
+        for e in self.service.all_entries() {
+            if e.file == dest_c {
+                let stars = "*".repeat(e.level.max(1));
+                cands.push(Candidate::new(
+                    format!("{stars} {}", e.title),
+                    dest.display().to_string(),
+                    Payload::RefileHeading(e.title.clone()),
+                ));
+            }
+        }
+        self.open_minibuffer(
+            MiniMode::Palette,
+            "Refile under heading: ",
+            cands,
+            window,
+            cx,
+        );
+    }
+
     fn do_refile_finish(
         &mut self,
         dest: PathBuf,
@@ -4696,15 +5787,27 @@ impl WorkspaceView {
             Cmd::Quit => self.request_quit(window, cx),
             Cmd::CommandPalette => self.open_palette(window, cx),
             Cmd::CycleTodo => {
-                let ed = self.focused_editor();
-                ed.update(cx, |e, ecx| e.cycle_todo_at_caret(ecx));
-                self.refresh_stats();
+                if self.agenda.focused && self.agenda.open {
+                    self.exec_agenda_command(AgendaCommand::Todo, window, cx);
+                } else if self.prefix_arg.is_some() {
+                    // C-u C-c C-t: cycle with a forced note prompt.
+                    self.prefix_arg = None;
+                    self.cycle_todo_with_note_prompt(window, cx);
+                } else {
+                    let ed = self.focused_editor();
+                    ed.update(cx, |e, ecx| e.cycle_todo_at_caret(ecx));
+                    self.refresh_stats();
+                }
             }
             Cmd::ClockToggle => {
                 let ed = self.focused_editor();
                 ed.update(cx, |e, ecx| e.clock_toggle_at_caret(ecx));
             }
             Cmd::InspectorScheduled => {
+                if self.agenda.focused && self.agenda.open {
+                    self.exec_agenda_command(AgendaCommand::Schedule, window, cx);
+                    return;
+                }
                 self.pending_inspector = Some(WhichPlanning::Scheduled);
                 self.minibuffer.update(cx, |mb, mcx| {
                     mb.open(
@@ -4717,6 +5820,10 @@ impl WorkspaceView {
                 });
             }
             Cmd::InspectorDeadline => {
+                if self.agenda.focused && self.agenda.open {
+                    self.exec_agenda_command(AgendaCommand::DeadlineCmd, window, cx);
+                    return;
+                }
                 self.pending_inspector = Some(WhichPlanning::Deadline);
                 self.minibuffer.update(cx, |mb, mcx| {
                     mb.open(
@@ -4728,20 +5835,28 @@ impl WorkspaceView {
                     );
                 });
             }
-            Cmd::AgendaToggle => {
-                self.agenda_open = !self.agenda_open;
-                if self.agenda_open {
-                    self.agenda_focused = true;
-                    self.agenda_origin = self.service.today();
-                    self.agenda_date = self.agenda_origin;
-                    self.agenda_shifted = false;
-                    self.agenda_ensure_frames = 2;
-                    self.refresh_stats();
+            Cmd::AgendaDispatch => {
+                self.open_agenda_dispatcher(false, window, cx);
+            }
+            Cmd::AgendaList => self.open_agenda_view_key("a", false, window, cx),
+            Cmd::TodoList => self.open_agenda_view_key("t", false, window, cx),
+            Cmd::TodoListSelect => self.open_agenda_view_key("T", false, window, cx),
+            Cmd::TagsView => self.open_agenda_view_key("m", false, window, cx),
+            Cmd::TagsTodoView => self.open_agenda_view_key("M", false, window, cx),
+            Cmd::SearchView => self.open_agenda_view_key("s", false, window, cx),
+            Cmd::SearchTodoView => self.open_agenda_view_key("S", false, window, cx),
+            Cmd::StuckProjects => self.open_agenda_view_key("#", false, window, cx),
+            Cmd::OrgIdNew => self.exec_org_id_new(window, cx),
+            _ if cmd_to_agenda_command(cmd).is_some() => {
+                let acmd = cmd_to_agenda_command(cmd).expect("checked");
+                if self.agenda.open {
+                    if !self.agenda.focused {
+                        self.agenda.focused = true;
+                    }
+                    self.exec_agenda_command(acmd, window, cx);
                 } else {
-                    self.agenda_focused = false;
-                    self.focus_editor_view(window, cx);
+                    self.set_status("Agenda is not open", cx);
                 }
-                cx.notify();
             }
             Cmd::SidebarToggle => {
                 self.sidebar_open = !self.sidebar_open;
@@ -4762,10 +5877,15 @@ impl WorkspaceView {
                 ed.update(cx, |e, ecx| e.do_redo(ecx));
             }
             Cmd::Abort => {
-                if self.agenda_focused && self.agenda_open {
-                    self.agenda_open = false;
-                    self.agenda_focused = false;
-                    self.focus_editor_view(window, cx);
+                if self.agenda_menu.is_some() {
+                    // C-g/Esc closes the context menu only.
+                    self.close_agenda_menu();
+                    cx.notify();
+                } else if self.agenda.focused && self.agenda.open {
+                    // C-g cancels a pending panel prefix; it never
+                    // closes the panel (q/x do). Idle: no-op.
+                    self.agenda.pending = None;
+                    self.agenda.digit_arg = None;
                     cx.notify();
                 } else if self.search_active {
                     // C-g during isearch: restore the starting point.
@@ -4804,8 +5924,20 @@ impl WorkspaceView {
                 self.cycle_buffer(-1, window, cx);
             }
             Cmd::Capture => self.open_capture_picker(window, cx),
-            Cmd::Refile => self.do_refile_start(window, cx),
-            Cmd::Archive => self.do_archive(cx),
+            Cmd::Refile => {
+                if self.agenda.focused && self.agenda.open {
+                    self.exec_agenda_command(AgendaCommand::Refile, window, cx);
+                } else {
+                    self.do_refile_start(window, cx);
+                }
+            }
+            Cmd::Archive => {
+                if self.agenda.focused && self.agenda.open {
+                    self.exec_agenda_command(AgendaCommand::ArchiveCmd, window, cx);
+                } else {
+                    self.do_archive(cx);
+                }
+            }
             Cmd::SelectAll => {
                 let ed = self.focused_editor();
                 ed.update(cx, |e, ecx| e.select_all_cmd(ecx));
@@ -4915,6 +6047,7 @@ impl WorkspaceView {
                 }
                 cx.notify();
             }
+            _ => {}
         }
     }
 
@@ -4932,7 +6065,53 @@ impl WorkspaceView {
             "org-clock-in-out" | "clock" => Some(Cmd::ClockToggle),
             "org-schedule" => Some(Cmd::InspectorScheduled),
             "org-deadline" => Some(Cmd::InspectorDeadline),
-            "org-agenda" | "agenda" => Some(Cmd::AgendaToggle),
+            "org-agenda" | "agenda" => Some(Cmd::AgendaDispatch),
+            "org-agenda-quit" => Some(Cmd::AgendaQuit),
+            "org-agenda-redo" | "org-agenda-redo-all" => Some(Cmd::AgendaRedo),
+            "org-agenda-todo" => Some(Cmd::AgendaTodo),
+            "org-agenda-clock-in" => Some(Cmd::AgendaClockIn),
+            "org-agenda-clock-out" => Some(Cmd::AgendaClockOut),
+            "org-agenda-clock-cancel" => Some(Cmd::AgendaClockCancel),
+            "org-agenda-later" => Some(Cmd::AgendaLater),
+            "org-agenda-earlier" => Some(Cmd::AgendaEarlier),
+            "org-agenda-goto-today" => Some(Cmd::AgendaGotoToday),
+            "org-agenda-goto-date" => Some(Cmd::AgendaGotoDate),
+            "org-agenda-day-view" => Some(Cmd::AgendaDayView),
+            "org-agenda-week-view" => Some(Cmd::AgendaWeekView),
+            "org-agenda-fortnight-view" => Some(Cmd::AgendaFortnightView),
+            "org-agenda-month-view" => Some(Cmd::AgendaMonthView),
+            "org-agenda-year-view" => Some(Cmd::AgendaYearView),
+            "org-agenda-reset-view" => Some(Cmd::AgendaResetView),
+            "org-agenda-view-mode-dispatch" => Some(Cmd::AgendaViewDispatch),
+            "org-agenda-filter" => Some(Cmd::AgendaFilter),
+            "org-agenda-filter-by-tag" => Some(Cmd::AgendaFilterByTag),
+            "org-agenda-filter-by-regexp" => Some(Cmd::AgendaFilterByRegexp),
+            "org-agenda-filter-by-effort" => Some(Cmd::AgendaFilterByEffort),
+            "org-agenda-filter-by-category" => Some(Cmd::AgendaFilterByCategory),
+            "org-agenda-filter-by-top-headline" => Some(Cmd::AgendaFilterByTopHeadline),
+            "org-agenda-filter-remove-all" => Some(Cmd::AgendaFilterRemoveAll),
+            "org-agenda-refile" => Some(Cmd::AgendaRefile),
+            "org-agenda-kill" => Some(Cmd::AgendaKill),
+            "org-agenda-archive" => Some(Cmd::AgendaArchive),
+            "org-agenda-schedule" => Some(Cmd::AgendaSchedule),
+            "org-agenda-deadline" => Some(Cmd::AgendaDeadline),
+            "org-agenda-date-prompt" => Some(Cmd::AgendaDatePrompt),
+            "org-agenda-priority-up" => Some(Cmd::AgendaPriorityUp),
+            "org-agenda-priority-down" => Some(Cmd::AgendaPriorityDown),
+            "org-agenda-priority" => Some(Cmd::AgendaSetPriority),
+            "org-agenda-set-tags" => Some(Cmd::AgendaSetTags),
+            "org-agenda-set-effort" => Some(Cmd::AgendaSetEffort),
+            "org-agenda-add-note" => Some(Cmd::AgendaAddNote),
+            "org-agenda-show-and-scroll-up" => Some(Cmd::AgendaShowEntry),
+            "org-agenda-recenter" => Some(Cmd::AgendaRecenter),
+            "org-save-all-org-buffers" => Some(Cmd::AgendaSaveAll),
+            "org-agenda-follow-mode" => Some(Cmd::AgendaFollowMode),
+            "org-agenda-list" => Some(Cmd::AgendaList),
+            "org-todo-list" => Some(Cmd::TodoList),
+            "org-tags-view" => Some(Cmd::TagsView),
+            "org-search-view" => Some(Cmd::SearchView),
+            "org-agenda-list-stuck-projects" => Some(Cmd::StuckProjects),
+            "org-id-new" => Some(Cmd::OrgIdNew),
             "toggle-sidebar" => Some(Cmd::SidebarToggle),
             "toggle-inspector" => Some(Cmd::InspectorToggle),
             "save-buffer" | "save" => Some(Cmd::Save),
@@ -5405,6 +6584,30 @@ impl WorkspaceView {
                         self.set_status("Save cancelled", cx);
                     }
                 }
+                ConfirmKind::AgendaKill { hit } => {
+                    if yes {
+                        self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                            svc.op_kill_entry(path, s)
+                        });
+                    }
+                }
+                ConfirmKind::AgendaArchive { hit } => {
+                    if yes {
+                        let file = hit.entry_ref.file.clone();
+                        match self.service.archive_entry(
+                            &file,
+                            hit.entry_ref.start,
+                            self.service.now(),
+                        ) {
+                            Ok(p) => {
+                                self.set_status(format!("Archived to {}", p.display()), cx);
+                                self.reload_buffers_of(&file, cx);
+                                self.refresh_agenda_hits();
+                            }
+                            Err(e) => self.set_status(e, cx),
+                        }
+                    }
+                }
             }
             cx.notify();
             return;
@@ -5530,6 +6733,2098 @@ impl WorkspaceView {
         }
     }
 
+    // -- agenda commands ---------------------------------------------------
+
+    fn agenda_repeat(&mut self) -> i64 {
+        match self.prefix_arg.take() {
+            Some(PrefixArg::Numeric(n)) => n,
+            _ => 1,
+        }
+    }
+
+    fn agenda_ensure_open(&mut self) {
+        if !self.agenda.open {
+            self.agenda.open = true;
+            self.agenda.origin = self.service.today();
+            self.agenda.date = self.agenda.origin;
+        }
+        self.agenda.focused = true;
+    }
+
+    /// C-u `org-todo` in the editor: determine the cycled state,
+    /// then prompt for a note before applying it to the buffer.
+    fn cycle_todo_with_note_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ed = self.focused_editor();
+        let text = ed.read(cx).buffer.text.clone();
+        let path = ed
+            .read(cx)
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("scratch.org"));
+        let caret = ed.read(cx).buffer.cursor();
+        let cfg = self.service.core_config();
+        let entries = orgpaper_core::model::parse_entries(&text, &path, &cfg);
+        let Some(entry) = entries.iter().rfind(|e| e.start <= caret).cloned() else {
+            self.set_status("No entry at point", cx);
+            return;
+        };
+        // Learn the cycled keyword by running the pure op.
+        let cycled = match orgpaper_core::ops::cycle_todo(
+            &text,
+            &path,
+            &cfg,
+            entry.start,
+            self.service.now(),
+        ) {
+            Ok(edited) => {
+                let parsed = orgpaper_core::model::parse_entries(&edited.text, &path, &cfg);
+                parsed
+                    .iter()
+                    .find(|e| e.start == entry.start)
+                    .and_then(|e| e.todo.clone())
+            }
+            Err(e) => {
+                self.set_status(e.to_string(), cx);
+                return;
+            }
+        };
+        let hit = AgendaHit {
+            entry_ref: orgpaper_core::model::EntryRef::from_entry(&entry),
+            title: entry.title.clone(),
+            todo: entry.todo.clone(),
+            is_done: entry.is_done,
+            priority_cookie: entry.priority.map(|p| p.cookie()),
+            kind: AgendaKind::Todo,
+            date: self.service.today(),
+            category: String::new(),
+            tags: entry.tags_all.clone(),
+            time_label: None,
+            label: String::new(),
+            effort: entry.effective_effort().map(|s| s.to_string()),
+            top_headline: String::new(),
+        };
+        self.pending_agenda_prompt = Some(PendingAgendaPrompt::TodoNote { hit, state: cycled });
+        self.open_minibuffer(
+            MiniMode::TextPrompt,
+            "Note (empty = timestamp only): ",
+            Vec::new(),
+            window,
+            cx,
+        );
+    }
+
+    /// org-protocol capture: `org-protocol://capture?template=l&url=…&title=…&body=…`.
+    /// Routed into the existing capture pipeline with the browser
+    /// selection as the annotation (template `p` placeholders).
+    fn handle_protocol_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let get = |k: &str| -> String {
+            for part in query.split('&') {
+                if let Some((kk, vv)) = part.split_once('=') {
+                    if kk == k {
+                        return percent_decode(vv);
+                    }
+                }
+            }
+            String::new()
+        };
+        let template = {
+            let t = get("template");
+            let cfg = self.service.config();
+            if !t.is_empty() && cfg.capture_templates.iter().any(|c| c.key == t) {
+                t
+            } else if cfg.capture_templates.iter().any(|c| c.key == "l") {
+                "l".to_string()
+            } else {
+                cfg.capture_templates
+                    .first()
+                    .map(|c| c.key.clone())
+                    .unwrap_or_else(|| "l".to_string())
+            }
+        };
+        let page_url = get("url");
+        let title = get("title");
+        let body = get("body");
+        let annotation = if body.is_empty() {
+            title.clone()
+        } else {
+            format!("{title}\n{body}")
+        };
+        let raw = if page_url.is_empty() {
+            title.clone()
+        } else if title.is_empty() {
+            page_url.clone()
+        } else {
+            format!("{page_url}")
+        };
+        let mut keywords: HashMap<String, String> = HashMap::new();
+        keywords.insert("link".to_string(), page_url.clone());
+        keywords.insert("description".to_string(), title.clone());
+        keywords.insert("annotation".to_string(), annotation.clone());
+        let ctx = CaptureCtx {
+            now: Some(self.service.now_datetime()),
+            link: Some(orgpaper_core::capture::CaptureLink {
+                raw_target: page_url.clone(),
+                description: title.clone(),
+                annotation: annotation.clone(),
+                literal: format!("[[{raw}][{title}]]"),
+                content: if title.is_empty() {
+                    raw.clone()
+                } else {
+                    title.clone()
+                },
+            }),
+            link_keywords: keywords,
+            ..Default::default()
+        };
+        match self
+            .service
+            .capture_add(Some(&template), None, None, None, ctx)
+        {
+            Ok((file, _)) => {
+                self.set_status(format!("Captured to {}", file.display()), cx);
+                self.refresh_stats();
+            }
+            Err(e) => self.set_status(format!("org-protocol capture failed: {e}"), cx),
+        }
+    }
+
+    fn agenda_apply_op<F>(
+        &mut self,
+        hit: &AgendaHit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: F,
+    ) where
+        F: FnOnce(&OrgService, &Path, usize) -> Result<orgpaper_core::ops::Edited, String>,
+    {
+        let mark = AgendaMark::from(hit);
+        // Save-first for an open dirty buffer of the same file, so
+        // the on-disk op sees the buffer's text (archive/refile
+        // precedent in this workspace).
+        let file = hit.entry_ref.file.clone();
+        for ed in self.editors.clone() {
+            if ed.read(cx).buffer.path.as_deref() == Some(file.as_path())
+                && ed.read(cx).buffer.is_dirty()
+            {
+                if let Err(e) = ed.update(cx, |e2, _| e2.save()) {
+                    self.set_status(e, cx);
+                    return;
+                }
+                self.sync_buffer_saved(ed.read(cx).buffer.id, 0, cx);
+            }
+        }
+        let before = match self.service.read_file(&file) {
+            Ok((t, _)) => t,
+            Err(e) => {
+                self.set_status(e, cx);
+                return;
+            }
+        };
+        match f(&self.service, &file, hit.entry_ref.start) {
+            Ok(edited) => {
+                if edited.text != before {
+                    self.agenda
+                        .undo_stack
+                        .push((file.clone(), before, edited.text.clone()));
+                    if self.agenda.undo_stack.len() > 32 {
+                        self.agenda.undo_stack.remove(0);
+                    }
+                }
+                // Reload open buffers of the file.
+                self.reload_buffers_of(&file, cx);
+                self.refresh_agenda_hits_inner(Some(mark));
+                cx.notify();
+            }
+            Err(e) => self.set_status(e, cx),
+        }
+        let _ = window;
+    }
+
+    fn reload_buffers_of(&mut self, file: &Path, cx: &mut Context<Self>) {
+        if let Ok((text, hash)) = self.service.read_file(file) {
+            for ed in self.editors.clone() {
+                if ed.read(cx).buffer.path.as_deref() == Some(file) {
+                    let bid = ed.read(cx).buffer.id;
+                    let text_clone = text.clone();
+                    ed.update(cx, |e, ecx| {
+                        e.buffer.reload(text.clone(), hash);
+                        ecx.notify();
+                    });
+                    self.sync_buffer_text(bid, text_clone, cx);
+                }
+            }
+        }
+    }
+
+    fn agenda_hit_todo_prompt(
+        &mut self,
+        hit: &AgendaHit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = hit.entry_ref.file.clone();
+        let seqs = match self.service.file_todo_sequences(&file) {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_status(e, cx);
+                return;
+            }
+        };
+        let mut cands = vec![Candidate::new(
+            "(none)",
+            "no TODO keyword",
+            Payload::AgendaTodo(None),
+        )];
+        for seq in &seqs {
+            for kw in seq.all_keywords() {
+                let done = seq.done.contains(&kw);
+                cands.push(Candidate::new(
+                    kw.clone(),
+                    if done { "done state" } else { "active state" },
+                    Payload::AgendaTodo(Some(kw)),
+                ));
+            }
+        }
+        self.pending_agenda_prompt = Some(PendingAgendaPrompt::TodoNote {
+            hit: hit.clone(),
+            state: None,
+        });
+        self.open_minibuffer(MiniMode::Palette, "TODO state: ", cands, window, cx);
+    }
+
+    fn agenda_after_todo_choice(
+        &mut self,
+        hit: &AgendaHit,
+        state: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = hit.entry_ref.file.clone();
+        let start = hit.entry_ref.start;
+        let needs = self
+            .service
+            .todo_note_requirement(&file, start, state.as_deref());
+        match needs {
+            Some(_) => {
+                self.pending_agenda_prompt = Some(PendingAgendaPrompt::TodoNote {
+                    hit: hit.clone(),
+                    state: state.clone(),
+                });
+                self.open_minibuffer(
+                    MiniMode::TextPrompt,
+                    "Note (empty = timestamp only): ",
+                    Vec::new(),
+                    window,
+                    cx,
+                );
+            }
+            None => {
+                let now = self.service.now();
+                let st = state.clone();
+                self.agenda_apply_op(hit, window, cx, move |svc, path, s| {
+                    svc.op_set_todo_with_note(path, s, st.as_deref(), None, now)
+                });
+            }
+        }
+    }
+
+    fn agenda_planning_prompt(
+        &mut self,
+        hit: &AgendaHit,
+        slot: orgpaper_service::PlanningSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_agenda_prompt = Some(PendingAgendaPrompt::Planning {
+            slot,
+            hit: hit.clone(),
+        });
+        let label = match slot {
+            orgpaper_service::PlanningSlot::Scheduled => "Scheduled",
+            orgpaper_service::PlanningSlot::Deadline => "Deadline",
+        };
+        self.open_minibuffer(
+            MiniMode::TextPrompt,
+            &format!("{label} (YYYY-MM-DD / today / +1w / empty clears): "),
+            Vec::new(),
+            window,
+            cx,
+        );
+    }
+
+    fn agenda_prompt_text(
+        &mut self,
+        prompt: &str,
+        pending: PendingAgendaPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_agenda_prompt = Some(pending);
+        self.open_minibuffer(MiniMode::TextPrompt, prompt, Vec::new(), window, cx);
+    }
+
+    fn agenda_prompt_list(
+        &mut self,
+        prompt: &str,
+        pending: PendingAgendaPrompt,
+        cands: Vec<Candidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_agenda_prompt = Some(pending);
+        self.open_minibuffer(MiniMode::Palette, prompt, cands, window, cx);
+    }
+
+    /// Search-the-files prompt for `b:`/body-aware search entry.
+    fn agenda_search_prompt_entry(
+        &mut self,
+        todo_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_agenda_prompt = Some(PendingAgendaPrompt::SearchWords { todo_only });
+        self.open_minibuffer(
+            MiniMode::TextPrompt,
+            "Search (words, or b:words for body): ",
+            Vec::new(),
+            window,
+            cx,
+        );
+    }
+
+    fn agenda_spec_key_name(key: &AgendaSpecKey) -> String {
+        match key {
+            AgendaSpecKey::Builtin(AgendaTab::Agenda) => "a".to_string(),
+            AgendaSpecKey::Builtin(AgendaTab::Todos) => "t".to_string(),
+            AgendaSpecKey::Builtin(AgendaTab::Combined) => "n".to_string(),
+            AgendaSpecKey::Custom(k) => k.clone(),
+            AgendaSpecKey::Tags { raw, todo_only } => {
+                format!("tags:{}:{}", raw, *todo_only as u8)
+            }
+            AgendaSpecKey::Search { raw, todo_only } => {
+                format!("search:{}:{}", raw, *todo_only as u8)
+            }
+            AgendaSpecKey::TodoSelect { keyword } => format!("T:{keyword}"),
+            AgendaSpecKey::Stuck { raw } => format!("stuck:{raw}"),
+        }
+    }
+
+    fn agenda_spec_from_name(name: &str) -> Option<AgendaSpecKey> {
+        // Order matters: `T:` before the single-char builtin keys.
+        if let Some(kw) = name.strip_prefix("T:") {
+            return Some(AgendaSpecKey::TodoSelect {
+                keyword: kw.to_string(),
+            });
+        }
+        if let Some(rest) = name.strip_prefix("tags:") {
+            let (raw, todo) = rest.rsplit_once(':')?;
+            return Some(AgendaSpecKey::Tags {
+                raw: raw.to_string(),
+                todo_only: todo == "1",
+            });
+        }
+        if let Some(rest) = name.strip_prefix("search:") {
+            let (raw, todo) = rest.rsplit_once(':')?;
+            return Some(AgendaSpecKey::Search {
+                raw: raw.to_string(),
+                todo_only: todo == "1",
+            });
+        }
+        if let Some(raw) = name.strip_prefix("stuck:") {
+            return Some(AgendaSpecKey::Stuck {
+                raw: raw.to_string(),
+            });
+        }
+        match name {
+            "a" => Some(AgendaSpecKey::Builtin(AgendaTab::Agenda)),
+            "t" => Some(AgendaSpecKey::Builtin(AgendaTab::Todos)),
+            "n" => Some(AgendaSpecKey::Builtin(AgendaTab::Combined)),
+            other => Some(AgendaSpecKey::Custom(other.to_string())),
+        }
+    }
+
+    fn agenda_set_spec(
+        &mut self,
+        key: AgendaSpecKey,
+        append: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !append {
+            self.service
+                .save_agenda_state(&Self::agenda_spec_key_name(&key));
+        }
+        if append {
+            let specs = self.agenda_specs_for_key(&key);
+            self.agenda.extra_specs.extend(specs);
+        } else {
+            self.agenda.spec_key = key.clone();
+            self.agenda.extra_specs.clear();
+            if let AgendaSpecKey::Builtin(t) = key {
+                self.agenda.tab = t;
+            }
+            self.agenda.selected = 0;
+        }
+        self.agenda_ensure_open();
+        self.agenda.ensure_frames = 2;
+        self.refresh_agenda_hits();
+        cx.notify();
+        let _ = window;
+    }
+
+    fn open_agenda_dispatcher(
+        &mut self,
+        append: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_agenda_append = append;
+        let mut cands: Vec<Candidate> = Vec::new();
+        let push = |cands: &mut Vec<Candidate>, key: &str, title: &str, ann: &str| {
+            cands.push(Candidate::new(
+                format!("{key}  {title}"),
+                ann.to_string(),
+                Payload::AgendaDispatchKey(key.to_string()),
+            ));
+        };
+        push(&mut cands, "a", "Agenda", "calendar week view");
+        push(&mut cands, "t", "All TODOs", "global TODO list");
+        push(&mut cands, "T", "TODOs by keyword", "choose a TODO keyword");
+        push(
+            &mut cands,
+            "n",
+            "Agenda + all TODOs",
+            "week plus global list",
+        );
+        push(
+            &mut cands,
+            "m",
+            "Tags view",
+            "headlines matching tags/properties",
+        );
+        push(
+            &mut cands,
+            "M",
+            "Tags visit TODOs",
+            "TODO headlines matching",
+        );
+        push(&mut cands, "s", "Search view", "title/tag/body search");
+        push(&mut cands, "S", "Search TODOs", "TODO entries only");
+        push(
+            &mut cands,
+            "#",
+            "Stuck projects",
+            "projects without a next action",
+        );
+        for cmd in self.service.config().agenda_commands.clone() {
+            let key = cmd.key.clone();
+            push(
+                &mut cands,
+                &key,
+                &cmd.display_name(),
+                &format!("custom: {}", cmd.typ),
+            );
+        }
+        self.open_minibuffer(
+            MiniMode::Palette,
+            if append { "Append view: " } else { "Agenda: " },
+            cands,
+            window,
+            cx,
+        );
+    }
+
+    fn open_agenda_view_key(
+        &mut self,
+        key: &str,
+        append: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match key {
+            "a" => self.agenda_set_spec(
+                AgendaSpecKey::Builtin(AgendaTab::Agenda),
+                append,
+                window,
+                cx,
+            ),
+            "t" => {
+                self.agenda_set_spec(AgendaSpecKey::Builtin(AgendaTab::Todos), append, window, cx)
+            }
+            "n" => self.agenda_set_spec(
+                AgendaSpecKey::Builtin(AgendaTab::Combined),
+                append,
+                window,
+                cx,
+            ),
+            "T" => {
+                // TODO-keyword picker over the global keyword set.
+                let mut cands = Vec::new();
+                for seq in self.service.core_config().todo.clone() {
+                    for kw in seq.all_keywords() {
+                        cands.push(Candidate::new(
+                            kw.clone(),
+                            "TODO keyword",
+                            Payload::AgendaTodoKeyword(kw),
+                        ));
+                    }
+                }
+                self.pending_agenda_append = append;
+                self.open_minibuffer(MiniMode::Palette, "TODO keyword: ", cands, window, cx);
+            }
+            "m" => self.agenda_prompt_text(
+                "Tags/property match: ",
+                PendingAgendaPrompt::TagsExpr { todo_only: false },
+                window,
+                cx,
+            ),
+            "M" => self.agenda_prompt_text(
+                "Tags/property match (TODO only): ",
+                PendingAgendaPrompt::TagsExpr { todo_only: true },
+                window,
+                cx,
+            ),
+            "s" => self.agenda_search_prompt_entry(false, window, cx),
+            "S" => self.agenda_search_prompt_entry(true, window, cx),
+            "#" => {
+                let def = self.service.core_config().stuck_match.clone();
+                self.agenda_prompt_text(
+                    "Stuck projects match: ",
+                    PendingAgendaPrompt::StuckExpr,
+                    window,
+                    cx,
+                );
+                // Pre-fill with the configured expression.
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.state.input = def;
+                    mcx.notify();
+                });
+            }
+            other => {
+                if self
+                    .service
+                    .config()
+                    .agenda_commands
+                    .iter()
+                    .any(|c| c.key == other)
+                {
+                    self.agenda_set_spec(
+                        AgendaSpecKey::Custom(other.to_string()),
+                        append,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.set_status(format!("No agenda command {other:?}"), cx);
+                }
+            }
+        }
+    }
+
+    fn agenda_span_for_view(&self, span: AgendaSpan) -> (Date, u32) {
+        span.anchored(self.agenda.date)
+    }
+
+    fn agenda_set_span(&mut self, span: AgendaSpan, cx: &mut Context<Self>) {
+        self.agenda.span = span;
+        // Only calendar sections respond; flat views keep their spec
+        // but the date re-anchors for the next view switch.
+        let (start, days) = self.agenda_span_for_view(span);
+        match &mut self.agenda.spec_key {
+            AgendaSpecKey::Builtin(AgendaTab::Agenda) => {
+                self.agenda.date = start;
+                self.agenda.shifted = start != self.agenda.origin;
+            }
+            AgendaSpecKey::Builtin(AgendaTab::Combined) => {
+                self.agenda.date = start;
+                self.agenda.shifted = start != self.agenda.origin;
+            }
+            _ => {}
+        }
+        let _ = days;
+        self.agenda.ensure_frames = 2;
+        self.refresh_agenda_hits();
+        cx.notify();
+    }
+
+    fn agenda_shift_span(&mut self, dir: i64, cx: &mut Context<Self>) {
+        let rep = self.agenda_repeat();
+        let days = self.agenda.span.days(self.agenda.date) as i64;
+        self.agenda.date = self.agenda.date.add_days(dir * days * rep);
+        self.agenda.shifted = self.agenda.date != self.agenda.origin;
+        self.agenda.ensure_frames = 2;
+        self.refresh_agenda_hits();
+        cx.notify();
+    }
+
+    fn agenda_apply_filter(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.agenda.matcher = None;
+            self.agenda.filter_raw = None;
+        } else {
+            match AgendaMatcher::compile(trimmed) {
+                Ok(m) => {
+                    if let Some(w) = &m.warning {
+                        self.set_status(format!("Filter: {w}"), cx);
+                    }
+                    self.agenda.filter_raw = Some(trimmed.to_string());
+                    self.agenda.matcher = Some(m);
+                }
+                Err(e) => {
+                    self.set_status(format!("Bad filter: {e}"), cx);
+                    return;
+                }
+            }
+        }
+        self.agenda.selected = 0;
+        self.agenda.ensure_frames = 2;
+        self.refresh_agenda_hits();
+        cx.notify();
+    }
+
+    fn agenda_bulk_hits(&self) -> Vec<AgendaHit> {
+        if self.agenda.marks.is_empty() {
+            return self.agenda_selected_hit().into_iter().collect();
+        }
+        self.agenda
+            .flat_hits()
+            .into_iter()
+            .filter(|h| self.agenda.marks.contains(&AgendaMark::from(h)))
+            .collect()
+    }
+
+    fn agenda_bulk_todo(
+        &mut self,
+        hits: &[AgendaHit],
+        state: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.service.now();
+        // Save-first any open dirty buffers in the target files.
+        let files: HashSet<PathBuf> = hits.iter().map(|h| h.entry_ref.file.clone()).collect();
+        for ed in self.editors.clone() {
+            let p = ed.read(cx).buffer.path.clone();
+            if let Some(p) = &p {
+                if files.contains(p) && ed.read(cx).buffer.is_dirty() {
+                    let _ = ed.update(cx, |e, _| e.save());
+                }
+            }
+        }
+        // Descending order per file so offsets stay valid while we
+        // rewrite each file from its latest text.
+        let mut by_file: HashMap<PathBuf, Vec<AgendaHit>> = HashMap::new();
+        for h in hits {
+            by_file
+                .entry(h.entry_ref.file.clone())
+                .or_default()
+                .push(h.clone());
+        }
+        let mut failures = 0usize;
+        for (file, mut hs) in by_file {
+            hs.sort_by_key(|h| std::cmp::Reverse(h.entry_ref.start));
+            let mut text = match self.service.read_file(&file) {
+                Ok((t, _)) => t,
+                Err(_) => continue,
+            };
+            let before_file = text.clone();
+            let core = self.service.core_config();
+            for h in &hs {
+                match orgpaper_core::ops::set_todo_with_note(
+                    &text,
+                    &file,
+                    &core,
+                    h.entry_ref.start,
+                    state.as_deref(),
+                    None,
+                    now,
+                ) {
+                    Ok(e) => text = e.text,
+                    Err(_) => failures += 1,
+                }
+            }
+            if text != before_file {
+                if let Ok((cur, hash)) = self.service.read_file(&file) {
+                    if cur == before_file {
+                        let _ = self.service.write_file(&file, &text, Some(hash));
+                        self.agenda
+                            .undo_stack
+                            .push((file.clone(), before_file, text.clone()));
+                    }
+                }
+            }
+        }
+        self.reload_buffers_of(
+            &hits
+                .first()
+                .map(|h| h.entry_ref.file.clone())
+                .unwrap_or_default(),
+            cx,
+        );
+        for f in hits
+            .iter()
+            .map(|h| h.entry_ref.file.clone())
+            .collect::<HashSet<_>>()
+        {
+            self.reload_buffers_of(&f, cx);
+        }
+        self.refresh_agenda_hits();
+        if failures > 0 {
+            self.set_status(format!("{failures} entries unchanged (errors)"), cx);
+        }
+        cx.notify();
+    }
+
+    fn agenda_bulk_archive(&mut self, hits: &[AgendaHit], cx: &mut Context<Self>) {
+        let mut last_file: Option<PathBuf> = None;
+        for h in hits {
+            let file = h.entry_ref.file.clone();
+            let before = self
+                .service
+                .read_file(&file)
+                .map(|(t, _)| t)
+                .unwrap_or_default();
+            match self
+                .service
+                .archive_entry(&file, h.entry_ref.start, self.service.now())
+            {
+                Ok(_) => {
+                    if let Ok((after, _)) = self.service.read_file(&file) {
+                        self.agenda.undo_stack.push((file.clone(), before, after));
+                    }
+                    last_file = Some(file);
+                }
+                Err(e) => {
+                    self.set_status(e, cx);
+                    break;
+                }
+            }
+        }
+        if let Some(f) = &last_file {
+            self.reload_buffers_of(f, cx);
+        }
+        self.refresh_agenda_hits();
+        cx.notify();
+        let _ = last_file;
+    }
+
+    // -- agenda execution ----------------------------------------------------
+
+    fn exec_agenda_command(
+        &mut self,
+        cmd: AgendaCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Digit argument and C-u are consumed here for repeated
+        // commands; plain commands reset them.
+        match &cmd {
+            AgendaCommand::Motion(d) => {
+                let rep = self.agenda_repeat();
+                let n = self.agenda.selectable_count();
+                if n > 0 {
+                    let cur = self.agenda.selected as i64;
+                    let next = (cur + (*d as i64) * rep).clamp(0, n as i64 - 1) as usize;
+                    if next != self.agenda.selected {
+                        self.agenda.selected = next;
+                        self.agenda.ensure_frames = 2;
+                        if self.agenda.follow {
+                            if let Some(hit) = self.agenda_selected_hit() {
+                                self.agenda_open_hit(&hit, AgendaOpenMode::Show, window, cx);
+                                self.agenda.focused = true;
+                            }
+                        }
+                    }
+                }
+                self.agenda.digit_arg = None;
+                cx.notify();
+                return;
+            }
+            AgendaCommand::Digit(d) => {
+                let cur = self.agenda.digit_arg.unwrap_or(0);
+                self.agenda.digit_arg = Some(cur * 10 + d);
+                self.prefix_arg = Some(PrefixArg::Numeric(self.agenda.digit_arg.unwrap()));
+                cx.notify();
+                return;
+            }
+            AgendaCommand::UniversalArg => {
+                let next = match self.prefix_arg {
+                    Some(PrefixArg::Universal(n)) => PrefixArg::Universal(n * 4),
+                    Some(PrefixArg::Numeric(n)) => PrefixArg::Numeric(n * 4),
+                    None => PrefixArg::Universal(4),
+                };
+                self.prefix_arg = Some(next);
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        let hit = self.agenda_selected_hit();
+        match cmd {
+            AgendaCommand::SwitchTo => {
+                if let Some(h) = hit {
+                    self.agenda_open_hit(&h, AgendaOpenMode::SwitchTo, window, cx);
+                }
+            }
+            AgendaCommand::Goto => {
+                if let Some(h) = hit {
+                    self.agenda_open_hit(&h, AgendaOpenMode::Goto, window, cx);
+                }
+            }
+            AgendaCommand::ShowEntry => {
+                if let Some(h) = hit {
+                    self.agenda_open_hit(&h, AgendaOpenMode::Show, window, cx);
+                }
+            }
+            AgendaCommand::Recenter => {
+                if let Some(h) = hit {
+                    self.agenda_open_hit(&h, AgendaOpenMode::ShowRecenter, window, cx);
+                }
+            }
+            AgendaCommand::Later => self.agenda_shift_span(1, cx),
+            AgendaCommand::Earlier => self.agenda_shift_span(-1, cx),
+            AgendaCommand::GotoToday => {
+                let today = self.service.today();
+                self.agenda.origin = today;
+                self.agenda.date = today;
+                self.agenda.shifted = false;
+                self.agenda.ensure_frames = 2;
+                self.refresh_agenda_hits();
+                cx.notify();
+            }
+            AgendaCommand::GotoDate => {
+                self.agenda_prompt_text(
+                    "Date (YYYY-MM-DD / today / +1w): ",
+                    PendingAgendaPrompt::GotoDate,
+                    window,
+                    cx,
+                );
+            }
+            AgendaCommand::DayView => self.agenda_set_span(AgendaSpan::Day, cx),
+            AgendaCommand::WeekView => self.agenda_set_span(AgendaSpan::Week, cx),
+            AgendaCommand::FortnightView => self.agenda_set_span(AgendaSpan::Fortnight, cx),
+            AgendaCommand::MonthView => self.agenda_set_span(AgendaSpan::Month, cx),
+            AgendaCommand::YearView => self.agenda_set_span(AgendaSpan::Year, cx),
+            AgendaCommand::ResetView => {
+                let span = self.service.core_config().agenda_span;
+                self.agenda_set_span(span, cx);
+            }
+            AgendaCommand::ViewDispatch => self.agenda_pending_view(cx),
+            AgendaCommand::CancelPending => {
+                self.agenda.pending = None;
+                self.agenda.digit_arg = None;
+                self.prefix_arg = None;
+                self.clear_which_state();
+                cx.notify();
+            }
+            AgendaCommand::Redo => {
+                self.refresh_stats();
+                cx.notify();
+            }
+            AgendaCommand::Todo => {
+                if let Some(h) = hit {
+                    self.agenda_hit_todo_prompt(&h, window, cx);
+                }
+            }
+            AgendaCommand::ClockIn => {
+                if let Some(h) = hit {
+                    let now = self.service.now();
+                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                        svc.op_clock_in(path, s, now)
+                    });
+                }
+            }
+            AgendaCommand::ClockOut => {
+                if let Some(h) = hit {
+                    let now = self.service.now();
+                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                        svc.op_clock_out(path, s, now)
+                    });
+                }
+            }
+            AgendaCommand::ClockCancel => {
+                if let Some(h) = hit {
+                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                        svc.op_clock_cancel(path, s)
+                    });
+                }
+            }
+            AgendaCommand::Refile => {
+                if let Some(h) = hit {
+                    let file = h.entry_ref.file.clone();
+                    // Save-first so the refile sees the buffer text.
+                    for ed in self.editors.clone() {
+                        if ed.read(cx).buffer.path.as_deref() == Some(file.as_path())
+                            && ed.read(cx).buffer.is_dirty()
+                        {
+                            let _ = ed.update(cx, |e, _| e.save());
+                        }
+                    }
+                    self.pending_refile = Some((file, h.entry_ref.start, PathBuf::new()));
+                    self.pending_inspector = None;
+                    self.open_find_file(MiniMode::FindFile, "Refile to file: ", window, cx);
+                }
+            }
+            AgendaCommand::Kill => {
+                if let Some(h) = hit {
+                    self.pending_confirm = Some(ConfirmKind::AgendaKill { hit: h.clone() });
+                    self.open_confirm_yn(&format!("Kill \"{}\"? (y)es (n)o", h.title), window, cx);
+                }
+            }
+            AgendaCommand::ArchiveCmd => {
+                if let Some(h) = hit {
+                    self.pending_confirm = Some(ConfirmKind::AgendaArchive { hit: h.clone() });
+                    self.open_confirm_yn(
+                        &format!("Archive \"{}\"? (y)es (n)o", h.title),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AgendaCommand::Schedule => {
+                if let Some(h) = hit {
+                    self.agenda_planning_prompt(
+                        &h,
+                        orgpaper_service::PlanningSlot::Scheduled,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AgendaCommand::DeadlineCmd => {
+                if let Some(h) = hit {
+                    self.agenda_planning_prompt(
+                        &h,
+                        orgpaper_service::PlanningSlot::Deadline,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AgendaCommand::DatePrompt => {
+                if let Some(h) = hit {
+                    self.agenda_prompt_text(
+                        "Timestamp (YYYY-MM-DD / today / +1w): ",
+                        PendingAgendaPrompt::DatePrompt { hit: h.clone() },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AgendaCommand::DateShift(delta) => {
+                if let Some(h) = hit {
+                    let rep = self.agenda_repeat();
+                    let slot = match h.kind {
+                        AgendaKind::Deadline => orgpaper_service::PlanningSlot::Deadline,
+                        _ => orgpaper_service::PlanningSlot::Scheduled,
+                    };
+                    let d = delta * rep;
+                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                        svc.op_shift_planning(path, s, slot, d)
+                    });
+                }
+            }
+            AgendaCommand::PriorityUp => {
+                if let Some(h) = hit {
+                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                        svc.op_cycle_priority(path, s, false)
+                    });
+                }
+            }
+            AgendaCommand::PriorityDown => {
+                if let Some(h) = hit {
+                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                        svc.op_cycle_priority(path, s, true)
+                    });
+                }
+            }
+            AgendaCommand::SetPriority => {
+                if let Some(h) = hit {
+                    self.agenda_prompt_text(
+                        "Priority (A-C, 0-9, or empty clears): ",
+                        PendingAgendaPrompt::Priority { hit: h.clone() },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AgendaCommand::SetTags => {
+                if let Some(h) = hit {
+                    self.agenda_prompt_text(
+                        "Tags (space-separated): ",
+                        PendingAgendaPrompt::Tags { hit: h.clone() },
+                        window,
+                        cx,
+                    );
+                    let init = h.tags.join(" ");
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.state.input = init;
+                        mcx.notify();
+                    });
+                }
+            }
+            AgendaCommand::SetEffort => {
+                if let Some(h) = hit {
+                    self.agenda_prompt_text(
+                        "Effort (e.g. 1:30, empty clears): ",
+                        PendingAgendaPrompt::Effort { hit: h.clone() },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AgendaCommand::AddNote => {
+                if let Some(h) = hit {
+                    self.agenda_prompt_text(
+                        "Note: ",
+                        PendingAgendaPrompt::AddNote { hit: h.clone() },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AgendaCommand::BulkMark => {
+                if let Some(h) = hit {
+                    for _ in 0..self.agenda_repeat() {
+                        self.agenda.marks.insert(AgendaMark::from(&h));
+                        let n = self.agenda.selectable_count();
+                        if self.agenda.selected + 1 < n {
+                            self.agenda.selected += 1;
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            AgendaCommand::BulkMarkAll => {
+                self.agenda.marks = self
+                    .agenda
+                    .flat_hits()
+                    .iter()
+                    .map(AgendaMark::from)
+                    .collect();
+                cx.notify();
+            }
+            AgendaCommand::BulkUnmark => {
+                if let Some(h) = hit {
+                    self.agenda.marks.remove(&AgendaMark::from(&h));
+                    cx.notify();
+                }
+            }
+            AgendaCommand::BulkUnmarkAll => {
+                self.agenda.marks.clear();
+                cx.notify();
+            }
+            AgendaCommand::BulkMarkRegexp => {
+                self.agenda_prompt_text(
+                    "Mark lines matching regexp: ",
+                    PendingAgendaPrompt::BulkRegexpMark,
+                    window,
+                    cx,
+                );
+            }
+            AgendaCommand::BulkActionPending => self.agenda_pending_bulk(cx),
+            AgendaCommand::BulkDo(kind) => self.agenda_bulk_do(kind, window, cx),
+            AgendaCommand::Filter => {
+                self.agenda_prompt_text(
+                    "Filter (+tag -tag KEY=val /regexp/): ",
+                    PendingAgendaPrompt::FilterText,
+                    window,
+                    cx,
+                );
+                if let Some(raw) = &self.agenda.filter_raw {
+                    let raw = raw.clone();
+                    self.minibuffer.update(cx, |mb, mcx| {
+                        mb.state.input = raw;
+                        mcx.notify();
+                    });
+                }
+            }
+            AgendaCommand::FilterByTag => {
+                let mut seen: Vec<String> = Vec::new();
+                for h in self.agenda.flat_hits() {
+                    for t in h.tags {
+                        let t = t.trim_start_matches('@').to_string();
+                        if !seen.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                            seen.push(t);
+                        }
+                    }
+                }
+                seen.sort();
+                let cands: Vec<Candidate> = seen
+                    .into_iter()
+                    .map(|t| Candidate::new(format!(":{t}:"), "tag", Payload::AgendaFilterTag(t)))
+                    .collect();
+                self.agenda_prompt_list(
+                    "Filter by tag: ",
+                    PendingAgendaPrompt::FilterText,
+                    cands,
+                    window,
+                    cx,
+                );
+            }
+            AgendaCommand::FilterByRegexp => {
+                self.agenda_prompt_text(
+                    "Filter by headline regexp: ",
+                    PendingAgendaPrompt::FilterRegexp,
+                    window,
+                    cx,
+                );
+            }
+            AgendaCommand::FilterByEffort => {
+                self.agenda_prompt_text(
+                    "Filter by effort (<0:10, >1:00, =1:00): ",
+                    PendingAgendaPrompt::FilterEffort,
+                    window,
+                    cx,
+                );
+            }
+            AgendaCommand::FilterByCategory => {
+                if let Some(h) = hit {
+                    self.agenda.category_filter = Some(h.category.clone());
+                    self.agenda.selected = 0;
+                    self.agenda.ensure_frames = 2;
+                    self.refresh_agenda_hits();
+                }
+                cx.notify();
+            }
+            AgendaCommand::FilterByTopHeadline => {
+                if let Some(h) = hit {
+                    let title = h.top_headline.clone();
+                    let m = orgpaper_core::matcher::top_headline_matcher(&title);
+                    self.agenda.filter_raw = Some(format!("^{title}"));
+                    self.agenda.matcher = Some(m);
+                    self.agenda.selected = 0;
+                    self.agenda.ensure_frames = 2;
+                    self.refresh_agenda_hits();
+                }
+                cx.notify();
+            }
+            AgendaCommand::FilterRemoveAll => {
+                self.agenda.matcher = None;
+                self.agenda.filter_raw = None;
+                self.agenda.category_filter = None;
+                self.agenda.selected = 0;
+                self.agenda.ensure_frames = 2;
+                self.refresh_agenda_hits();
+                cx.notify();
+            }
+            AgendaCommand::SaveAll => {
+                for ed in self.editors.clone() {
+                    if ed.read(cx).buffer.is_dirty() {
+                        if let Err(e) = ed.update(cx, |e, _| e.save()) {
+                            self.set_status(e, cx);
+                        }
+                    }
+                }
+                self.refresh_stats();
+                cx.notify();
+            }
+            AgendaCommand::Quit => {
+                self.agenda.open = false;
+                self.agenda.focused = false;
+                self.agenda.pending = None;
+                self.prefix_arg = None;
+                self.close_agenda_menu();
+                self.focus_editor_view(window, cx);
+                cx.notify();
+            }
+            AgendaCommand::FollowToggle => {
+                self.agenda.follow = !self.agenda.follow;
+                self.set_status(
+                    if self.agenda.follow {
+                        "Follow mode on"
+                    } else {
+                        "Follow mode off"
+                    },
+                    cx,
+                );
+                if self.agenda.follow {
+                    if let Some(h) = hit {
+                        self.agenda_open_hit(&h, AgendaOpenMode::Show, window, cx);
+                        self.agenda.focused = true;
+                        cx.notify();
+                    }
+                }
+            }
+            AgendaCommand::AppendView => {
+                self.open_agenda_dispatcher(true, window, cx);
+            }
+            AgendaCommand::DeleteOtherWindows => {
+                if let Some(h) = hit {
+                    self.agenda_open_hit(&h, AgendaOpenMode::SwitchTo, window, cx);
+                }
+            }
+            AgendaCommand::Undo => {
+                if let Some((file, before, _after)) = self.agenda.undo_stack.pop() {
+                    match self.service.read_file(&file) {
+                        Ok((_, hash)) => {
+                            match self.service.write_file(&file, &before, Some(hash)) {
+                                Ok(_) => {
+                                    self.reload_buffers_of(&file, cx);
+                                    self.refresh_agenda_hits();
+                                }
+                                Err(e) => self.set_status(e.to_string(), cx),
+                            }
+                        }
+                        Err(e) => self.set_status(e, cx),
+                    }
+                } else {
+                    self.set_status("Nothing to undo in agenda", cx);
+                }
+                cx.notify();
+            }
+            AgendaCommand::Motion(_) | AgendaCommand::Digit(_) | AgendaCommand::UniversalArg => {
+                unreachable!()
+            }
+        }
+        self.prefix_arg = None;
+        self.agenda.digit_arg = None;
+    }
+
+    fn agenda_pending_view(&mut self, cx: &mut Context<Self>) {
+        self.agenda.pending = Some(AgendaPending::ViewDispatch);
+        self.which_prefix = vec![];
+        self.which_since = Some(Instant::now());
+        self.which_gen += 1;
+        self.which_page = 0;
+        self.which_wait = false;
+        cx.notify();
+    }
+
+    fn agenda_pending_bulk(&mut self, cx: &mut Context<Self>) {
+        self.agenda.pending = Some(AgendaPending::BulkAction);
+        self.which_prefix = vec![];
+        self.which_since = Some(Instant::now());
+        self.which_gen += 1;
+        self.which_page = 0;
+        self.which_wait = false;
+        cx.notify();
+    }
+
+    fn agenda_bulk_do(&mut self, kind: BulkKind, window: &mut Window, cx: &mut Context<Self>) {
+        let hits = self.agenda_bulk_hits();
+        if hits.is_empty() {
+            self.set_status(
+                if self.agenda.marks.is_empty() {
+                    "No entry marked"
+                } else {
+                    "Marked entries not visible"
+                },
+                cx,
+            );
+            return;
+        }
+        match kind {
+            BulkKind::Todo => {
+                let file = hits[0].entry_ref.file.clone();
+                let seqs = self.service.file_todo_sequences(&file).unwrap_or_default();
+                let mut cands = vec![Candidate::new(
+                    "(none)",
+                    "no keyword",
+                    Payload::AgendaTodo(None),
+                )];
+                for seq in &seqs {
+                    for kw in seq.all_keywords() {
+                        cands.push(Candidate::new(
+                            kw.clone(),
+                            "bulk TODO",
+                            Payload::AgendaTodo(Some(kw)),
+                        ));
+                    }
+                }
+                self.agenda_prompt_list(
+                    "Bulk TODO state: ",
+                    PendingAgendaPrompt::BulkTodo,
+                    cands,
+                    window,
+                    cx,
+                );
+            }
+            BulkKind::Archive => {
+                self.agenda_bulk_archive(&hits, cx);
+                self.agenda.marks.clear();
+            }
+            BulkKind::Refile => {
+                self.agenda_prompt_text(
+                    "Refile to file: ",
+                    PendingAgendaPrompt::BulkRefile { hits },
+                    window,
+                    cx,
+                );
+            }
+            BulkKind::Schedule => {
+                self.agenda_prompt_text(
+                    "Schedule all on (YYYY-MM-DD / today / +1w): ",
+                    PendingAgendaPrompt::BulkSchedule { deadline: false },
+                    window,
+                    cx,
+                );
+            }
+            BulkKind::Deadline => {
+                self.agenda_prompt_text(
+                    "Deadline all on (YYYY-MM-DD / today / +1w): ",
+                    PendingAgendaPrompt::BulkSchedule { deadline: true },
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn exec_org_id_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agenda.focused && self.agenda.open {
+            if let Some(h) = self.agenda_selected_hit() {
+                if h.entry_ref.id.is_some() {
+                    self.set_status("Entry already has an ID", cx);
+                    return;
+                }
+                let id = OrgService::new_uuid();
+                self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                    svc.op_set_property(path, s, "ID", Some(&id))
+                });
+                return;
+            }
+        }
+        let ed = self.focused_editor();
+        let path = match ed.read(cx).buffer.path.clone() {
+            Some(p) => p,
+            None => {
+                self.set_status("No file for this buffer", cx);
+                return;
+            }
+        };
+        let text = ed.read(cx).buffer.text.clone();
+        let caret = ed.read(cx).buffer.cursor();
+        let entries =
+            orgpaper_core::model::parse_entries(&text, &path, &self.service.core_config());
+        let Some(entry) = entries.iter().rfind(|e| e.start <= caret) else {
+            self.set_status("No entry at point", cx);
+            return;
+        };
+        if entry.id.is_some() {
+            self.set_status("Entry already has an ID", cx);
+            return;
+        }
+        let start = entry.start;
+        let id = OrgService::new_uuid();
+        match orgpaper_core::ops::set_property(
+            &text,
+            &self.service.core_config(),
+            start,
+            "ID",
+            Some(&id),
+        ) {
+            Ok(edited) => {
+                ed.update(cx, |e, ecx| {
+                    e.buffer.apply_edited(&edited, crate::buffer::Group::New);
+                    ecx.notify();
+                });
+            }
+            Err(e) => self.set_status(e.to_string(), cx),
+        }
+    }
+
+    fn close_agenda_menu(&mut self) {
+        self.agenda_menu = None;
+        self.agenda_menu_submenu = None;
+    }
+
+    /// Build the agenda row menu for `hit`. Unavailable items are
+    /// omitted entirely (the menu stays short) — Clock in/out are
+    /// shown only when the hit's clock state allows them.
+    fn build_agenda_menu_items(&self, hit: &AgendaHit) -> Vec<AgendaMenuItem> {
+        let act = |label: &str, action: AgendaMenuAction| AgendaMenuItem::Action {
+            label: label.to_string(),
+            action,
+        };
+        let mut items = vec![
+            act("Open", AgendaMenuAction::Open),
+            act("Open and keep the panel", AgendaMenuAction::OpenKeepPanel),
+        ];
+        // TODO submenu from the entry's own file sequences.
+        let seqs = self
+            .service
+            .file_todo_sequences(&hit.entry_ref.file)
+            .unwrap_or_default();
+        let mut todo_items: Vec<(String, AgendaMenuAction)> =
+            vec![("(none)".to_string(), AgendaMenuAction::SetTodo(None))];
+        for seq in &seqs {
+            for kw in seq.all_keywords() {
+                let _ = kw;
+            }
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        for seq in &seqs {
+            for kw in seq.all_keywords() {
+                if seen.insert(kw.to_ascii_lowercase()) {
+                    todo_items.push((kw.clone(), AgendaMenuAction::SetTodo(Some(kw))));
+                }
+            }
+        }
+        if todo_items.len() > 1 {
+            items.push(AgendaMenuItem::Submenu {
+                label: "TODO state".to_string(),
+                items: todo_items,
+            });
+        }
+        items.push(act("Schedule…", AgendaMenuAction::Schedule));
+        items.push(act("Deadline…", AgendaMenuAction::Deadline));
+        let running = self
+            .service
+            .entry_has_running_clock(&hit.entry_ref.file, hit.entry_ref.start);
+        if running {
+            items.push(act("Clock out", AgendaMenuAction::ClockOut));
+        } else {
+            items.push(act("Clock in", AgendaMenuAction::ClockIn));
+        }
+        items.push(act("Copy as link", AgendaMenuAction::CopyLink));
+        if !hit.tags.is_empty() {
+            let tag_items: Vec<(String, AgendaMenuAction)> = hit
+                .tags
+                .iter()
+                .map(|t| (format!(":{t}:"), AgendaMenuAction::FilterByTag(t.clone())))
+                .collect();
+            items.push(AgendaMenuItem::Submenu {
+                label: "Filter by this tag".to_string(),
+                items: tag_items,
+            });
+        }
+        items.push(act("Refile…", AgendaMenuAction::Refile));
+        items.push(act("Archive", AgendaMenuAction::Archive));
+        items.push(act("Kill…", AgendaMenuAction::Kill));
+        items.push(AgendaMenuItem::Separator);
+        items.push(act("Close the panel", AgendaMenuAction::ClosePanel));
+        items
+    }
+
+    fn open_agenda_context_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        hit: AgendaHit,
+        cx: &mut Context<Self>,
+    ) {
+        // Never over the minibuffer (one overlay at a time).
+        if self.minibuffer.read(cx).is_open() {
+            return;
+        }
+        self.context_popup_custom = false;
+        self.agenda_menu_submenu = None;
+        self.agenda_menu = Some((pos, Vec::new(), hit.clone()));
+        // Try the native popup window first (same component family
+        // as editor/files menus); the in-window fallback renders
+        // `agenda_menu` when the popup cannot open.
+        if self.service.native_menu_supported() {
+            let items = self.build_agenda_menu_items(&hit);
+            let mut actions: Vec<NativeAction> = Vec::new();
+            let entries = Self::agenda_items_to_native(&items, &mut actions);
+            if self.spawn_native_menu(entries, actions, cx) {
+                self.agenda_menu = None;
+                cx.notify();
+                return;
+            }
+        }
+        let items = self.build_agenda_menu_items(&hit);
+        self.agenda_menu = Some((pos, items.clone(), hit.clone()));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(1600.0), px(1200.0)),
+        };
+        self.try_open_context_popup(PopupModel::Agenda(items, hit), pos, bounds, cx);
+        cx.notify();
+    }
+
+    fn agenda_items_to_native(
+        items: &[AgendaMenuItem],
+        actions: &mut Vec<NativeAction>,
+    ) -> Vec<orgpaper_platform::NativeMenuEntry> {
+        use orgpaper_platform::NativeMenuEntry;
+        let mut out = Vec::new();
+        for item in items {
+            match item {
+                AgendaMenuItem::Separator => out.push(NativeMenuEntry::separator()),
+                AgendaMenuItem::Action { label, action } => {
+                    let tag = actions.len() as i32;
+                    actions.push(NativeAction::Agenda(action.clone()));
+                    out.push(NativeMenuEntry::new(label.clone(), tag));
+                }
+                AgendaMenuItem::Submenu { label, items: sub } => {
+                    let mut children = Vec::new();
+                    for (l, a) in sub {
+                        let tag = actions.len() as i32;
+                        actions.push(NativeAction::Agenda(a.clone()));
+                        children.push(NativeMenuEntry::new(l.clone(), tag));
+                    }
+                    let mut e = NativeMenuEntry::new(label.clone(), -1);
+                    e.submenu = Some(children);
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+
+    fn exec_agenda_menu_action(
+        &mut self,
+        action: AgendaMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_agenda_menu();
+        match action {
+            AgendaMenuAction::Open => self.exec_agenda_command(AgendaCommand::SwitchTo, window, cx),
+            AgendaMenuAction::OpenKeepPanel => {
+                self.exec_agenda_command(AgendaCommand::Goto, window, cx)
+            }
+            AgendaMenuAction::SetTodo(state) => {
+                if let Some(h) = self.agenda_selected_hit() {
+                    self.agenda_after_todo_choice(&h, state, window, cx);
+                }
+            }
+            AgendaMenuAction::Schedule => {
+                self.exec_agenda_command(AgendaCommand::Schedule, window, cx)
+            }
+            AgendaMenuAction::Deadline => {
+                self.exec_agenda_command(AgendaCommand::DeadlineCmd, window, cx)
+            }
+            AgendaMenuAction::ClockIn => {
+                self.exec_agenda_command(AgendaCommand::ClockIn, window, cx)
+            }
+            AgendaMenuAction::ClockOut => {
+                self.exec_agenda_command(AgendaCommand::ClockOut, window, cx)
+            }
+            AgendaMenuAction::CopyLink => {
+                if let Some(h) = self.agenda_selected_hit() {
+                    let link = if let Some(id) = &h.entry_ref.id {
+                        format!("[[id:{id}][{}]]", h.title)
+                    } else {
+                        format!(
+                            "[[file:{}::*{}][{}]]",
+                            h.entry_ref.file.display(),
+                            h.entry_ref.title_hash,
+                            h.title
+                        )
+                    };
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                    self.set_status("Link copied", cx);
+                }
+            }
+            AgendaMenuAction::FilterByTag(tag) => {
+                self.agenda_apply_filter(&format!("+{tag}"), cx);
+            }
+            AgendaMenuAction::Refile => self.exec_agenda_command(AgendaCommand::Refile, window, cx),
+            AgendaMenuAction::Archive => {
+                self.exec_agenda_command(AgendaCommand::ArchiveCmd, window, cx)
+            }
+            AgendaMenuAction::Kill => self.exec_agenda_command(AgendaCommand::Kill, window, cx),
+            AgendaMenuAction::ClosePanel => {
+                self.exec_agenda_command(AgendaCommand::Quit, window, cx)
+            }
+        }
+        cx.notify();
+    }
+
+    /// Map a keystroke in the focused panel to an agenda command.
+    /// Pure with respect to `ks` + `self.agenda.pending` (the unit
+    /// test covers the table); both profiles use the same map.
+    fn agenda_key_command(&self, ks: &gpui::Keystroke) -> Option<AgendaCommand> {
+        Self::agenda_key_command_for(
+            self.agenda.pending,
+            self.agenda.digit_arg,
+            self.prefix_arg.is_some(),
+            ks,
+        )
+    }
+
+    /// Pure panel key table (see `WorkspaceView::agenda_key_command`);
+    /// factored out so the mapping is unit-testable without a view
+    /// instance (called as `WorkspaceView::agenda_key_command_for`).
+    fn agenda_key_command_for(
+        pending: Option<AgendaPending>,
+        digit_arg: Option<i64>,
+        prefix_active: bool,
+        ks: &gpui::Keystroke,
+    ) -> Option<AgendaCommand> {
+        let m = &ks.modifiers;
+        let key = ks.key.as_str();
+        // C-u universal argument; digits accumulate after it (and
+        // after a previous digit). Plain digits start an argument
+        // only in the panel (Emacs digit-argument).
+        if m.control && !m.alt && !m.platform && key == "u" {
+            return Some(AgendaCommand::UniversalArg);
+        }
+        if prefix_active && !m.control && !m.alt && !m.platform {
+            if key.len() == 1 && key.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(d) = key.parse::<i64>() {
+                    return Some(AgendaCommand::Digit(d));
+                }
+            }
+        }
+        if !m.control
+            && !m.alt
+            && !m.platform
+            && !m.shift
+            && key.len() == 1
+            && key.chars().all(|c| c.is_ascii_digit())
+            && digit_arg.is_some()
+        {
+            if let Ok(d) = key.parse::<i64>() {
+                return Some(AgendaCommand::Digit(d));
+            }
+        }
+        // C-_ undo (in the panel; falls through otherwise so the
+        // editor's own undo keeps working outside).
+        if m.control && !m.alt && !m.platform && key == "_" {
+            return Some(AgendaCommand::Undo);
+        }
+        // Pending prefixes first.
+        match pending {
+            Some(AgendaPending::ViewDispatch) => {
+                if m.control || m.alt || m.platform {
+                    return None;
+                }
+                return match key {
+                    "d" => Some(AgendaCommand::DayView),
+                    "w" => Some(AgendaCommand::WeekView),
+                    "t" => Some(AgendaCommand::FortnightView),
+                    "m" => Some(AgendaCommand::MonthView),
+                    "y" => Some(AgendaCommand::YearView),
+                    " " => Some(AgendaCommand::ResetView),
+                    "q" | "escape" => Some(AgendaCommand::CancelPending),
+                    _ => Some(AgendaCommand::CancelPending),
+                };
+            }
+            Some(AgendaPending::BulkAction) => {
+                if m.control || m.alt || m.platform {
+                    return None;
+                }
+                return match key {
+                    "t" => Some(AgendaCommand::BulkDo(BulkKind::Todo)),
+                    "$" => Some(AgendaCommand::BulkDo(BulkKind::Archive)),
+                    "r" => Some(AgendaCommand::BulkDo(BulkKind::Refile)),
+                    "s" => Some(AgendaCommand::BulkDo(BulkKind::Schedule)),
+                    "d" => Some(AgendaCommand::BulkDo(BulkKind::Deadline)),
+                    "q" | "escape" => Some(AgendaCommand::CancelPending),
+                    _ => Some(AgendaCommand::CancelPending),
+                };
+            }
+            None => {}
+        }
+
+        let plain = !m.control && !m.alt && !m.platform;
+        // C-c sequences belong to the global keymap / contextual
+        // handling below; C-w is agenda refile when focused.
+        if m.control && !m.alt && !m.platform {
+            return match key {
+                "n" => Some(AgendaCommand::Motion(1)),
+                "p" => Some(AgendaCommand::Motion(-1)),
+                "w" => Some(AgendaCommand::Refile),
+                "k" => Some(AgendaCommand::Kill),
+                "s" => Some(AgendaCommand::Schedule),
+                "d" => Some(AgendaCommand::DeadlineCmd),
+                "x" => Some(AgendaCommand::ClockIn),
+                "h" | "e" => None,
+                _ => None,
+            };
+        }
+        if !plain {
+            return match (key, m.shift) {
+                ("left", true) => Some(AgendaCommand::DateShift(-1)),
+                ("right", true) => Some(AgendaCommand::DateShift(1)),
+                ("up", true) => Some(AgendaCommand::PriorityUp),
+                ("down", true) => Some(AgendaCommand::PriorityDown),
+                _ => None,
+            };
+        }
+        if m.shift && key.len() == 1 {
+            // Shifted letters/symbols are commands too (I/O, SPC…).
+            return Some(match key {
+                "I" => AgendaCommand::ClockIn,
+                "O" => AgendaCommand::ClockOut,
+                "X" => AgendaCommand::ClockCancel,
+                "L" => AgendaCommand::Recenter,
+                "F" => AgendaCommand::FollowToggle,
+                "A" => AgendaCommand::AppendView,
+                "B" => AgendaCommand::BulkActionPending,
+                "U" => AgendaCommand::BulkUnmarkAll,
+                "T" => AgendaCommand::SetTags,
+                "+" => AgendaCommand::PriorityUp,
+                "-" => AgendaCommand::PriorityDown,
+                "*" => AgendaCommand::BulkMarkAll,
+                "%" => AgendaCommand::BulkMarkRegexp,
+                "$" => AgendaCommand::BulkDo(BulkKind::Archive),
+                "|" => AgendaCommand::FilterRemoveAll,
+                " " => AgendaCommand::ShowEntry,
+                _ => AgendaCommand::CancelPending,
+            });
+        }
+        match key {
+            "enter" => Some(AgendaCommand::SwitchTo),
+            "tab" => Some(AgendaCommand::Goto),
+            "escape" => Some(AgendaCommand::CancelPending),
+            "down" | "right" => Some(AgendaCommand::Motion(1)),
+            "up" | "left" => Some(AgendaCommand::Motion(-1)),
+            "n" => Some(AgendaCommand::Motion(1)),
+            "p" => Some(AgendaCommand::Motion(-1)),
+            "q" | "x" => Some(AgendaCommand::Quit),
+            " " => Some(AgendaCommand::ShowEntry),
+            "r" | "g" => Some(AgendaCommand::Redo),
+            "t" => Some(AgendaCommand::Todo),
+            "o" => Some(AgendaCommand::DeleteOtherWindows),
+            "a" => Some(AgendaCommand::ArchiveCmd),
+            "e" => Some(AgendaCommand::SetEffort),
+            "z" => Some(AgendaCommand::AddNote),
+            "s" => Some(AgendaCommand::SaveAll),
+            "j" => Some(AgendaCommand::GotoDate),
+            "." => Some(AgendaCommand::GotoToday),
+            "f" => Some(AgendaCommand::Later),
+            "b" => Some(AgendaCommand::Earlier),
+            "v" => Some(AgendaCommand::ViewDispatch),
+            "d" => Some(AgendaCommand::DayView),
+            "w" => Some(AgendaCommand::WeekView),
+            "y" => Some(AgendaCommand::YearView),
+            "m" => Some(AgendaCommand::BulkMark),
+            "u" => Some(AgendaCommand::BulkUnmark),
+            "B" => Some(AgendaCommand::BulkActionPending),
+            ">" => Some(AgendaCommand::DatePrompt),
+            "," => Some(AgendaCommand::SetPriority),
+            ":" => Some(AgendaCommand::SetTags),
+            "/" => Some(AgendaCommand::Filter),
+            "\\" => Some(AgendaCommand::FilterByTag),
+            "=" => Some(AgendaCommand::FilterByRegexp),
+            "_" => Some(AgendaCommand::FilterByEffort),
+            "<" => Some(AgendaCommand::FilterByCategory),
+            "^" => Some(AgendaCommand::FilterByTopHeadline),
+            "|" => Some(AgendaCommand::FilterRemoveAll),
+            "+" => Some(AgendaCommand::PriorityUp),
+            "-" => Some(AgendaCommand::PriorityDown),
+            "*" => Some(AgendaCommand::BulkMarkAll),
+            "%" => Some(AgendaCommand::BulkMarkRegexp),
+            "$" => Some(AgendaCommand::BulkDo(BulkKind::Archive)),
+            _ => {
+                if key.len() == 1 && key.chars().all(|c| c.is_ascii_digit()) {
+                    key.parse::<i64>().ok().map(AgendaCommand::Digit)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn handle_agenda_prompt_accept(
+        &mut self,
+        pending: PendingAgendaPrompt,
+        input: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = input.trim();
+        match pending {
+            PendingAgendaPrompt::GotoDate => match parse_date_input(text, self.service.today()) {
+                DateInput::Date(d) => {
+                    self.agenda.origin = self.service.today();
+                    self.agenda.date = d;
+                    self.agenda.shifted = d != self.agenda.origin;
+                    self.agenda.ensure_frames = 2;
+                    self.refresh_agenda_hits();
+                }
+                DateInput::Clear => {}
+                DateInput::Invalid => self.set_status(
+                    format!("Cannot parse date {text:?} (use YYYY-MM-DD, today, +1w)"),
+                    cx,
+                ),
+            },
+            PendingAgendaPrompt::FilterText => {
+                let f = if let Some(prev) = &self.agenda.filter_raw {
+                    if let Some(rest) = text.strip_prefix('+') {
+                        if !rest.starts_with('+') {
+                            format!("{prev}{text}")
+                        } else {
+                            text.to_string()
+                        }
+                    } else {
+                        text.to_string()
+                    }
+                } else {
+                    text.to_string()
+                };
+                self.agenda_apply_filter(&f, cx);
+            }
+            PendingAgendaPrompt::FilterRegexp => {
+                let expr = format!("/{text}/");
+                self.agenda_apply_filter(&expr, cx);
+            }
+            PendingAgendaPrompt::FilterEffort => {
+                let expr = format!("Effort{text}");
+                self.agenda_apply_filter(&expr, cx);
+            }
+            PendingAgendaPrompt::TagsExpr { todo_only } => {
+                if text.is_empty() {
+                    self.set_status("Empty match", cx);
+                } else {
+                    self.agenda_set_spec(
+                        AgendaSpecKey::Tags {
+                            raw: text.to_string(),
+                            todo_only,
+                        },
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            PendingAgendaPrompt::SearchWords { todo_only } => {
+                let (body_only, words) = match text.strip_prefix("b:") {
+                    Some(w) => (true, w.trim()),
+                    None => (false, text),
+                };
+                if words.is_empty() {
+                    self.set_status("Empty search", cx);
+                } else if body_only {
+                    let hits = self.service.search_body(words);
+                    let today = self.service.today();
+                    self.agenda.spec_key = AgendaSpecKey::Search {
+                        raw: words.to_string(),
+                        todo_only,
+                    };
+                    let mut section_hits: Vec<AgendaHit> = Vec::new();
+                    for h in hits {
+                        let e = &h.entry;
+                        if todo_only && e.todo.is_none() {
+                            continue;
+                        }
+                        if e.is_done {
+                            continue;
+                        }
+                        section_hits.push(AgendaHit {
+                            entry_ref: orgpaper_core::model::EntryRef::from_entry(e),
+                            title: e.title.clone(),
+                            todo: e.todo.clone(),
+                            is_done: e.is_done,
+                            priority_cookie: e.priority.map(|p| p.cookie()),
+                            kind: AgendaKind::Search,
+                            date: today,
+                            category: e
+                                .file
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "General".to_string()),
+                            tags: e.tags_all.clone(),
+                            time_label: None,
+                            label: String::new(),
+                            effort: e.effective_effort().map(|s| s.to_string()),
+                            top_headline: String::new(),
+                        });
+                    }
+                    self.agenda.sections = vec![AgendaSection {
+                        title: Some(format!("Search: {words}")),
+                        hits: section_hits,
+                        grouped_by_day: false,
+                        span: None,
+                    }];
+                    self.agenda.selected = 0;
+                    self.agenda.ensure_frames = 2;
+                    self.agenda.open = true;
+                    self.agenda.focused = true;
+                } else {
+                    self.agenda_set_spec(
+                        AgendaSpecKey::Search {
+                            raw: words.to_string(),
+                            todo_only,
+                        },
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            PendingAgendaPrompt::StuckExpr => {
+                let raw = if text.is_empty() {
+                    self.service.core_config().stuck_match.clone()
+                } else {
+                    text.to_string()
+                };
+                self.agenda_set_spec(AgendaSpecKey::Stuck { raw }, false, window, cx);
+            }
+            PendingAgendaPrompt::TodoNote { hit, state } => {
+                let note = if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                };
+                let now = self.service.now();
+                let st = state.clone();
+                self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                    svc.op_set_todo_with_note(path, s, st.as_deref(), note.as_deref(), now)
+                });
+            }
+            PendingAgendaPrompt::Planning { slot, hit } => {
+                match parse_date_input(text, self.service.today()) {
+                    DateInput::Date(d) => {
+                        let _ = d;
+                        self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                            svc.op_set_planning_date(path, s, slot, Some(d))
+                        });
+                    }
+                    DateInput::Clear => {
+                        self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                            svc.op_set_planning_date(path, s, slot, None)
+                        });
+                    }
+                    DateInput::Invalid => self.set_status(
+                        format!(
+                            "Cannot parse date {text:?} (use YYYY-MM-DD, today, +1w, or empty)"
+                        ),
+                        cx,
+                    ),
+                }
+            }
+            PendingAgendaPrompt::DatePrompt { hit } => {
+                let slot = match hit.kind {
+                    AgendaKind::Deadline => orgpaper_service::PlanningSlot::Deadline,
+                    _ => orgpaper_service::PlanningSlot::Scheduled,
+                };
+                match parse_date_input(text, self.service.today()) {
+                    DateInput::Date(d) => {
+                        self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                            svc.op_set_planning_date(path, s, slot, Some(d))
+                        });
+                    }
+                    DateInput::Clear => {
+                        self.set_status("Timestamp kept (empty answer)", cx);
+                    }
+                    DateInput::Invalid => self.set_status(
+                        format!("Cannot parse date {text:?} (use YYYY-MM-DD, today, +1w)"),
+                        cx,
+                    ),
+                }
+            }
+            PendingAgendaPrompt::Priority { hit } => {
+                let value = if text.is_empty() {
+                    None
+                } else {
+                    match Priority::parse(text) {
+                        Some(p) => Some(p),
+                        None => {
+                            self.set_status(format!("Cannot parse priority {text:?}"), cx);
+                            return;
+                        }
+                    }
+                };
+                self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                    svc.op_set_priority(path, s, value)
+                });
+            }
+            PendingAgendaPrompt::Tags { hit } => {
+                let tags: Vec<String> = text
+                    .split_whitespace()
+                    .map(|t| t.trim_matches(':').to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                    svc.op_set_tags(path, s, &tags)
+                });
+            }
+            PendingAgendaPrompt::Effort { hit } => {
+                let value = if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                };
+                self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                    svc.op_set_property(path, s, "Effort", value.as_deref())
+                });
+            }
+            PendingAgendaPrompt::AddNote { hit } => {
+                if text.is_empty() {
+                    self.set_status("Empty note, nothing written", cx);
+                } else {
+                    let now = self.service.now();
+                    let note = text.to_string();
+                    self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                        svc.op_add_note(path, s, &note, now)
+                    });
+                }
+            }
+            PendingAgendaPrompt::BulkTodo => {
+                // The state choice arrived via the payload branch;
+                // a bare text answer names the keyword directly.
+                let state = if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                };
+                let hits = self.agenda_bulk_hits();
+                self.agenda_bulk_todo(&hits, state, cx);
+                self.agenda.marks.clear();
+            }
+            PendingAgendaPrompt::BulkSchedule { deadline } => {
+                let hits = self.agenda_bulk_hits();
+                match parse_date_input(text, self.service.today()) {
+                    DateInput::Date(d) => {
+                        let slot = if deadline {
+                            orgpaper_service::PlanningSlot::Deadline
+                        } else {
+                            orgpaper_service::PlanningSlot::Scheduled
+                        };
+                        let now = self.service.now();
+                        let _ = now;
+                        for h in &hits {
+                            let _ = self.service.op_set_planning_date(
+                                &h.entry_ref.file,
+                                h.entry_ref.start,
+                                slot,
+                                Some(d),
+                            );
+                            self.reload_buffers_of(&h.entry_ref.file.clone(), cx);
+                        }
+                        self.agenda.marks.clear();
+                        self.refresh_agenda_hits();
+                    }
+                    _ => self.set_status(format!("Cannot parse date {text:?}"), cx),
+                }
+            }
+            PendingAgendaPrompt::BulkRefile { hits } => {
+                let dest = PathBuf::from(text);
+                let now = self.service.now();
+                for h in &hits {
+                    if let Err(e) = self.service.refile_entry(
+                        &h.entry_ref.file,
+                        h.entry_ref.start,
+                        &dest,
+                        None,
+                        now,
+                    ) {
+                        self.set_status(e, cx);
+                        break;
+                    }
+                }
+                for f in hits
+                    .iter()
+                    .map(|h| h.entry_ref.file.clone())
+                    .collect::<HashSet<_>>()
+                {
+                    self.reload_buffers_of(&f, cx);
+                }
+                let dest_abs = canon_or(dest.clone());
+                self.reload_buffers_of(&dest_abs, cx);
+                self.agenda.marks.clear();
+                self.refresh_agenda_hits();
+                cx.notify();
+            }
+            PendingAgendaPrompt::BulkRegexpMark => {
+                let re = orgpaper_core::regexp::EmacsRegexp::new(text);
+                for h in self.agenda.flat_hits() {
+                    if re.is_match(&h.title) || h.tags.iter().any(|t| re.is_match(t)) {
+                        self.agenda.marks.insert(AgendaMark::from(&h));
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
     fn handle_minibuffer_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.minibuffer.read(cx).state.mode;
         let input = self.minibuffer.read(cx).state.input.clone();
@@ -5566,6 +8861,97 @@ impl WorkspaceView {
                 _ => self.set_status("Spell languages set for this buffer", cx),
             }
             return;
+        }
+        // Text prompts for agenda actions resolve here. List
+        // pickers (TODO state, bulk TODO) also set a pending prompt
+        // but resolve through their payloads in the Palette branch.
+        if self.pending_agenda_prompt.is_some() && mode != MiniMode::Palette {
+            let pending = self.pending_agenda_prompt.take();
+            self.close_minibuffer(window, cx);
+            self.handle_agenda_prompt_accept(pending.expect("checked"), &input, window, cx);
+            return;
+        }
+        if mode == MiniMode::Palette {
+            // Typed free-text fallbacks for list pickers.
+            if self.minibuffer.read(cx).state.accept().is_none() {
+                if self.pending_refile.is_some() {
+                    let dest = self
+                        .pending_refile
+                        .as_ref()
+                        .map(|(_, _, d)| d.clone())
+                        .unwrap_or_default();
+                    self.close_minibuffer(window, cx);
+                    let h = input.trim();
+                    let heading = if h.is_empty() {
+                        None
+                    } else {
+                        Some(h.to_string())
+                    };
+                    self.do_refile_finish(dest, heading, cx);
+                    return;
+                }
+                if self.pending_agenda_prompt.is_some() {
+                    let pending = self.pending_agenda_prompt.take();
+                    self.close_minibuffer(window, cx);
+                    self.handle_agenda_prompt_accept(pending.expect("checked"), &input, window, cx);
+                    return;
+                }
+            }
+            if let Some(payload) = self.minibuffer.read(cx).state.accept() {
+                match payload {
+                    Payload::AgendaDispatchKey(key) => {
+                        self.pending_agenda_append = false;
+                        self.close_minibuffer(window, cx);
+                        self.open_agenda_view_key(&key, false, window, cx);
+                        return;
+                    }
+                    Payload::AgendaTodo(state) => {
+                        self.close_minibuffer(window, cx);
+                        match self.pending_agenda_prompt.take() {
+                            Some(PendingAgendaPrompt::TodoNote { hit, .. }) => {
+                                self.agenda_after_todo_choice(&hit, state, window, cx);
+                            }
+                            Some(PendingAgendaPrompt::BulkTodo) => {
+                                let hits = self.agenda_bulk_hits();
+                                self.agenda_bulk_todo(&hits, state, cx);
+                                self.agenda.marks.clear();
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    Payload::AgendaTodoKeyword(kw) => {
+                        let append = self.pending_agenda_append;
+                        self.pending_agenda_append = false;
+                        self.close_minibuffer(window, cx);
+                        self.agenda_set_spec(
+                            AgendaSpecKey::TodoSelect { keyword: kw },
+                            append,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    Payload::AgendaFilterTag(tag) => {
+                        self.close_minibuffer(window, cx);
+                        self.agenda_apply_filter(&format!("+{tag}"), cx);
+                        return;
+                    }
+                    Payload::RefileHeading(heading) => {
+                        self.close_minibuffer(window, cx);
+                        if let Some((_, _, dest)) = self.pending_refile.clone() {
+                            let h = if heading.is_empty() {
+                                None
+                            } else {
+                                Some(heading)
+                            };
+                            self.do_refile_finish(dest, h, cx);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
         if mode == MiniMode::TextPrompt {
             // Take pending-create before close clears it.
@@ -5765,13 +9151,7 @@ impl WorkspaceView {
                 } else if self.pending_refile.is_some() {
                     let (src, start, _) = self.pending_refile.take().unwrap();
                     self.pending_refile = Some((src, start, resolved.clone()));
-                    self.open_minibuffer(
-                        MiniMode::TextPrompt,
-                        "Refile under heading (empty = end of file): ",
-                        Vec::new(),
-                        window,
-                        cx,
-                    );
+                    self.open_refile_heading_picker(&resolved, window, cx);
                 } else {
                     self.open_file_replace(&resolved, None, cx);
                     self.focus_editor_view(window, cx);
@@ -5814,15 +9194,7 @@ impl WorkspaceView {
                 } else if self.pending_refile.is_some() {
                     if let Some((src, start, _)) = self.pending_refile.take() {
                         self.pending_refile = Some((src, start, path.clone()));
-                        self.minibuffer.update(cx, |mb, mcx| {
-                            mb.open(
-                                MiniMode::TextPrompt,
-                                "Refile under heading (empty = end of file): ",
-                                Vec::new(),
-                                window,
-                                mcx,
-                            );
-                        });
+                        self.open_refile_heading_picker(&path, window, cx);
                     }
                 } else if crate::workspace::is_org_path(&path) || mode == MiniMode::FindFile {
                     self.open_file_replace(&path, None, cx);
@@ -5859,6 +9231,16 @@ impl WorkspaceView {
                 self.focus_editor_view(window, cx);
             }
             Some(Payload::TextInput) => {
+                self.close_minibuffer(window, cx);
+            }
+            Some(
+                Payload::AgendaDispatchKey(_)
+                | Payload::AgendaTodo(_)
+                | Payload::AgendaTodoKeyword(_)
+                | Payload::AgendaFilterTag(_)
+                | Payload::RefileHeading(_),
+            ) => {
+                // Handled in the Palette branch above; stale here.
                 self.close_minibuffer(window, cx);
             }
             Some(
@@ -6928,6 +10310,7 @@ impl WorkspaceView {
                     ent.update(cx, |ws, cx| match &act {
                         NativeAction::Editor(a) => ws.exec_editor_menu_action(a.clone(), win, cx),
                         NativeAction::Files(a, p) => ws.exec_files_menu_action(a, p, win, cx),
+                        NativeAction::Agenda(a) => ws.exec_agenda_menu_action(a.clone(), win, cx),
                     });
                 }
             });
@@ -7084,6 +10467,12 @@ impl WorkspaceView {
                     self.context_menu = Some((path, pos));
                 }
             }
+            PopupModel::Agenda(items, hit) => {
+                if let Some((pos, _, cur)) = &self.agenda_menu {
+                    let _ = cur;
+                    self.agenda_menu = Some((*pos, items, hit));
+                }
+            }
         }
     }
 
@@ -7132,6 +10521,9 @@ impl WorkspaceView {
                 let items =
                     self.build_files_menu_items(path, self.titlebar_shift, self.files_menu_origin);
                 PopupModel::Files(items, path.clone())
+            }
+            PopupModel::Agenda(_, hit) => {
+                PopupModel::Agenda(self.build_agenda_menu_items(hit), hit.clone())
             }
         };
         ent.update(cx, |v, vcx| v.set_model(model, vcx));
@@ -7832,15 +11224,20 @@ impl WorkspaceView {
         }
     }
 
-    /// Emacs `org-ctrl-c-ctrl-c` (C-c C-c), the branches implemented
-    /// here: on a `#+TBLFM:` line, apply that line. Inside a table
-    /// the branch is deliberately not implemented (see
-    /// orgpaper-core/docs/table.org) and does nothing; elsewhere
-    /// there is nothing useful to do.
+    /// Emacs `org-ctrl-c-ctrl-c` (C-c C-c): on a `#+TBLFM:` line,
+    /// apply that line; inside a table, align and recalculate the
+    /// current row; elsewhere there is nothing useful to do.
     pub fn org_ctrl_c_ctrl_c(&mut self, cx: &mut Context<Self>) {
         match self.caret_table_context(cx) {
             Some(TableContext::FormulaLine { .. }) => self.recalc_line_from_context(cx),
-            Some(_) => {}
+            Some(_) => {
+                // C-u C-c C-c: recalculate the whole table.
+                if self.prefix_arg.take().is_some() {
+                    self.recalc_table_from_context(cx);
+                } else {
+                    self.recalc_row_from_context(cx)
+                }
+            }
             None => {
                 let what = if self.keymap.profile().is_emacs() {
                     "C-c C-c"
@@ -7859,7 +11256,13 @@ impl WorkspaceView {
     pub fn org_ctrl_c_star(&mut self, cx: &mut Context<Self>) {
         match self.caret_table_context(cx) {
             Some(TableContext::FormulaLine { .. }) => self.recalc_line_from_context(cx),
-            Some(_) => self.recalc_row_from_context(cx),
+            Some(_) => {
+                if self.prefix_arg.take().is_some() {
+                    self.recalc_table_from_context(cx);
+                } else {
+                    self.recalc_row_from_context(cx)
+                }
+            }
             None => {
                 let ed = self.focused_editor();
                 ed.update(cx, |e, ecx| e.toggle_heading_at_caret(ecx));
@@ -8647,85 +12050,45 @@ impl WorkspaceView {
             return;
         }
 
-        // Agenda-focused keys (read-only panel): a/t/n tabs, arrows
-        // move the selection, Shift+Left/Right shift the date,
-        // RET opens (hides agenda), TAB opens keeping it, q/Esc close.
-        if self.agenda_focused && self.agenda_open {
+        // Agenda-focused keys (read-only panel, Emacs
+        // `org-agenda-mode-map`): letter commands, digit argument,
+        // C-u, pending prefixes (`v`, `B`). View selection lives in
+        // the dispatcher, not the panel, so `a`/`t`/`n` are commands.
+        // C-c…/M-x still fall through to the global trie below.
+        if self.agenda.focused && self.agenda.open {
+            if let Some(cmd) = self.agenda_key_command(ks) {
+                self.exec_agenda_command(cmd, window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
-            let shift_only = ks.modifiers.shift && plain;
-            let handled = if plain && !ks.modifiers.shift && ks.key.len() == 1 {
-                match ks.key.as_str() {
-                    "a" => Some(AgendaTab::Agenda),
-                    "t" => Some(AgendaTab::Todos),
-                    "n" => Some(AgendaTab::Combined),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(tab) = handled {
-                self.agenda_tab = tab;
-                self.agenda_selected = 0;
-                self.agenda_ensure_frames = 2;
-                self.refresh_agenda_hits();
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            if ks.key == "enter" && plain {
-                self.agenda_open_selected(true, window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if ks.key == "tab" && plain && !ks.modifiers.shift {
-                self.agenda_open_selected(false, window, cx);
+            let falls_through = ks.modifiers.platform
+                || (ks.modifiers.alt && ks.key != "m")
+                || (ks.modifiers.control
+                    && matches!(
+                        ks.key.as_str(),
+                        "c" | "x"
+                            | "s"
+                            | "w"
+                            | "f"
+                            | "g"
+                            | "h"
+                            | "e"
+                            | "d"
+                            | "l"
+                            | "a"
+                            | "_"
+                            | "/"
+                            | "?"
+                            | "t"
+                    ));
+            if !falls_through && plain && ks.key.len() == 1 {
+                // Read-only buffer: swallow plain typing.
                 cx.stop_propagation();
                 return;
             }
-            if plain && !ks.modifiers.shift && (ks.key == "q" || ks.key == "escape") {
-                self.agenda_open = false;
-                self.agenda_focused = false;
-                self.focus_editor_view(window, cx);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            if shift_only && (ks.key == "left" || ks.key == "right") {
-                let delta = if ks.key == "left" { -1 } else { 1 };
-                self.agenda_date = self.agenda_date.add_days(delta);
-                self.agenda_shifted = true;
-                self.agenda_ensure_frames = 2;
-                self.refresh_agenda_hits();
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            let move_delta: Option<i32> = if ks.key == "down" || ks.key == "right" {
-                Some(1)
-            } else if ks.key == "up" || ks.key == "left" {
-                Some(-1)
-            } else if ks.modifiers.control && ks.key == "n" {
-                Some(1)
-            } else if ks.modifiers.control && ks.key == "p" {
-                Some(-1)
-            } else {
-                None
-            };
-            if let Some(delta) = move_delta {
-                if plain || ks.modifiers.control {
-                    let n = self.agenda_selectable_count();
-                    if n > 0 {
-                        let cur = self.agenda_selected as i32;
-                        self.agenda_selected = (cur + delta).clamp(0, n as i32 - 1) as usize;
-                        self.agenda_ensure_frames = 2;
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-            }
-            // Other plain typing is ignored (read-only buffer).
-            if plain && ks.key.len() == 1 {
+            if !falls_through && ks.key.len() == 1 {
                 cx.stop_propagation();
                 return;
             }
@@ -9244,6 +12607,48 @@ impl WorkspaceView {
             }
         }
 
+        // C-u universal argument (Emacs profile): consumed by the
+        // next command (org-todo note forcing, agenda repeats).
+        // Digits accumulate while it is active.
+        if profile.is_emacs()
+            && ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && ks.key == "u"
+            && self.keymap.pending_len() == 0
+        {
+            self.prefix_arg = Some(match self.prefix_arg {
+                Some(PrefixArg::Universal(n)) => PrefixArg::Universal(n * 4),
+                Some(PrefixArg::Numeric(n)) => PrefixArg::Numeric(n * 4),
+                None => PrefixArg::Universal(4),
+            });
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if profile.is_emacs()
+            && self.prefix_arg.is_some()
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && ks.key.len() == 1
+            && ks.key.chars().all(|c| c.is_ascii_digit())
+            && self.keymap.pending_len() == 0
+        {
+            // Digit argument: the editor's own insert is swallowed
+            // (Emacs semantics); the next command consumes it.
+            if let Ok(d) = ks.key.parse::<i64>() {
+                let cur = match self.prefix_arg {
+                    Some(PrefixArg::Numeric(n)) => n,
+                    _ => 0,
+                };
+                self.prefix_arg = Some(PrefixArg::Numeric(cur * 10 + d));
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // When a prefix chord is pending (C-x …, C-c …), the next key
         // must reach the trie even when it carries no modifiers
         // (plain `b`, `1`, …) — normalize() drops those, which made
@@ -9371,7 +12776,7 @@ impl WorkspaceView {
         self.sb_drag = Some((kind, grab));
         self.sb_vis(kind).set_dragging(true);
         if kind == SbKind::Agenda {
-            self.agenda_focused = true;
+            self.agenda.focused = true;
         }
         self.poke_sb(kind, cx);
         cx.notify();
@@ -9521,7 +12926,7 @@ impl WorkspaceView {
                 let total = f32::from(h.height);
                 let y = f32::from(pos.y);
                 // Modeline (30px) + echo area (26px) at the bottom.
-                self.agenda_height = (total - y - 56.0).clamp(140.0, 620.0);
+                self.agenda.height = (total - y - 56.0).clamp(140.0, 620.0);
             }
         }
         cx.notify();
@@ -9534,8 +12939,8 @@ impl WorkspaceView {
                 Some(DragKind::Sidebar) => self.sidebar_open = !self.sidebar_open,
                 Some(DragKind::Inspector) => self.inspector_open = !self.inspector_open,
                 Some(DragKind::Agenda) => {
-                    self.agenda_open = false;
-                    self.agenda_focused = false;
+                    self.agenda.open = false;
+                    self.agenda.focused = false;
                 }
                 _ => {}
             }
@@ -10975,11 +14380,15 @@ impl WorkspaceView {
                             MouseButton::Left,
                             move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                                 this2.update(cx, |ws, cx| {
-                                    ws.agenda_tab = AgendaTab::Todos;
-                                    ws.agenda_tag_filter = Some(tag2.clone());
-                                    ws.agenda_open = true;
-                                    ws.agenda_ensure_frames = 2;
-                                    ws.refresh_agenda_hits();
+                                    ws.agenda_set_spec(
+                                        AgendaSpecKey::Builtin(AgendaTab::Todos),
+                                        false,
+                                        _w,
+                                        cx,
+                                    );
+                                    ws.agenda_apply_filter(&format!("+{tag2}"), cx);
+                                    ws.agenda.open = true;
+                                    ws.agenda.ensure_frames = 2;
                                     cx.notify();
                                 });
                             },
@@ -11404,7 +14813,7 @@ impl WorkspaceView {
             .px(px(space(2.0)))
             .py(px(space(1.5)));
         for tab in [AgendaTab::Agenda, AgendaTab::Todos, AgendaTab::Combined] {
-            let active = self.agenda_tab == tab;
+            let active = matches!(self.agenda.spec_key, AgendaSpecKey::Builtin(t) if t == tab);
             let this2 = this.clone();
             tabs = tabs.child(
                 div()
@@ -11421,27 +14830,66 @@ impl WorkspaceView {
                     .text_color(if active { t.accent_contrast } else { t.ink })
                     .on_mouse_down(
                         MouseButton::Left,
-                        move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                        move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                             this2.update(cx, |ws, cx| {
-                                ws.agenda_tab = tab;
-                                ws.agenda_selected = 0;
-                                ws.agenda_focused = true;
-                                ws.agenda_ensure_frames = 2;
-                                ws.refresh_agenda_hits();
+                                ws.agenda.tab = tab;
+                                ws.agenda.selected = 0;
+                                ws.agenda.focused = true;
+                                ws.agenda.ensure_frames = 2;
+                                ws.agenda_set_spec(AgendaSpecKey::Builtin(tab), false, window, cx);
                                 cx.notify();
                             });
                         },
                     )
-                    .child(tab.label().to_string())
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(if active { t.accent_contrast } else { t.faint })
-                            .child(format!("({})", tab.key())),
-                    ),
+                    .child(tab.label().to_string()),
             );
         }
-        if let Some(tag) = &self.agenda_tag_filter {
+        // Right side: view actions (quiet text buttons, hint text
+        // names the dispatcher rather than a panel key).
+        tabs = tabs.child(div().flex_1());
+        let chip =
+            |label: String,
+             this: Entity<WorkspaceView>,
+             f: fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>)| {
+                let this2 = this.clone();
+                div()
+                    .px(px(space(2.0)))
+                    .py(px(2.0))
+                    .rounded_sm()
+                    .bg(t.chip_bg)
+                    .text_size(px(12.0))
+                    .text_color(t.muted)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.selection))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                            this2.update(cx, |ws, cx| f(ws, window, cx));
+                        },
+                    )
+                    .child(label)
+            };
+        tabs = tabs.child(chip(
+            "Views…".to_string(),
+            this.clone(),
+            |ws, window, cx| ws.open_agenda_dispatcher(false, window, cx),
+        ));
+        if self.agenda.follow {
+            tabs = tabs.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(t.accent)
+                    .child("Follow"),
+            );
+        }
+        if let Some(arg) = self.prefix_arg.as_ref().map(|p| match p {
+            PrefixArg::Universal(n) => format!("C-u ×{n}"),
+            PrefixArg::Numeric(n) => format!("arg {n}"),
+        }) {
+            tabs = tabs.child(div().text_size(px(12.0)).text_color(t.accent).child(arg));
+        }
+        if let Some(raw) = &self.agenda.filter_raw {
+            let raw = raw.clone();
             let this2 = cx.entity();
             tabs = tabs.child(
                 div()
@@ -11455,14 +14903,40 @@ impl WorkspaceView {
                         MouseButton::Left,
                         move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                             this2.update(cx, |ws, cx| {
-                                ws.agenda_tag_filter = None;
-                                ws.agenda_ensure_frames = 2;
+                                ws.agenda.matcher = None;
+                                ws.agenda.filter_raw = None;
+                                ws.agenda.ensure_frames = 2;
                                 ws.refresh_agenda_hits();
                                 cx.notify();
                             });
                         },
                     )
-                    .child(format!(":{tag}: ×")),
+                    .child(format!("Filter {raw} ×")),
+            );
+        }
+        if let Some(cat) = &self.agenda.category_filter {
+            let cat = cat.clone();
+            let this2 = cx.entity();
+            tabs = tabs.child(
+                div()
+                    .px(px(space(2.0)))
+                    .py(px(2.0))
+                    .rounded_sm()
+                    .bg(t.selection)
+                    .text_size(px(13.0))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                            this2.update(cx, |ws, cx| {
+                                ws.agenda.category_filter = None;
+                                ws.agenda.ensure_frames = 2;
+                                ws.refresh_agenda_hits();
+                                cx.notify();
+                            });
+                        },
+                    )
+                    .child(format!("Category {cat} ×")),
             );
         }
 
@@ -11483,6 +14957,8 @@ impl WorkspaceView {
             .px(px(space(2.0)))
             .pb(px(space(3.0)));
         let mut sel_idx = 0usize;
+        let mut child_ix = 0usize;
+        let mut scroll_target: Option<usize> = None;
         let today = self.service.today();
 
         // One entry row (columns: category | time | label | todo |
@@ -11490,9 +14966,15 @@ impl WorkspaceView {
         macro_rules! entry_row {
             ($hit:expr) => {{
                 let hit: &AgendaHit = $hit;
-                let selected = sel_idx == self.agenda_selected;
+                let selected = sel_idx == self.agenda.selected;
                 let this2 = this.clone();
                 let row_idx = sel_idx;
+                if selected && scroll_target.is_none() {
+                    scroll_target = Some(child_ix);
+                }
+                child_ix += 1;
+                let marked = self.agenda.marks.contains(&AgendaMark::from(hit));
+                let hit_c = hit.clone();
                 sel_idx += 1;
                 let label_color = match hit.kind {
                     AgendaKind::Deadline => t.error,
@@ -11509,18 +14991,35 @@ impl WorkspaceView {
                     .rounded_sm()
                     .cursor_pointer()
                     .bg(if selected { t.selection } else { t.bg })
+                    .child(div().w(px(10.0)).flex_none().text_size(px(12.0)).text_color(t.accent).child(if marked { ">" } else { "" }))
                     .on_mouse_down(
                         MouseButton::Left,
                         move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                             this2.update(cx, |ws, cx| {
-                                ws.agenda_focused = true;
-                                ws.agenda_selected = row_idx;
+                                ws.agenda.focused = true;
+                                ws.agenda.selected = row_idx;
                                 if ev.click_count >= 2 {
                                     ws.agenda_open_selected(true, window, cx);
                                 } else {
                                     cx.notify();
                                 }
                             });
+                        },
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        {
+                            let this3 = this.clone();
+                            move |ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
+                            let hit_c2 = hit_c.clone();
+                            let pos = ev.position;
+                            this3.update(cx, |ws, cx| {
+                                ws.agenda.focused = true;
+                                ws.agenda.selected = row_idx;
+                                ws.open_agenda_context_menu(pos, hit_c2, cx);
+                                cx.notify();
+                            });
+                            }
                         },
                     )
                     .child(
@@ -11605,6 +15104,19 @@ impl WorkspaceView {
                             )),
                     );
                 }
+                if let Some(eff) = &hit.effort {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .text_size(px(11.0))
+                            .bg(t.chip_bg)
+                            .text_color(t.muted)
+                            .child(format!("{eff}")),
+                    );
+                }
                 if selected {
                     row = row.child(
                         div()
@@ -11614,11 +15126,11 @@ impl WorkspaceView {
                             .gap(px(4.0))
                             .ml(px(space(2.0)))
                             .child(div().text_color(t.muted).child({
-                                if self.agenda_date > self.agenda_origin {
+                                if self.agenda.date > self.agenda.origin {
                                     "==>"
-                                } else if self.agenda_date < self.agenda_origin {
+                                } else if self.agenda.date < self.agenda.origin {
                                     "<=="
-                                } else if self.agenda_shifted {
+                                } else if self.agenda.shifted {
                                     "=="
                                 } else {
                                     ""
@@ -11634,10 +15146,10 @@ impl WorkspaceView {
                                     .text_color(t.accent_contrast)
                                     .child(format!(
                                         "<{}-{:02}-{:02} {}>",
-                                        self.agenda_date.year,
-                                        self.agenda_date.month,
-                                        self.agenda_date.day,
-                                        self.agenda_date.weekday().short()
+                                        self.agenda.date.year,
+                                        self.agenda.date.month,
+                                        self.agenda.date.day,
+                                        self.agenda.date.weekday().short()
                                     )),
                             ),
                     );
@@ -11646,84 +15158,94 @@ impl WorkspaceView {
             }};
         }
 
-        if matches!(self.agenda_tab, AgendaTab::Agenda | AgendaTab::Combined) {
-            let monday = monday_of(self.agenda_date);
-            let wk = iso_week_number(self.agenda_date);
-            list = list.child(
-                div()
-                    .px(px(space(2.0)))
-                    .pt(px(space(2.0)))
-                    .pb(px(space(1.0)))
-                    .text_size(px(12.0))
-                    .text_color(t.muted)
-                    .child(format!("Week-agenda (W{wk}):")),
-            );
-            for off in 0..7 {
-                let day = monday.add_days(off);
+        for (si, section) in self.agenda.sections.clone().into_iter().enumerate() {
+            if si > 0 {
                 list = list.child(
                     div()
                         .flex()
                         .flex_row()
-                        .items_baseline()
-                        .gap(px(space(3.0)))
+                        .items_center()
+                        .gap(px(space(2.0)))
+                        .px(px(space(2.0)))
+                        .py(px(space(2.0)))
+                        .child(div().flex_1().h(px(1.0)).bg(t.border))
+                        .child(div().text_color(t.faint).child("\u{2550}".repeat(24)))
+                        .child(div().flex_1().h(px(1.0)).bg(t.border)),
+                );
+                child_ix += 1;
+            }
+            if let Some(title) = &section.title {
+                list = list.child(
+                    div()
                         .px(px(space(2.0)))
                         .pt(px(space(2.0)))
-                        .child(
-                            div()
-                                .w(px(112.0))
-                                .flex_none()
-                                .truncate()
-                                .text_color(if day == today { t.accent } else { t.ink })
-                                .child(day.weekday().long().to_string()),
-                        )
-                        .child(div().text_color(t.muted).child(locale.long_date(day)))
-                        .child(if off == 0 {
-                            div().text_color(t.faint).child(format!("W{wk}"))
-                        } else {
-                            div()
-                        }),
+                        .pb(px(space(1.0)))
+                        .text_size(px(12.0))
+                        .text_color(t.muted)
+                        .child(title.clone()),
                 );
-                let day_hits: Vec<AgendaHit> = self
-                    .agenda_week_hits
-                    .iter()
-                    .filter(|h| h.date == day)
-                    .cloned()
-                    .collect();
-                for hit in &day_hits {
-                    list = list.child(entry_row!(hit));
-                }
+                child_ix += 1;
             }
-        }
-        if self.agenda_tab == AgendaTab::Combined {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(space(2.0)))
-                    .px(px(space(2.0)))
-                    .py(px(space(2.0)))
-                    .child(div().flex_1().h(px(1.0)).bg(t.border))
-                    .child(div().text_color(t.faint).child("═".repeat(24)))
-                    .child(div().flex_1().h(px(1.0)).bg(t.border)),
-            );
-        }
-        if matches!(self.agenda_tab, AgendaTab::Todos | AgendaTab::Combined) {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(space(1.0)))
-                    .px(px(space(2.0)))
-                    .pt(px(space(2.0)))
-                    .pb(px(space(1.0)))
-                    .text_size(px(12.0))
-                    .text_color(t.muted)
-                    .child(div().child("Global list of TODO items of type:"))
-                    .child(div().text_color(t.accent).child("ALL")),
-            );
-            for hit in self.agenda_todo_hits.clone() {
-                list = list.child(entry_row!(&hit));
+            if section.grouped_by_day {
+                let (span_start, span_days) = section.span.unwrap_or((self.agenda.date, 1));
+                let wk = iso_week_number(span_start);
+                list = list.child(
+                    div()
+                        .px(px(space(2.0)))
+                        .pt(px(space(2.0)))
+                        .pb(px(space(1.0)))
+                        .text_size(px(12.0))
+                        .text_color(t.muted)
+                        .child(format!(
+                            "Week-agenda {}\u{2013}{} (W{wk}):",
+                            span_start.format(),
+                            span_start
+                                .add_days(span_days.saturating_sub(1) as i64)
+                                .format()
+                        )),
+                );
+                child_ix += 1;
+                for off in 0..span_days {
+                    let day = span_start.add_days(off as i64);
+                    list = list.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_baseline()
+                            .gap(px(space(3.0)))
+                            .px(px(space(2.0)))
+                            .pt(px(space(2.0)))
+                            .child(
+                                div()
+                                    .w(px(112.0))
+                                    .flex_none()
+                                    .truncate()
+                                    .text_color(if day == today { t.accent } else { t.ink })
+                                    .child(day.weekday().long().to_string()),
+                            )
+                            .child(div().text_color(t.muted).child(locale.long_date(day)))
+                            .child(if off == 0 {
+                                div().text_color(t.faint).child(format!("W{wk}"))
+                            } else {
+                                div()
+                            }),
+                    );
+                    child_ix += 1;
+                    let day_hits: Vec<AgendaHit> = section
+                        .hits
+                        .iter()
+                        .filter(|h| h.date == day)
+                        .cloned()
+                        .collect();
+                    for hit in &day_hits {
+                        list = list.child(entry_row!(hit));
+                    }
+                }
+            } else {
+                // Flat sections keep their global order.
+                for hit in section.hits.clone() {
+                    list = list.child(entry_row!(&hit));
+                }
             }
         }
         if sel_idx == 0 {
@@ -11735,55 +15257,15 @@ impl WorkspaceView {
             );
         }
 
-        // Keep the selected row scrolled into view after a programmatic
-        // selection change (keyboard nav, tab/date switch, open) — but
-        // only then. Re-asserting `scroll_to_item` on every render would
-        // fight mouse-wheel scrolling: its FirstVisible strategy pulls
-        // the offset back whenever the selected row leaves the viewport,
-        // so the wheel could only move a couple of rows past it. Two
-        // frames cover child_bounds settling after a relayout.
-        if self.agenda_ensure_frames > 0 {
-            self.agenda_ensure_frames -= 1;
-            if let Some(sel) = self.agenda_selected_hit() {
-                let same = |h: &AgendaHit| {
-                    h.entry_ref.file == sel.entry_ref.file
-                        && h.entry_ref.start == sel.entry_ref.start
-                        && h.date == sel.date
-                        && h.kind == sel.kind
-                        && h.title == sel.title
-                };
-                let mut ix = 0usize;
-                let mut found: Option<usize> = None;
-                if matches!(self.agenda_tab, AgendaTab::Agenda | AgendaTab::Combined) {
-                    ix += 1; // Week-agenda title
-                    let monday = monday_of(self.agenda_date);
-                    for off in 0..7 {
-                        ix += 1; // day header
-                        let day = monday.add_days(off);
-                        for h in self.agenda_week_hits.iter().filter(|h| h.date == day) {
-                            if found.is_none() && same(h) {
-                                found = Some(ix);
-                            }
-                            ix += 1;
-                        }
-                    }
-                    if self.agenda_tab == AgendaTab::Combined {
-                        ix += 2; // separator + global-list header
-                    }
-                } else {
-                    ix += 1; // global-list header
-                }
-                if matches!(self.agenda_tab, AgendaTab::Combined | AgendaTab::Todos) {
-                    for h in &self.agenda_todo_hits {
-                        if found.is_none() && same(h) {
-                            found = Some(ix);
-                        }
-                        ix += 1;
-                    }
-                }
-                if let Some(ix) = found {
-                    self.agenda_scroll.scroll_to_item(ix);
-                }
+        // Keep the selected row scrolled into view after a
+        // programmatic selection change — but only then (re-asserting
+        // on every render would fight mouse-wheel scrolling). The
+        // target child index was recorded while building the list
+        // above, so no second walk over the hit lists is needed.
+        if self.agenda.ensure_frames > 0 {
+            self.agenda.ensure_frames -= 1;
+            if let Some(ix) = scroll_target {
+                self.agenda_scroll.scroll_to_item(ix);
             }
         }
 
@@ -11800,7 +15282,7 @@ impl WorkspaceView {
         div()
             .flex()
             .flex_col()
-            .h(px(self.agenda_height))
+            .h(px(self.agenda.height))
             .bg(t.panel_bg)
             .border_t_1()
             .border_color(t.border)
@@ -11808,7 +15290,7 @@ impl WorkspaceView {
                 MouseButton::Left,
                 move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                     this_focus.update(cx, |ws, cx| {
-                        ws.agenda_focused = true;
+                        ws.agenda.focused = true;
                         cx.notify();
                     });
                 },
@@ -12021,6 +15503,88 @@ impl WorkspaceView {
 
     fn render_which_key(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
+        // Agenda pending prefixes (`v`, `B`) are not global-trie
+        // prefixes; render their tables here with the same delay.
+        if self.agenda.pending.is_some() && self.keymap.pending_len() == 0 {
+            let Some(since) = self.which_since else {
+                return div().into_any_element();
+            };
+            if since.elapsed() < Duration::from_millis(650) {
+                return div().into_any_element();
+            }
+            let (title, rows): (&str, Vec<(&str, &str)>) = match self.agenda.pending {
+                Some(AgendaPending::ViewDispatch) => (
+                    "View",
+                    vec![
+                        ("d", "org-agenda-day-view"),
+                        ("w", "org-agenda-week-view"),
+                        ("t", "org-agenda-fortnight-view"),
+                        ("m", "org-agenda-month-view"),
+                        ("y", "org-agenda-year-view"),
+                        ("SPC", "org-agenda-reset-view"),
+                        ("q", "abort"),
+                    ],
+                ),
+                Some(AgendaPending::BulkAction) => (
+                    "Bulk action",
+                    vec![
+                        ("t", "org-agenda-bulk-todo"),
+                        ("$", "org-agenda-bulk-archive"),
+                        ("r", "org-agenda-bulk-refile"),
+                        ("s", "org-agenda-bulk-schedule"),
+                        ("d", "org-agenda-bulk-deadline"),
+                        ("q", "abort"),
+                    ],
+                ),
+                None => return div().into_any_element(),
+            };
+            let mut panel = div()
+                .absolute()
+                .bottom(px(64.0))
+                .left(px(12.0))
+                .flex()
+                .flex_col()
+                .min_w(px(240.0))
+                .max_w(px(420.0))
+                .bg(t.panel_bg)
+                .border_1()
+                .border_color(t.border)
+                .rounded_md()
+                .p(px(space(2.0)));
+            panel = panel.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(t.muted)
+                    .px(px(space(2.0)))
+                    .pb(px(space(1.0)))
+                    .child(title.to_string()),
+            );
+            for (key, label) in rows {
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(space(3.0)))
+                        .px(px(space(2.0)))
+                        .py(px(2.0))
+                        .child(
+                            div()
+                                .w(px(44.0))
+                                .flex_none()
+                                .text_size(px(12.0))
+                                .text_color(t.accent)
+                                .child(key.to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.ink)
+                                .child(label.to_string()),
+                        ),
+                );
+            }
+            return panel.into_any_element();
+        }
         if self.keymap.pending_len() == 0 {
             return div().into_any_element();
         }
@@ -12252,7 +15816,7 @@ impl WorkspaceView {
                     // style only shows up at the next unrelated
                     // repaint (looks like there is no hover at all).
                     .id("agenda-btn")
-                    .bg(if self.agenda_open {
+                    .bg(if self.agenda.open {
                         t.selection
                     } else {
                         t.chip_bg
@@ -12262,17 +15826,11 @@ impl WorkspaceView {
                         MouseButton::Left,
                         move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                             this2.update(cx, |ws, cx| {
-                                ws.agenda_open = !ws.agenda_open;
-                                if ws.agenda_open {
-                                    ws.agenda_focused = true;
-                                    ws.agenda_origin = ws.service.today();
-                                    ws.agenda_date = ws.agenda_origin;
-                                    ws.agenda_shifted = false;
-                                    ws.agenda_ensure_frames = 2;
+                                if ws.agenda.open {
+                                    ws.agenda.focused = true;
                                     ws.refresh_stats();
                                 } else {
-                                    ws.agenda_focused = false;
-                                    ws.focus_editor_view(window, cx);
+                                    ws.open_agenda_dispatcher(false, window, cx);
                                 }
                                 cx.notify();
                             });
@@ -12702,6 +16260,175 @@ impl WorkspaceView {
                 container.into_any_element()
             }
         }
+    }
+
+    /// In-window fallback for the agenda context menu (used when the
+    /// native popup window cannot open): same quiet text rows as the
+    /// editor menu, drilled submenus on click.
+    fn render_agenda_menu(
+        &mut self,
+        cx: &mut Context<Self>,
+        viewport: gpui::Size<Pixels>,
+    ) -> gpui::AnyElement {
+        let Some((pos, items, _hit)) = self.agenda_menu.clone() else {
+            return div().into_any_element();
+        };
+        let t = self.theme;
+        let this = cx.entity();
+        let drilled = self
+            .agenda_menu_submenu
+            .and_then(|idx| items.get(idx))
+            .and_then(|it| match it {
+                AgendaMenuItem::Submenu { label, items } => Some((label.clone(), items.clone())),
+                _ => None,
+            });
+        let est_h = if let Some((_, sub)) = &drilled {
+            (33.0 * sub.len() as f32 + 46.0).min(440.0)
+        } else {
+            (items
+                .iter()
+                .map(|it| match it {
+                    AgendaMenuItem::Separator => 9.0,
+                    _ => 33.0,
+                })
+                .sum::<f32>()
+                + 10.0)
+                .min(440.0)
+        };
+        let (menu_x, menu_y) = adjusted_menu_pos(pos, 232.0, est_h, viewport);
+        fn act_row(
+            t: Theme,
+            label: String,
+            action: AgendaMenuAction,
+            ws: Entity<WorkspaceView>,
+        ) -> gpui::Div {
+            div()
+                .px(px(space(3.0)))
+                .py(px(space(1.0)))
+                .rounded_sm()
+                .text_size(px(13.0))
+                .text_color(t.ink)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.selection))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                        let a = action.clone();
+                        ws.update(cx, |ws, cx| {
+                            ws.exec_agenda_menu_action(a, window, cx);
+                        });
+                        cx.stop_propagation();
+                    },
+                )
+                .child(label)
+        }
+        let mut menu = div()
+            .flex()
+            .flex_col()
+            .min_w(px(200.0))
+            .max_h(px(440.0))
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border)
+            .rounded_md()
+            .p(px(space(1.0)));
+        if let Some((sub_label, sub_items)) = drilled {
+            let ent = this.clone();
+            menu = menu.child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(space(3.0)))
+                    .py(px(space(1.0)))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(space(1.0)))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(16.0))
+                            .text_color(t.muted)
+                            .hover(|s| s.bg(t.selection))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
+                                    ent.update(cx, |ws, cx| {
+                                        ws.agenda_menu_submenu = None;
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            )
+                            .child("‹"),
+                    )
+                    .child(div().text_size(px(13.0)).text_color(t.ink).child(sub_label)),
+            );
+            for (slabel, sact) in sub_items {
+                menu = menu.child(act_row(t, slabel, sact, this.clone()));
+            }
+        } else {
+            for (idx, item) in items.into_iter().enumerate() {
+                match item {
+                    AgendaMenuItem::Separator => {
+                        menu = menu.child(
+                            div()
+                                .h(px(1.0))
+                                .w_full()
+                                .bg(t.border)
+                                .mx(px(space(2.0)))
+                                .my(px(space(1.0))),
+                        );
+                    }
+                    AgendaMenuItem::Action { label, action } => {
+                        menu = menu.child(act_row(t, label, action, this.clone()));
+                    }
+                    AgendaMenuItem::Submenu { label, .. } => {
+                        let ent = this.clone();
+                        menu = menu.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(space(3.0)))
+                                .py(px(space(1.0)))
+                                .rounded_sm()
+                                .text_size(px(13.0))
+                                .text_color(t.ink)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.selection))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |_ev: &MouseDownEvent,
+                                          _window: &mut Window,
+                                          cx: &mut App| {
+                                        ent.update(cx, |ws, cx| {
+                                            ws.agenda_menu_submenu = Some(idx);
+                                            cx.notify();
+                                        });
+                                        cx.stop_propagation();
+                                    },
+                                )
+                                .child(label)
+                                .child(div().text_color(t.faint).child("›")),
+                        );
+                    }
+                }
+            }
+        }
+        div()
+            .absolute()
+            .top(px(menu_y))
+            .left(px(menu_x))
+            .child(menu)
+            .into_any_element()
     }
 
     fn render_editor_menu(
@@ -14411,7 +18138,7 @@ impl Render for WorkspaceView {
 
         let mut main_col = div().flex().flex_col().flex_1().min_w(px(0.0)).relative();
         main_col = main_col.child(self.render_panes(cx));
-        if self.agenda_open && !self.focus_mode {
+        if self.agenda.open && !self.focus_mode {
             main_col = main_col.child(self.render_agenda(cx));
         }
         let mut middle = div().flex().flex_row().flex_1().min_h(px(0.0));
@@ -14505,6 +18232,7 @@ impl Render for WorkspaceView {
             .child(middle)
             .child(self.render_context_menu(cx, viewport))
             .child(self.render_editor_menu(cx, viewport))
+            .child(self.render_agenda_menu(cx, viewport))
             .child({
                 let _ = window;
                 self.render_modeline(cx)

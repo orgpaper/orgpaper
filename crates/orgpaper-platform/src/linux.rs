@@ -99,6 +99,22 @@ impl Platform for LinuxPlatform {
         move_to_trash(path, &data_home.join("Trash").join("files"))
     }
 
+    fn register_org_protocol(&self, exe: &Path) -> Result<(), String> {
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .ok_or("neither XDG_DATA_HOME nor HOME is set")?;
+        let dir = data_home.join("applications");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=Org Paper (org-protocol)\nExec={} %u\nMimeType=x-scheme-handler/org-protocol;\nNoDisplay=true\n",
+            exe.display()
+        );
+        std::fs::write(dir.join("orgpaper-org-protocol.desktop"), content)
+            .map_err(|e| format!("cannot write org-protocol desktop entry: {e}"))
+    }
+
     fn hunspell_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![
             PathBuf::from("/usr/share/hunspell"),

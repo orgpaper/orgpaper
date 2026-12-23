@@ -20,3 +20,4 @@ rusqlite.workspace = true
 spellbook = "0.4"
 encoding_rs = "0.8"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+uuid = { version = "1", features = ["v4"] }

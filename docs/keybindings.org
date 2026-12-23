@@ -39,10 +39,10 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =org-schedule=             | =C-c C-s=       | - (Inspector, palette) | - (Inspector, palette) |
 | =org-deadline=             | =C-c C-d=       | - (Inspector, palette) | - (Inspector, palette) |
 | =org-clock-in-out=         | =C-c C-x C-i=   | -                  | -                     |
-| =org-refile=               | =C-c C-r=       | -                  | -                     |
+| =org-refile=               | =C-c C-w=       | -                  | -                     |
 | =org-archive-subtree=      | -               | -                  | -                     |
 | =org-capture=              | - (button, palette) | - (button, palette) | - (button, palette) |
-| =org-agenda=               | =agenda_key= (opt-in) | =agenda_key= (opt-in) | =agenda_key= (opt-in) |
+| =org-agenda=               | =agenda_key= (opt-in), =M-x= dispatcher | =agenda_key= (opt-in), palette dispatcher | =agenda_key= (opt-in), palette dispatcher |
 | =toggle-sidebar=           | =sidebar_key= (opt-in) | =sidebar_key= (opt-in) | =sidebar_key= (opt-in) |
 | =toggle-inspector=         | =inspector_key= (opt-in) | =inspector_key= (opt-in) | =inspector_key= (opt-in) |
 | =exchange-point-and-mark=  | =C-x C-x=       | -                  | -                     |
@@ -126,9 +126,77 @@ There is no kill-line, kill-region, yank, mark, transpose, or fill-paragraph key
 | Minibuffer         | Select all input           | =C-x h=                                | =Cmd+A= (macOS) / =Ctrl+A=                  |
 | Minibuffer         | Copy / cut / paste region  | =M-w= / =C-w= / =C-y=                  | =Cmd+C/X/V= / =Ctrl+C/X/V=                  |
 | Minibuffer         | Word delete / path kill    | =C-w=, =Ctrl+Backspace=                | =Ctrl+Backspace= (macOS: =Option+Backspace=) |
-| Agenda (focused)   | Tabs / open / close / date | =a=, =t=, =n=, =Enter=, =Tab=, =q= or =Esc=, =Shift+Left/Right= | same |
+| Agenda (focused)   | Full =org-agenda-mode= map | See "Agenda panel" below | same |
 | Confirm prompt     | Answer                     | =y=, =n=, =r=, =s=, =d=, =c=           | same                                        |
 | Confirm prompt     | Toggle the explanation     | =C-h= (or =Ctrl+Backspace=)            | =?=                                         |
+
+* Agenda panel
+
+The panel is a focused widget with the Emacs =org-agenda-mode= key
+map, identical in both profiles. View selection lives in the
+dispatcher (=M-x org-agenda=, the configured =agenda_key=, or the
+modeline Agenda button): pick =a= (week agenda), =t= (all TODOs),
+=T= (TODOs by keyword), =n= (agenda + all TODOs), =m=/=M= (tags
+view / TODO tags view), =s=/=S= (search / TODO search), =#= (stuck
+projects), or a custom =[[agenda_command]]= key. Inside the panel
+the same letters are commands (=t= changes the TODO state, =n= moves
+to the next line, =a= archives).
+
+| Key(s)               | Action                                                       |
+|----------------------+--------------------------------------------------------------|
+| =n=, =p=, Up/Down, =C-n=, =C-p= | Next / previous line                              |
+| =RET=                | Open entry, hide panel (=org-agenda-switch-to=)              |
+| =TAB=                | Open entry, keep panel (=org-agenda-goto=)                   |
+| =SPC=                | Show entry in the other window (=org-agenda-show-and-scroll-up=) |
+| =L=                  | Show entry and recenter (=org-agenda-recenter=)              |
+| =F=                  | Toggle follow mode (preview follows the selection)           |
+| =r=, =g=            | Rebuild the view (=org-agenda-redo=)                         |
+| =.=                  | Go to today                                                  |
+| =j=                  | Go to a date (prompt: =YYYY-MM-DD=, =today=, =+1w=)           |
+| =f=, =b=            | Later / earlier by one span                                  |
+| =v= then =d/w/t/m/y/SPC= | Day / week / fortnight / month / year / reset span      |
+| =d=, =w=, =y=        | Day / week / year view (short forms)                         |
+| =Shift+Left/Right=   | Move the entry's SCHEDULED/DEADLINE timestamp by one day     |
+| =t=                  | Change TODO state of the current entry                       |
+| =I=, =O=, =X=        | Clock in / clock out / cancel the running clock              |
+| =C-c C-w=            | Refile the current entry                                     |
+| =C-k=                | Kill the entry and its subtree (confirmed)                   |
+| =a=                  | Archive the current entry (confirmed)                        |
+| =C-c C-s=, =C-c C-d=  | Schedule / set deadline (prompt also accepts empty = clear)  |
+| >>=                  | Prompt for the current entry's timestamp                     |
+| =+=, =-=, =Shift+Up/Down= | Raise / lower priority                                |
+| =,=                  | Set priority (prompt)                                        |
+| :=                   | Set tags (prompt)                                            |
+| =e=                  | Set effort (prompt)                                          |
+| =z=                  | Add a note to the LOGBOOK                                      |
+| =m=, =*=, =%=        | Mark / mark all / mark by regexp                             |
+| =u=, =U=            | Unmark / unmark all                                          |
+| =B= then =t/$/r/s/d=  | Bulk action: TODO / archive / refile / schedule / deadline   |
+| =/=                  | Filter by matcher expression (=+work-John+, =TODO="NEXT"=, =/regexp/=; leading =++= accumulates) |
+| =\=                  | Filter by tag (picker over the tags in view)                 |
+| =<,^,=,_ =          | Filter by category / top headline / regexp / effort          |
+| =\|=                  | Remove all filters                                           |
+| =s=                  | Save all Org buffers                                         |
+| =A=                  | Append another agenda view (dispatcher)                      |
+| =o=                  | Open entry and delete other windows                          |
+| =C-u=, digits        | Prefix argument (repeat counts; digits after =C-u=)          |
+| =C-_=                | Undo the last remote agenda edit                             |
+| =q=, =x=             | Quit the panel                                               |
+| =C-g=, =Esc=         | Cancel pending prefix / menu (never closes the panel)        |
+
+Right-click a panel row for the same actions as a menu (rule:
+right-click first selects the row). =C-g= in the panel cancels a
+pending =v=/=B= prefix or the context menu; use =q= to leave.
+
+Note on =Shift+Left/Right=: in the editor they cycle TODO state.
+In the focused panel they move the current entry's timestamp by one
+day, as in Emacs (=org-agenda-do-date-earlier/later=). The view date
+moves with =f=/=b= (one span) or =j= (a date).
+
+The panel remakes itself at midnight (the today/overdue counters
+and the open week re-query without any file event) and when the
+watcher reports external changes. Its last-used view is restored
+on the next launch.
 
 * See also
 

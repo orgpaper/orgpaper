@@ -11,6 +11,19 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.8.0...HEAD][Unreleased]]
 
+*** Added
+
+- The agenda panel follows the Emacs =org-agenda-mode= key map in both keymap profiles: view selection moved to the =org-agenda= dispatcher (built-ins =a/t/T/n/m/M/s/S/#= plus custom commands), and the panel keys are now commands (=t= TODO state, =I/O/X= clock in/out/cancel, =C-c C-w= refile, =C-k= kill, =a= archive, =r/g= rebuild, =j/.= date jump, =f/b= span shift, =v= view dispatch with which-key, =/= filters, bulk marks with =B=, =C-_= agenda undo). Every panel action is also in the command palette under its Emacs name and in the row context menu (right-click). =q=/=x= leave the panel; =C-g= only cancels a pending prefix or the menu.
+- Agenda views: day/week/fortnight/month/year spans (=agenda_span=, =v d/w/t/m/y=), tags and search views driven by matcher expressions (=+work-John=, =+TODO="NEXT"=, =Effort>1:00=, =/regexp/=), stuck projects, custom =[[agenda_command]]= entries (including block commands with several sections), and a matcher line in the panel header. =M-x search-entries= gained a =b:= body mode backed by a full-text index of entry bodies.
+- Agenda rows show repeater firing counts (=Sched. Nx:=), multi-day markers (=Day k/N=), an effort chip, and bulk marks. The panel re-queries at midnight, restores the last-used view on launch, and keeps its date and filter across close/reopen.
+- Remote agenda edits (=t=, clock, planning, priority, tags, effort, kill, archive, refile, bulk) prompt for state-change notes when the entry's keywords require them (=org-log-done = "note"=, =@/!= marks, or =C-u org-todo=) and write the LOGBOOK lines. Exclusive =#+TAGS:= groups are enforced when tags are set. =#+STARTUP: overview= folds headings on open; =#+SETUPFILE:= TODO sequences take effect. Captured entries can gain an =:ID:= (=capture_id = "id"=), and =M-x org-id-new= stamps one in place.
+- An =org-protocol:= handler is registered on Linux (a =org-protocol.sock= in the data dir forwards URLs to the running instance; a fresh launch with an =org-protocol:= argument captures through the normal capture pipeline with the page link, title and selection).
+
+*** Changed
+
+- =org-refile= is now =C-c C-w= (was =C-c C-r=), matching Emacs in both the editor and the agenda panel. Refiling asks for the target heading from a list of the destination file's headlines. Inside a table, =C-c C-c= aligns and recalculates the current row, and =C-u C-c C-c= recalculates the whole table.
+- The service index schema moved to version 3 (inherited properties, document priority default, per-file category, entry-body FTS). The index rebuilds wholesale on the next launch.
+
 ** [[compare:v0.7.0...v0.8.0][0.8.0]] -- 2026-12-22
 
 *** Added

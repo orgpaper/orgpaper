@@ -356,7 +356,63 @@ pub enum Cmd {
     ClockToggle,
     InspectorScheduled,
     InspectorDeadline,
-    AgendaToggle,
+    /// `M-x org-agenda`: open the agenda dispatcher picker (choose a
+    /// view); selecting a view opens/focuses the panel. Panel-local
+    /// commands below dispatch through the same `exec_agenda_command`
+    /// path as the panel keys and context menu when the panel is
+    /// open, and are reachable from M-x in both profiles.
+    AgendaDispatch,
+    AgendaQuit,
+    AgendaRedo,
+    AgendaTodo,
+    AgendaClockIn,
+    AgendaClockOut,
+    AgendaClockCancel,
+    AgendaLater,
+    AgendaEarlier,
+    AgendaGotoToday,
+    AgendaGotoDate,
+    AgendaDayView,
+    AgendaWeekView,
+    AgendaFortnightView,
+    AgendaMonthView,
+    AgendaYearView,
+    AgendaResetView,
+    AgendaViewDispatch,
+    AgendaFilter,
+    AgendaFilterByTag,
+    AgendaFilterByRegexp,
+    AgendaFilterByEffort,
+    AgendaFilterByCategory,
+    AgendaFilterByTopHeadline,
+    AgendaFilterRemoveAll,
+    AgendaRefile,
+    AgendaKill,
+    AgendaArchive,
+    AgendaSchedule,
+    AgendaDeadline,
+    AgendaDatePrompt,
+    AgendaPriorityUp,
+    AgendaPriorityDown,
+    AgendaSetPriority,
+    AgendaSetTags,
+    AgendaSetEffort,
+    AgendaAddNote,
+    AgendaShowEntry,
+    AgendaRecenter,
+    AgendaSaveAll,
+    AgendaFollowMode,
+    AgendaAppendView,
+    AgendaDeleteOtherWindows,
+    AgendaList,
+    TodoList,
+    TodoListSelect,
+    TagsView,
+    TagsTodoView,
+    SearchView,
+    SearchTodoView,
+    StuckProjects,
+    OrgIdNew,
     SidebarToggle,
     InspectorToggle,
     Save,
@@ -413,7 +469,69 @@ pub fn cmd_info(cmd: Cmd) -> (&'static str, &'static str) {
         Cmd::ClockToggle => ("org-clock-in-out", "Clock in/out"),
         Cmd::InspectorScheduled => ("org-schedule", "Set SCHEDULED date"),
         Cmd::InspectorDeadline => ("org-deadline", "Set DEADLINE date"),
-        Cmd::AgendaToggle => ("org-agenda", "Toggle agenda view"),
+        Cmd::AgendaDispatch => ("org-agenda", "Open agenda dispatcher"),
+        Cmd::AgendaQuit => ("org-agenda-quit", "Quit agenda panel"),
+        Cmd::AgendaRedo => ("org-agenda-redo", "Rebuild agenda view"),
+        Cmd::AgendaTodo => ("org-agenda-todo", "Change TODO state in agenda"),
+        Cmd::AgendaClockIn => ("org-agenda-clock-in", "Clock in on agenda item"),
+        Cmd::AgendaClockOut => ("org-agenda-clock-out", "Clock out in agenda"),
+        Cmd::AgendaClockCancel => ("org-agenda-clock-cancel", "Cancel running clock"),
+        Cmd::AgendaLater => ("org-agenda-later", "Agenda span forward"),
+        Cmd::AgendaEarlier => ("org-agenda-earlier", "Agenda span backward"),
+        Cmd::AgendaGotoToday => ("org-agenda-goto-today", "Go to today in agenda"),
+        Cmd::AgendaGotoDate => ("org-agenda-goto-date", "Go to date in agenda"),
+        Cmd::AgendaDayView => ("org-agenda-day-view", "Day view"),
+        Cmd::AgendaWeekView => ("org-agenda-week-view", "Week view"),
+        Cmd::AgendaFortnightView => ("org-agenda-fortnight-view", "Fortnight view"),
+        Cmd::AgendaMonthView => ("org-agenda-month-view", "Month view"),
+        Cmd::AgendaYearView => ("org-agenda-year-view", "Year view"),
+        Cmd::AgendaResetView => ("org-agenda-reset-view", "Reset agenda view span"),
+        Cmd::AgendaViewDispatch => (
+            "org-agenda-view-mode-dispatch",
+            "Call one of the view mode commands",
+        ),
+        Cmd::AgendaFilter => ("org-agenda-filter", "Filter agenda items"),
+        Cmd::AgendaFilterByTag => ("org-agenda-filter-by-tag", "Filter agenda by tag"),
+        Cmd::AgendaFilterByRegexp => ("org-agenda-filter-by-regexp", "Filter agenda by regexp"),
+        Cmd::AgendaFilterByEffort => ("org-agenda-filter-by-effort", "Filter agenda by effort"),
+        Cmd::AgendaFilterByCategory => {
+            ("org-agenda-filter-by-category", "Filter agenda by category")
+        }
+        Cmd::AgendaFilterByTopHeadline => (
+            "org-agenda-filter-by-top-headline",
+            "Filter agenda by top headline",
+        ),
+        Cmd::AgendaFilterRemoveAll => ("org-agenda-filter-remove-all", "Remove all agenda filters"),
+        Cmd::AgendaRefile => ("org-agenda-refile", "Refile agenda item"),
+        Cmd::AgendaKill => ("org-agenda-kill", "Kill agenda item subtree"),
+        Cmd::AgendaArchive => ("org-agenda-archive", "Archive agenda item"),
+        Cmd::AgendaSchedule => ("org-agenda-schedule", "Schedule agenda item"),
+        Cmd::AgendaDeadline => ("org-agenda-deadline", "Set deadline on agenda item"),
+        Cmd::AgendaDatePrompt => ("org-agenda-date-prompt", "Change timestamp of agenda item"),
+        Cmd::AgendaPriorityUp => ("org-agenda-priority-up", "Raise priority in agenda"),
+        Cmd::AgendaPriorityDown => ("org-agenda-priority-down", "Lower priority in agenda"),
+        Cmd::AgendaSetPriority => ("org-agenda-priority", "Set priority in agenda"),
+        Cmd::AgendaSetTags => ("org-agenda-set-tags", "Set tags in agenda"),
+        Cmd::AgendaSetEffort => ("org-agenda-set-effort", "Set effort in agenda"),
+        Cmd::AgendaAddNote => ("org-agenda-add-note", "Add note in agenda"),
+        Cmd::AgendaShowEntry => ("org-agenda-show-and-scroll-up", "Show agenda entry"),
+        Cmd::AgendaRecenter => ("org-agenda-recenter", "Show and recenter agenda entry"),
+        Cmd::AgendaSaveAll => ("org-save-all-org-buffers", "Save all Org buffers"),
+        Cmd::AgendaFollowMode => ("org-agenda-follow-mode", "Toggle agenda follow mode"),
+        Cmd::AgendaAppendView => ("org-agenda-append-view", "Append agenda view"),
+        Cmd::AgendaDeleteOtherWindows => (
+            "org-agenda-delete-other-windows",
+            "Delete other windows from agenda",
+        ),
+        Cmd::AgendaList => ("org-agenda-list", "Agenda view"),
+        Cmd::TodoList => ("org-todo-list", "Global TODO list"),
+        Cmd::TodoListSelect => ("org-todo-list-select", "TODO list by keyword"),
+        Cmd::TagsView => ("org-tags-view", "Headlines matching tags"),
+        Cmd::TagsTodoView => ("org-tags-todo-view", "TODO headlines matching tags"),
+        Cmd::SearchView => ("org-search-view", "Search entries"),
+        Cmd::SearchTodoView => ("org-search-todo-view", "Search TODO entries"),
+        Cmd::StuckProjects => ("org-agenda-list-stuck-projects", "Stuck projects"),
+        Cmd::OrgIdNew => ("org-id-new", "Create ID for entry"),
         Cmd::SidebarToggle => ("toggle-sidebar", "Toggle sidebar"),
         Cmd::InspectorToggle => ("toggle-inspector", "Toggle inspector"),
         Cmd::Save => ("save-buffer", "Save buffer"),
@@ -641,7 +759,7 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         // org-ctrl-c-ctrl-c, intercepted in the workspace before
         // the trie (its meaning depends on the caret). Capture
         // keeps its UI button and M-x org-capture, no keybinding.
-        (vec![C::ctrl("c"), C::ctrl("r")], Cmd::Refile),
+        (vec![C::ctrl("c"), C::ctrl("w")], Cmd::Refile),
         (vec![C::ctrl("c"), C::ctrl("f")], Cmd::FocusToggle),
         (vec![C::ctrl("s")], Cmd::Save),
         (vec![C::ctrl("/")], Cmd::Undo),
@@ -695,7 +813,7 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         // Agenda/sidebar/inspector keys for Keymap::new(); the
         // workspace builds via new_with_keys, which binds these
         // only when explicitly set in config.
-        (vec![C::ctrl("c"), C::new("a")], Cmd::AgendaToggle),
+        (vec![C::ctrl("c"), C::new("a")], Cmd::AgendaDispatch),
         (vec![C::ctrl("c"), C::new("s")], Cmd::SidebarToggle),
         (vec![C::ctrl("c"), C::new("i")], Cmd::InspectorToggle),
     ]
@@ -924,12 +1042,12 @@ impl Keymap {
             .filter(|(_, cmd)| {
                 !matches!(
                     cmd,
-                    Cmd::AgendaToggle | Cmd::SidebarToggle | Cmd::InspectorToggle
+                    Cmd::AgendaDispatch | Cmd::SidebarToggle | Cmd::InspectorToggle
                 )
             })
             .collect();
         if let Some(seq) = agenda_seq {
-            bindings.push((seq, Cmd::AgendaToggle));
+            bindings.push((seq, Cmd::AgendaDispatch));
         }
         if let Some(seq) = sidebar_seq {
             bindings.push((seq, Cmd::SidebarToggle));
