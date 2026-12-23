@@ -134,8 +134,9 @@ There is no kill-line, kill-region, yank, mark, transpose, or fill-paragraph key
 
 The panel is a focused widget with the Emacs =org-agenda-mode= key
 map, identical in both profiles. View selection lives in the
-dispatcher (=M-x org-agenda=, the configured =agenda_key=, or the
-modeline Agenda button): pick =a= (week agenda), =t= (all TODOs),
+dispatcher (=M-x org-agenda=, the configured =agenda_key=, or a
+right-click on the modeline Agenda button; a left-click there opens
+the week agenda directly): pick =a= (week agenda), =t= (all TODOs),
 =T= (TODOs by keyword), =n= (agenda + all TODOs), =m=/=M= (tags
 view / TODO tags view), =s=/=S= (search / TODO search), =#= (stuck
 projects), or a custom =[[agenda_command]]= key. Inside the panel

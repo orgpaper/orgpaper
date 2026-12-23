@@ -11,8 +11,9 @@ Status snapshot: 2026-12-23.
 * What the panel shows
 
 The panel is opened through the dispatcher (=M-x org-agenda=, the
-configured =agenda_key=, or the modeline Agenda button when the
-panel is closed). The dispatcher lists the built-in views and any
+configured =agenda_key=, the modeline Agenda button (left-click
+opens the week agenda directly, right-click opens the dispatcher),
+or =M-x org-agenda-list=). The dispatcher lists the built-in views and any
 custom =[[agenda_command]]= entries; one letter at the prompt runs
 it immediately, typing filters the list.
 
