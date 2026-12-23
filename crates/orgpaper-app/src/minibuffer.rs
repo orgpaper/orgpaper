@@ -496,6 +496,10 @@ pub struct MinibufferView {
     /// directory named by the input on every keystroke).
     find_provider: Option<std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>>,
     search_provider: Option<std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>>,
+    /// Invoked on a candidate-row click (after selecting it): the
+    /// workspace accepts the prompt, making the list clickable
+    /// like a GUI palette. Set by the workspace at construction.
+    accept_callback: Option<std::sync::Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
     /// Latest frecency snapshot from the service; copied into the
     /// state at open so `refilter` (and live find-file re-listing)
     /// sort by it for the whole session of the prompt.
@@ -534,6 +538,7 @@ impl MinibufferView {
             focus_handle: cx.focus_handle(),
             find_provider: None,
             search_provider: None,
+            accept_callback: None,
             frecency: HashMap::new(),
             input_scroll_dx: 0.0,
             state: MiniState::hidden(),
@@ -624,6 +629,13 @@ impl MinibufferView {
         provider: std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>,
     ) {
         self.find_provider = Some(provider);
+    }
+
+    pub fn set_accept_callback(
+        &mut self,
+        cb: std::sync::Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
+    ) {
+        self.accept_callback = Some(cb);
     }
 
     pub fn set_search_provider(
@@ -1597,7 +1609,10 @@ impl Render for MinibufferView {
                             .px(px(crate::theme::space(2.0)))
                             .py(px(3.0))
                             .text_size(px(14.0))
-                            .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
+                            .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                                let is_spell =
+                                    entity2.read(cx).state.mode == MiniMode::SpellLanguages;
+                                let cb = entity2.read(cx).accept_callback.clone();
                                 entity2.update(cx, |view, cx| {
                                     view.state.selected = _wi;
                                     view.state.input_selected = false;
@@ -1609,6 +1624,14 @@ impl Render for MinibufferView {
                                     }
                                     cx.notify();
                                 });
+                                // GUI palette behavior: a click on a
+                                // candidate accepts it (Enter-equivalent),
+                                // except in the spell multi-select.
+                                if !is_spell {
+                                    if let Some(cb) = cb {
+                                        cb(window, cx);
+                                    }
+                                }
                             });
                         if is_sel {
                             row = row.bg(t.selection).rounded_sm();

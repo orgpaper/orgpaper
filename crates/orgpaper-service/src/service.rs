@@ -157,6 +157,9 @@ pub struct OrgService {
     _watcher: Mutex<Option<WatcherHandle>>,
     protocol_rx: Mutex<Option<mpsc::Receiver<String>>>,
     protocol_local: Mutex<Vec<String>>,
+    /// Set when a `rescan_all` finished since the last poll, so the
+    /// app re-queries (startup agenda/search see fresh entries).
+    rescan_done: Mutex<bool>,
     _protocol_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     known_dirty: Mutex<HashSet<PathBuf>>,
     /// Minibuffer frecency stats (prescient-style): key (`cmd:<name>`,
@@ -198,6 +201,7 @@ impl OrgService {
             _watcher: Mutex::new(None),
             protocol_rx: Mutex::new(None),
             protocol_local: Mutex::new(Vec::new()),
+            rescan_done: Mutex::new(false),
             _protocol_thread: Mutex::new(None),
             known_dirty: Mutex::new(HashSet::new()),
             frecency: Mutex::new(frecency),
@@ -432,8 +436,13 @@ impl OrgService {
             let seqs = CoreConfig::sequences_from_orgcst(sdoc.config().todo_sequences());
             if !seqs.is_empty() {
                 let has_todo_line = stext.lines().any(|l| {
-                    let t = l.trim_start();
-                    t.len() >= 6 && t[..6].eq_ignore_ascii_case("#+todo")
+                    // Byte-index slicing would panic when a
+                    // multi-byte character crosses the cut; compare
+                    // on a lowercased prefix instead.
+                    l.trim_start()
+                        .get(..6)
+                        .map(|p| p.eq_ignore_ascii_case("#+todo"))
+                        .unwrap_or(false)
                 });
                 if has_todo_line {
                     merged = Some(seqs);
@@ -478,6 +487,9 @@ impl OrgService {
             if !on_disk.contains(&f) {
                 let _ = self.index.delete_file(&f);
             }
+        }
+        if let Ok(mut done) = self.rescan_done.lock() {
+            *done = true;
         }
         Ok(total)
     }
@@ -608,6 +620,12 @@ impl OrgService {
     /// this periodically and forwards the events to views.
     pub fn poll_events(&self) -> Vec<ServiceEvent> {
         let mut events = Vec::new();
+        if let Ok(mut done) = self.rescan_done.lock() {
+            if *done {
+                *done = false;
+                events.push(ServiceEvent::Rescanned);
+            }
+        }
         let batches: Vec<Vec<PathBuf>> = {
             let guard = match self.watcher_rx.lock() {
                 Ok(g) => g,
@@ -1418,7 +1436,10 @@ impl OrgService {
             if t.starts_with('*') {
                 break;
             }
-            if t.len() >= 7 && t[..7].eq_ignore_ascii_case("#+title") {
+            if t.get(..7)
+                .map(|p| p.eq_ignore_ascii_case("#+title"))
+                .unwrap_or(false)
+            {
                 found = Some(t[7..].trim().trim_matches('"').to_string());
             }
         }
@@ -1876,7 +1897,9 @@ fn top_headline_title(entries: &[Entry], idx: usize) -> String {
 /// PROPERTIES drawer — the FTS body. Raw (un-normalized) so byte
 /// offsets into the file stay meaningful.
 fn entry_body(text: &str, e: &Entry) -> String {
-    let slice = &text[e.heading_end.min(text.len())..e.subtree_end.min(text.len())];
+    let slice = text
+        .get(e.heading_end.min(text.len())..e.subtree_end.min(text.len()))
+        .unwrap_or("");
     let mut lines = slice.lines();
     let mut kept: Vec<&str> = Vec::new();
     let mut first = true;
@@ -1918,7 +1941,10 @@ fn setup_files_of(text: &str, of_file: &Path) -> Vec<PathBuf> {
         if t.starts_with('*') {
             break;
         }
-        if t.len() >= 11 && t[..11].eq_ignore_ascii_case("#+setupfile") {
+        if t.get(..11)
+            .map(|p| p.eq_ignore_ascii_case("#+setupfile"))
+            .unwrap_or(false)
+        {
             let raw = t[11..].trim().trim_matches('"').trim();
             if raw.is_empty() {
                 continue;
@@ -2273,6 +2299,53 @@ mod tests {
     }
 
     #[test]
+    fn agenda_query_panel_views_with_files_filter() {
+        // Mirror the panel: default agenda_files (inbox.org) filter
+        // active, Span week + All queries through agenda_query.
+        let dir = tempdir("panel-views");
+        let file = dir.join("inbox.org");
+        std::fs::write(
+            &file,
+            "* TODO Planned\nSCHEDULED: <2026-12-15 Tue>\n* TODO Plain\n* NEXT Nexted\nDEADLINE: <2026-12-18 Fri>\n",
+        )
+        .unwrap();
+        let cfg_base = dir.with_extension("cfg2");
+        let _ = std::fs::remove_dir_all(&cfg_base);
+        let loc = Locations {
+            config_file: cfg_base.join("config.toml"),
+            init_file: cfg_base.join("init.org"),
+            index_db: cfg_base.join("index.sqlite"),
+            spell_personal_dir: cfg_base.join("spell"),
+            enchant_dir: cfg_base.join("enchant"),
+            welcome_file: cfg_base.join("welcome.org"),
+            pinned_file: cfg_base.join("pinned.txt"),
+        };
+        let mut cfg = AppConfig::default();
+        cfg.org_dir = dir.clone();
+        // agenda_files stays at the default [inbox.org, agenda.org].
+        crate::config::save_init_org(&loc, &cfg).unwrap();
+        let svc = OrgService::new(loc).unwrap();
+        svc.rescan_all().unwrap();
+        let today = Date::new(2026, 12, 15).unwrap();
+        let monday = Date::new(2026, 12, 14).unwrap();
+        let span = svc.agenda_query(
+            &AgendaQuery::new(AgendaView::Span {
+                start: monday,
+                days: 7,
+            }),
+            today,
+        );
+        assert!(
+            span.iter().any(|h| h.title == "Planned"),
+            "span hits: {span:?}"
+        );
+        let all = svc.agenda_query(&AgendaQuery::new(AgendaView::All), today);
+        assert_eq!(all.len(), 3, "all hits: {all:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg_base);
+    }
+
+    #[test]
     fn archive_creates_archive_file() {
         let dir = tempdir("archive");
         let file = dir.join("tasks.org");
@@ -2364,6 +2437,12 @@ mod tests {
         std::fs::write(&file, "* One\n").unwrap();
         let svc = test_service(&dir);
         svc.rescan_all().unwrap();
+        // A finished rescan surfaces once as Rescanned.
+        let evs = svc.poll_events();
+        assert!(
+            evs.iter().any(|e| matches!(e, ServiceEvent::Rescanned)),
+            "rescan not reported: {evs:?}"
+        );
         svc.start_watcher(50).unwrap();
         // Own write: suppressed.
         svc.write_file(&file, "* Two\n", None).unwrap();

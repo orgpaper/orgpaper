@@ -598,6 +598,16 @@ impl AgendaTab {
             AgendaTab::Combined => "Agenda + TODOs",
         }
     }
+
+    /// Dispatcher letter for the built-in view (shown as a hint on
+    /// the mouse tab; inside the panel these letters are commands).
+    fn key(self) -> &'static str {
+        match self {
+            AgendaTab::Agenda => "a",
+            AgendaTab::Todos => "t",
+            AgendaTab::Combined => "n",
+        }
+    }
 }
 
 /// C-u prefix-argument state: `C-u` repeats multiply by 4; digits
@@ -2665,7 +2675,14 @@ impl WorkspaceView {
         {
             let shared = ws.find_base_shared.clone();
             let svc = service.clone();
+            let weak_ws = cx.weak_entity();
             ws.minibuffer.update(cx, |mb, _mcx| {
+                let weak2 = weak_ws.clone();
+                mb.set_accept_callback(std::sync::Arc::new(move |window, cx| {
+                    let _ = weak2.update(cx, |ws, cx| {
+                        ws.handle_minibuffer_accept(window, cx);
+                    });
+                }));
                 let svc2 = svc.clone();
                 mb.set_search_provider(std::sync::Arc::new(move |input: &str| {
                     if let Some(q) = input.strip_prefix("b:") {
@@ -14841,12 +14858,23 @@ impl WorkspaceView {
                             });
                         },
                     )
-                    .child(tab.label().to_string()),
+                    .child(tab.label().to_string())
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if active { t.accent_contrast } else { t.faint })
+                            .child(format!("({})", tab.key())),
+                    ),
             );
         }
-        // Right side: view actions (quiet text buttons, hint text
-        // names the dispatcher rather than a panel key).
+        // Right side: view actions (quiet text buttons).
         tabs = tabs.child(div().flex_1());
+        tabs = tabs.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(t.faint)
+                .child("views: M-x org-agenda"),
+        );
         let chip =
             |label: String,
              this: Entity<WorkspaceView>,
@@ -15827,8 +15855,12 @@ impl WorkspaceView {
                         move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                             this2.update(cx, |ws, cx| {
                                 if ws.agenda.open {
-                                    ws.agenda.focused = true;
-                                    ws.refresh_stats();
+                                    // Second press closes the panel
+                                    // (toggle), like the old button.
+                                    ws.agenda.open = false;
+                                    ws.agenda.focused = false;
+                                    ws.close_agenda_menu();
+                                    ws.focus_editor_view(window, cx);
                                 } else {
                                     ws.open_agenda_dispatcher(false, window, cx);
                                 }
