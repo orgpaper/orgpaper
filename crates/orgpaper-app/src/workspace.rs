@@ -598,16 +598,6 @@ impl AgendaTab {
             AgendaTab::Combined => "Agenda + TODOs",
         }
     }
-
-    /// Dispatcher letter for the built-in view (shown as a hint on
-    /// the mouse tab; inside the panel these letters are commands).
-    fn key(self) -> &'static str {
-        match self {
-            AgendaTab::Agenda => "a",
-            AgendaTab::Todos => "t",
-            AgendaTab::Combined => "n",
-        }
-    }
 }
 
 /// C-u prefix-argument state: `C-u` repeats multiply by 4; digits
@@ -4111,6 +4101,16 @@ impl WorkspaceView {
                 vec![spec]
             }
             "alltodo" => vec![core_spec(AgendaView::All, cmd, title, false, None)],
+            "upcoming" => {
+                let days = cmd.span.map(|s| s.days(date)).unwrap_or(30);
+                vec![core_spec(
+                    AgendaView::Upcoming { days },
+                    cmd,
+                    title,
+                    false,
+                    None,
+                )]
+            }
             "tags" | "tags-todo" => {
                 let mut spec = core_spec(
                     AgendaView::Search {
@@ -14858,13 +14858,7 @@ impl WorkspaceView {
                             });
                         },
                     )
-                    .child(tab.label().to_string())
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(if active { t.accent_contrast } else { t.faint })
-                            .child(format!("({})", tab.key())),
-                    ),
+                    .child(tab.label().to_string()),
             );
         }
         // Right side: view actions (quiet text buttons).
@@ -15862,12 +15856,33 @@ impl WorkspaceView {
                                     ws.close_agenda_menu();
                                     ws.focus_editor_view(window, cx);
                                 } else {
-                                    ws.open_agenda_dispatcher(false, window, cx);
+                                    // Left click opens the week agenda
+                                    // directly; the dispatcher (all
+                                    // views) is on right-click.
+                                    ws.agenda_set_spec(
+                                        AgendaSpecKey::Builtin(AgendaTab::Agenda),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 cx.notify();
                             });
                         },
                     )
+                    .on_mouse_down(MouseButton::Right, {
+                        let this3 = this.clone();
+                        move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                            this3.update(cx, |ws, cx| {
+                                ws.open_agenda_dispatcher(false, window, cx);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .tooltip(tip(
+                        "Agenda — left-click: week agenda (again: close); right-click: choose view",
+                        t,
+                    ))
                     .child(format!(
                         "Agenda {} today · {} overdue",
                         self.today_count, self.overdue_count

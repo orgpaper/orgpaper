@@ -137,11 +137,13 @@ pub struct AgendaSettingsCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgendaCommandCfg {
+    /// Dispatcher key; empty for block parts.
+    #[serde(default)]
     pub key: String,
     #[serde(default)]
     pub name: Option<String>,
-    /// `agenda | todo | alltodo | tags | tags-todo | search | stuck | block`.
-    #[serde(rename = "type")]
+    /// `agenda | todo | alltodo | tags | tags-todo | search | stuck | upcoming | block`.
+    #[serde(default, rename = "type")]
     pub typ: String,
     /// Matcher / keyword expression for the searching types.
     #[serde(default, rename = "match")]
@@ -906,19 +908,22 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
             out.push_str(&format!("start-day = {}\n", quoted(sd)));
         }
         if let Some(s) = &cmd.settings {
-            out.push_str("[settings]\n");
+            // Inline table: a `[settings]` header after an array
+            // element would define a top-level table, not a nested one.
+            let mut parts: Vec<String> = Vec::new();
             if let Some(v) = s.dedup {
-                out.push_str(&format!("dedup = {v}\n"));
+                parts.push(format!("dedup = {v}"));
             }
             if let Some(v) = s.warning_days {
-                out.push_str(&format!("warning-days = {v}\n"));
+                parts.push(format!("warning-days = {v}"));
             }
             if let Some(v) = &s.future_repeats {
-                out.push_str(&format!("future-repeats = {}\n", quoted(v)));
+                parts.push(format!("future-repeats = {}", quoted(v)));
             }
             if let Some(v) = s.show_done {
-                out.push_str(&format!("show-done = {v}\n"));
+                parts.push(format!("show-done = {v}"));
             }
+            out.push_str(&format!("settings = {{ {} }}\n", parts.join(", ")));
         }
         for part in &cmd.parts {
             render_agenda_command(part, "[[agenda_command.parts]]", out);
@@ -1062,7 +1067,7 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
          * Agenda\n\n\
          =agenda_files= lists the files searched by the agenda. Paths are relative to =org_dir= unless they are absolute.\n\n\
          =agenda_key= opens the agenda dispatcher (see Keybindings above).\n\n\
-         Custom agenda commands appear in the dispatcher beside the built-in views. Types are =agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck= and =block= (with =parts=). =match= is a matcher expression. Settings override the global behavior keys for that section.\n\n\
+         Custom agenda commands appear in the dispatcher beside the built-in views. Types are =agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming= and =block= (with =parts=). =match= is a matcher expression. Settings override the global behavior keys for that section.\n\n\
          #+begin_src toml\n",
     );
     out.push_str(&format!("agenda_files = {agenda_files_toml}\n"));
