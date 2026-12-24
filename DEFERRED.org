@@ -22,6 +22,7 @@ Supported keywords:
 ** Agenda
 
 - Clock report grid: hourly bars with a current-time marker, similar to =org-agenda-clockreport=. The existing day and week views work without it.
+- Multiline agenda notes: =z= (=org-agenda-add-note=) prompts on one line in the minibuffer. Emacs opens a multiline temporary buffer (=*Org Note*=); that editor is not implemented here.
 - Anytime, Someday and Logbook agenda views are not implemented. The panel has the dispatcher views plus the modeline Today counts.
 - Timestamp events with time ranges: the time label comes from the first matching occurrence. Multi-day events show =Day k/N= markers, but the label does not distinguish which occurrence of a repeater a timed range belongs to.
 
