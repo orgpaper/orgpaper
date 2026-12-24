@@ -111,6 +111,28 @@ x₂ and α and see note¹ text        (click/RET on the ¹ jumps to [fn:1])
 | Table row/column icons                                  | insert/delete row or column                                     | Full (core structural ops)                                                                        |
 | #+TBLFM: right-edge Recalculate button                  | apply that formula line only                                    | Full; hidden in source mode and on lines reaching the right edge                                  |
 
+* Entry IDs (=org-id=)
+
+An entry's stable address is its =:ID:= property in its =:PROPERTIES:=
+drawer. The Org Paper commands follow the Emacs =org-id.el= split:
+
+- =M-x org-id-get-create= :: return the entry at point's ID, creating
+  and stamping a fresh UUID first when it has none. An existing ID is
+  never overwritten; the echo shows it (=ID: <uuid>=).
+- =M-x org-id-copy= :: get-or-create as above, then copy the bare ID
+  to the kill ring and system clipboard.
+- =M-x org-id-new= :: legacy alias of =org-id-get-create= kept for
+  palette searches that still type the old name. In Emacs =org-id-new=
+  is the non-interactive generator the other commands call.
+- =M-x org-id-goto= :: prompt for an ID and jump to its entry. Lookup
+  uses the entry index (there is no =org-id-locations-file= to keep in
+  sync); saved =:ID:= values and captured entries with
+  =capture_id = "id"= are found the same way.
+
+All four also work in the focused agenda panel on the selected row.
+IDs are created on demand (typically when a link is first stored)
+rather than at capture, unless =capture_id = "id"= is set.
+
 * Tables in the editor
 
 - Rendered as a widget from the core grid: header row left-aligned,
