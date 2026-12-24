@@ -460,15 +460,6 @@ impl Locations {
             .unwrap_or_else(|| PathBuf::from("frecency.tsv"))
     }
 
-    /// Last-used agenda command (sticky-lite): the data dir, like
-    /// frecency — machine-local UI state, rewritten on view change.
-    pub fn agenda_state_file(&self) -> PathBuf {
-        self.index_db
-            .parent()
-            .map(|p| p.join("agenda-state.txt"))
-            .unwrap_or_else(|| PathBuf::from("agenda-state.txt"))
-    }
-
     pub fn ensure_dirs(&self) -> Result<(), String> {
         for p in [
             &self.config_file,
