@@ -11,8 +11,11 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.8.0...HEAD][Unreleased]]
 
+** [[compare:v0.7.0...v0.8.0][0.8.0]] -- 2026-12-24
+
 *** Added
 
+- =keymap_profile = "system"= selects platform-convention shortcuts (Cmd on macOS, Ctrl elsewhere, =F11= for focus mode outside macOS) for users who want Org without Emacs-style keys. =emacs= stays the default. The full tables for both profiles are in =docs/keybindings.org=. The command palette now also matches command descriptions, not only command names, in either profile.
 - The agenda panel follows the Emacs =org-agenda-mode= key map in both keymap profiles: view selection moved to the =org-agenda= dispatcher (built-ins =a/t/T/n/m/M/s/S/#= plus custom commands), and the panel keys are now commands (=t= TODO state, =I/O/X= clock in/out/cancel, =C-c C-w= refile, =C-k= kill, =a= archive, =r/g= rebuild, =j/.= date jump, =f/b= span shift, =v= view dispatch with which-key, =/= filters, bulk marks with =B=, =C-_= agenda undo). Every panel action is also in the command palette under its Emacs name and in the row context menu (right-click). =q=/=x= leave the panel; =C-g= only cancels a pending prefix or the menu.
 - Agenda views: day/week/fortnight/month/year spans (=agenda_span=, =v d/w/t/m/y=), tags and search views driven by matcher expressions (=+work-John=, =+TODO="NEXT"=, =Effort>1:00=, =/regexp/=), stuck projects, custom =[[agenda_command]]= entries (including block commands with several sections), and a matcher line in the panel header. =M-x search-entries= gained a =b:= body mode backed by a full-text index of entry bodies.
 - Agenda rows show repeater firing counts (=Sched. Nx:=), multi-day markers (=Day k/N=), an effort chip, and bulk marks. The panel re-queries at midnight and keeps its view, date, span, filter, marks and selection across hide/show within a session.
@@ -21,6 +24,8 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 *** Changed
 
+- Personal spell dictionaries are per-language word sets in =config_dir/enchant/<Lang>.dic= and =config_dir/orgpaper/spell/<Lang>.dic=. The shared =user-dictionary.txt= overlay is removed. The file stays on disk. Words stored only there are no longer recognized. Move them into a per-language file to keep them.
+- The generated =init.org= Keybindings section now says to save with =C-x C-s= and notes that subsequent shortcuts use the selected keymap profile. The first-run =welcome.org= carries =#+version:= with the app version, like =init.org=, and its Welcome section points users who do not know Emacs shortcuts to the =system= keymap profile in Settings.
 - =org-refile= is now =C-c C-w= (was =C-c C-r=), matching Emacs in both the editor and the agenda panel. Refiling asks for the target heading from a list of the destination file's headlines. Inside a table, =C-c C-c= aligns and recalculates the current row, and =C-u C-c C-c= recalculates the whole table.
 - The service index schema moved to version 3 (inherited properties, document priority default, per-file category, entry-body FTS). The index rebuilds wholesale on the next launch.
 - Entry IDs follow the Emacs =org-id.el= names: =M-x org-id-get-create= returns the entry's =:ID:= (creating it once when absent), =M-x org-id-copy= copies it to the kill ring and clipboard, and =M-x org-id-goto= prompts for an ID and jumps to its entry. =M-x org-id-new= remains as an alias. All four work on the selected agenda row as well.
@@ -29,6 +34,10 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 *** Fixed
 
+- =C-k= (kill-line) inside a table no longer crashes the app. It killed to the end of the line, deleting the closing pipe and merging the next row into the cell, and painting then handed GPUI a line containing a newline. Kill-line in a table cell now stops at the end of the cell content. Table painting also replaces newlines in cell text with spaces before shaping, so a malformed row cannot crash the app.
+- Table columns no longer right-align because of keybinding text such as =C-x <right>=. The alignment-cookie parser accepted a leading =r=/=l=/=c= and ignored the rest, so =<right>= forced right alignment (and =<left>= left) on its column. A cookie is now only an optional alignment letter followed by digits.
+- The editor context menu's submenu rows (=Insert ›=, =Spelling ›=) no longer paint in the default text color. The rows set no text color, which is near-black on the Graphite background; they now use the theme ink color like every other row.
+- =split-window-below= now works in the =system= profile (=Cmd+Shift+Backslash= on macOS, =Ctrl+Shift+Backslash= elsewhere). GPUI on Linux drops Shift for single-character symbol keys, so the chord arrives as =|= with no shift flag. The shifted-symbol table in =canonical_key= had no backslash/bar pair, so the normalized chord matched no binding. Backslash plus Shift now canonicalizes to =|= with shift, as the other shifted symbols do. The =C-?= redo binding is written in canonical form too.
 - The agenda dispatcher is a floating single-key popup (not a minibuffer), listing custom =[[agenda_command]]= views beyond the eighth row. The modeline Agenda button only shows/hides the panel as it was left; the first show opens the week agenda.
 - Panel keys now receive the keystrokes the platform actually sends (spacebar, shifted letters): =SPC= preview, =L= recenter, =I/O/X= clock, =B= bulk dispatch, =v SPC= reset and =_= effort filter work from the keyboard. Completing a =v= or =B= prefix clears it, its which-key table appears after the usual delay without mouse motion, and span switches keep today (or the =f=/=b= shift) as their anchor instead of the span start.
 - The panel header shows the span range, week number and view-date shift in place of the =Agenda=/=TODOs= tab buttons and the selected-row shift markers. Day groups mark =(today)=/=(yesterday)=/=(tomorrow)= in muted text.
@@ -41,24 +50,6 @@ The file is written in Org syntax, like the rest of the project documentation (=
 - Agenda operations no longer fail with =no entry starts at byte N= after a length-changing edit above the entry (for example rewriting =#+PRIORITIES: 1 64 4=): saving a buffer refreshes the panel hits, and each remote operation re-resolves its entry against the current text (offset, then =:ID:=, then level + title) before applying. Errors from the Org parser no longer carry a crate prefix (=Priority Number(5) is outside the declared #+PRIORITIES: range=).
 - Prefilled prompts (stuck matcher, agenda filter, tags) put the caret at the end of the suggested text instead of the start.
 - Span agenda views no longer contain selectable invisible rows: deadline occurrences after the span end contribute only their in-span warning days, and motion cannot walk past the last rendered row. Moving up to a day's first row keeps that day's header on screen.
-
-** [[compare:v0.7.0...v0.8.0][0.8.0]] -- 2026-12-22
-
-*** Added
-
-- =keymap_profile = "system"= selects platform-convention shortcuts (Cmd on macOS, Ctrl elsewhere, =F11= for focus mode outside macOS) for users who want Org without Emacs-style keys. =emacs= stays the default. The full tables for both profiles are in =docs/keybindings.org=. The command palette now also matches command descriptions, not only command names, in either profile.
-
-*** Changed
-
-- Personal spell dictionaries are per-language word sets in =config_dir/enchant/<Lang>.dic= and =config_dir/orgpaper/spell/<Lang>.dic=. The shared =user-dictionary.txt= overlay is removed. The file stays on disk. Words stored only there are no longer recognized. Move them into a per-language file to keep them.
-- The generated =init.org= Keybindings section now says to save with =C-x C-s= and notes that subsequent shortcuts use the selected keymap profile. The first-run =welcome.org= carries =#+version:= with the app version, like =init.org=, and its Welcome section points users who do not know Emacs shortcuts to the =system= keymap profile in Settings.
-
-*** Fixed
-
-- =C-k= (kill-line) inside a table no longer crashes the app. It killed to the end of the line, deleting the closing pipe and merging the next row into the cell, and painting then handed GPUI a line containing a newline. Kill-line in a table cell now stops at the end of the cell content. Table painting also replaces newlines in cell text with spaces before shaping, so a malformed row cannot crash the app.
-- Table columns no longer right-align because of keybinding text such as =C-x <right>=. The alignment-cookie parser accepted a leading =r=/=l=/=c= and ignored the rest, so =<right>= forced right alignment (and =<left>= left) on its column. A cookie is now only an optional alignment letter followed by digits.
-- The editor context menu's submenu rows (=Insert ›=, =Spelling ›=) no longer paint in the default text color. The rows set no text color, which is near-black on the Graphite background; they now use the theme ink color like every other row.
-- =split-window-below= now works in the =system= profile (=Cmd+Shift+Backslash= on macOS, =Ctrl+Shift+Backslash= elsewhere). GPUI on Linux drops Shift for single-character symbol keys, so the chord arrives as =|= with no shift flag. The shifted-symbol table in =canonical_key= had no backslash/bar pair, so the normalized chord matched no binding. Backslash plus Shift now canonicalizes to =|= with shift, as the other shifted symbols do. The =C-?= redo binding is written in canonical form too.
 
 ** [[compare:v0.6.0...v0.7.0][0.7.0]] -- 2026-12-22
 
