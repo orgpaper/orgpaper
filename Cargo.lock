@@ -3684,6 +3684,7 @@ dependencies = [
 [[package]]
 name = "orgpaper-core"
 version = "0.5.0"
+source = "git+https://github.com/orgpaper/orgpaper-core?tag=v0.5.0#84244b64a4d444503c9df6d49a40cd796f76f5d8"
 dependencies = [
  "orgcst",
  "regex",

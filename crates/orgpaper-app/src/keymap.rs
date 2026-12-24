@@ -821,7 +821,7 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         (vec![C::ctrl("x"), C::new("v")], Cmd::ShrinkWindow),
         (vec![C::ctrl("x"), C::shift("+")], Cmd::BalanceWindows),
         // Agenda/sidebar/inspector keys for Keymap::new(); the
-        // workspace builds via new_with_keys, which binds these
+        // workspace builds via new_for_profile, which binds these
         // only when explicitly set in config.
         (vec![C::ctrl("c"), C::new("a")], Cmd::AgendaDispatch),
         (vec![C::ctrl("c"), C::new("s")], Cmd::SidebarToggle),
@@ -1025,22 +1025,12 @@ impl Keymap {
         self.profile
     }
 
-    /// Emacs profile plus sidebar/inspector/agenda toggle sequences
-    /// from config — bound *only* when the user set them explicitly
-    /// in `init.org` (`sidebar_key` / `inspector_key` /
-    /// `agenda_key`). With no explicit setting there is no
-    /// keybinding at all (the toggles remain available from the
-    /// modeline and the command palette).
-    pub fn new_with_keys(
-        agenda_seq: Option<Vec<Chord>>,
-        sidebar_seq: Option<Vec<Chord>>,
-        inspector_seq: Option<Vec<Chord>>,
-    ) -> Keymap {
-        Keymap::new_for_profile(KeymapProfile::Emacs, agenda_seq, sidebar_seq, inspector_seq)
-    }
-
-    /// Keymap for `profile`, plus the opt-in toggle sequences (same
-    /// rule as [`Keymap::new_with_keys`]).
+    /// Keymap for `profile`, plus the opt-in toggle sequences from
+    /// config — the agenda/sidebar/inspector keys bind *only* when
+    /// the user set them explicitly in `init.org` (`agenda_key` /
+    /// `sidebar_key` / `inspector_key`). With no explicit setting
+    /// there is no keybinding at all (the toggles remain available
+    /// from the modeline and the command palette).
     pub fn new_for_profile(
         profile: KeymapProfile,
         agenda_seq: Option<Vec<Chord>>,
@@ -1227,11 +1217,12 @@ mod tests {
     #[test]
     fn toggle_keys_bound_only_when_explicit() {
         // No explicit config: C-c a/s/i must not toggle anything.
-        let mut km = Keymap::new_with_keys(None, None, None);
+        let mut km = Keymap::new_for_profile(KeymapProfile::Emacs, None, None, None);
         assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
         assert_eq!(km.feed(Chord::new("s")), KeyOutcome::Unhandled);
         // Explicit sidebar key binds; the others stay unbound.
-        let mut km = Keymap::new_with_keys(None, parse_key_seq("C-c s"), None);
+        let mut km =
+            Keymap::new_for_profile(KeymapProfile::Emacs, None, parse_key_seq("C-c s"), None);
         assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
         assert_eq!(
             km.feed(Chord::new("s")),
