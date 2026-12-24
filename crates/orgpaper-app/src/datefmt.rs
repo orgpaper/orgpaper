@@ -87,6 +87,65 @@ impl DateLocale {
     }
 }
 
+/// English weekday abbreviation (Org file format stays English
+/// regardless of the display locale).
+pub fn weekday_abbr(d: Date) -> &'static str {
+    match d.weekday() {
+        orgpaper_core::date::Weekday::Mon => "Mon",
+        orgpaper_core::date::Weekday::Tue => "Tue",
+        orgpaper_core::date::Weekday::Wed => "Wed",
+        orgpaper_core::date::Weekday::Thu => "Thu",
+        orgpaper_core::date::Weekday::Fri => "Fri",
+        orgpaper_core::date::Weekday::Sat => "Sat",
+        orgpaper_core::date::Weekday::Sun => "Sun",
+    }
+}
+
+/// One timestamp chip: `<2026-12-23 Wed>`.
+pub fn timestamp_chip(d: Date) -> String {
+    format!(
+        "<{:04}-{:02}-{:02} {}>",
+        d.year,
+        d.month,
+        d.day,
+        weekday_abbr(d)
+    )
+}
+
+/// Result of parsing a date answer typed at a planning prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateInput {
+    Date(Date),
+    Clear,
+    Invalid,
+}
+
+/// Parse a planning-prompt answer: empty clears, `today` /
+/// `tomorrow`, `+Nw` / `+Nd` relative to `today`, or an ISO date.
+pub fn parse_date_input(s: &str, today: Date) -> DateInput {
+    let t = s.trim();
+    if t.is_empty() {
+        return DateInput::Clear;
+    }
+    match t {
+        "today" => return DateInput::Date(today),
+        "tomorrow" => return DateInput::Date(today.add_days(1)),
+        _ => {}
+    }
+    if let Some(rest) = t.strip_prefix('+') {
+        if let Some(n) = rest.strip_suffix('w').and_then(|n| n.parse::<i64>().ok()) {
+            return DateInput::Date(today.add_days(n * 7));
+        }
+        if let Some(n) = rest.strip_suffix('d').and_then(|n| n.parse::<i64>().ok()) {
+            return DateInput::Date(today.add_days(n));
+        }
+    }
+    match Date::parse(t) {
+        Some(d) => DateInput::Date(d),
+        None => DateInput::Invalid,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +173,31 @@ mod tests {
         assert_eq!(DateLocale::from_id(""), DateLocale::EN_US);
         assert_eq!(DateLocale::from_id("POSIX"), DateLocale::EN_US);
         assert_eq!(DateLocale::from_id("en"), DateLocale::EN_US);
+    }
+
+    #[test]
+    fn parse_date_input_forms() {
+        let today = d(2026, 12, 23);
+        assert_eq!(parse_date_input("", today), DateInput::Clear);
+        assert_eq!(parse_date_input("  ", today), DateInput::Clear);
+        assert_eq!(parse_date_input("today", today), DateInput::Date(today));
+        assert_eq!(
+            parse_date_input("tomorrow", today),
+            DateInput::Date(d(2026, 12, 24))
+        );
+        assert_eq!(
+            parse_date_input("+1w", today),
+            DateInput::Date(d(2026, 12, 30))
+        );
+        assert_eq!(
+            parse_date_input("+3d", today),
+            DateInput::Date(d(2026, 12, 26))
+        );
+        assert_eq!(
+            parse_date_input("2026-12-16", today),
+            DateInput::Date(d(2026, 12, 16))
+        );
+        assert_eq!(parse_date_input("next friday", today), DateInput::Invalid);
+        assert_eq!(timestamp_chip(today), "<2026-12-23 Wed>");
     }
 }

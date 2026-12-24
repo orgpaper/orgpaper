@@ -1464,6 +1464,10 @@ pub struct EditorView {
     pub context_menu_target: Option<WeakEntity<crate::workspace::WorkspaceView>>,
     pub scroll_y: f32,
     last_layout: Option<Rc<LayoutCache>>,
+    /// Center the caret after the next paint (whose fresh layout
+    /// replaces `last_layout`); used when the buffer just switched
+    /// and the cached layout still describes the previous buffer.
+    pending_center_caret: bool,
     selecting: bool,
     /// Active double/triple-click drag extension: (unit, start, end)
     /// of the originally selected unit while the button is held.
@@ -1638,6 +1642,7 @@ impl EditorView {
             shape_cache: HashMap::new(),
             scroll_y: 0.0,
             last_layout: None,
+            pending_center_caret: false,
             selecting: false,
             click_drag: None,
             marked_range: None,
@@ -4221,6 +4226,13 @@ impl EditorView {
         self.table_nav = None;
         self.last_was_kill = false;
         self.yank_span = None;
+        cx.notify();
+    }
+
+    /// Ask for the caret to be centered after the next paint
+    /// (the paint's fresh layout is what `center_caret` needs).
+    pub fn center_caret_deferred(&mut self, cx: &mut Context<Self>) {
+        self.pending_center_caret = true;
         cx.notify();
     }
 
@@ -8140,6 +8152,10 @@ impl Element for EditorElement {
                 paint_layout(view, &prepaint.cache, bounds, window, cx)
             });
             view.last_layout = Some(prepaint.cache.clone());
+            if view.pending_center_caret {
+                view.pending_center_caret = false;
+                view.center_caret(cx);
+            }
         });
     }
 }

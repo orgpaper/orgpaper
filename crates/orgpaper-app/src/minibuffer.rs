@@ -9,15 +9,17 @@ use std::path::PathBuf;
 
 use gpui::{
     App, Bounds, Context, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, Styled, TextRun,
-    UTF16Selection, Window, actions, div, point, px, size,
+    FocusHandle, Focusable, FontWeight, GlobalElementId, InspectorElementId, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    Style, Styled, TextRun, UTF16Selection, Window, actions, div, point, px, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use orgpaper_core::date::Date;
 use orgpaper_core::spell::LanguageId;
 
+use crate::datefmt::{DateInput, parse_date_input, timestamp_chip};
 use crate::theme::Theme;
 
 actions!(
@@ -91,8 +93,6 @@ pub enum Payload {
     SpellBufferOnly,
     /// Spell-language confirm step: write `#+SPELL_LANGUAGES`.
     SpellSaveToFile,
-    /// Agenda dispatcher key (`a`, `t`, `T`, `m`, … or a custom key).
-    AgendaDispatchKey(String),
     /// TODO keyword chosen for an agenda hit (`None` = no keyword).
     AgendaTodo(Option<String>),
     /// TODO keyword chosen for the dispatcher `T` view.
@@ -166,6 +166,81 @@ pub struct MiniState {
     /// `payload_frecency_key` -> (decayed count, last-used unix)),
     /// supplied by the workspace at open; drives candidate order.
     pub frecency: HashMap<String, (f64, i64)>,
+    /// `Some(today)` for date prompts (schedule/deadline/goto):
+    /// the row then shows a live timestamp chip resolved from the
+    /// input (empty input previews `today`).
+    pub date_today: Option<Date>,
+    /// Date a Shift+arrow session in a date prompt started from;
+    /// the chip shows the cumulative shift from it (omitted back
+    /// at the start date). Set lazily by the first Shift+arrow.
+    pub date_base: Option<Date>,
+}
+
+/// Split a confirm prompt like `Save? (s)ave all (d)iscard (c)ancel`
+/// into its label (`Save?`) and clickable options
+/// (`('s', "save all")`, …). Prompts that do not consist entirely of
+/// single-letter `(x)label` options yield no options.
+pub fn confirm_options_from_prompt(prompt: &str) -> (String, Vec<(char, String)>) {
+    let bytes = prompt.as_bytes();
+    let mut options: Vec<(char, String)> = Vec::new();
+    let mut i = 0usize;
+    let mut first_paren: Option<usize> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            if first_paren.is_none() {
+                first_paren = Some(i);
+            }
+            // Expect: '(' <key> ')' <label…> up to the next '('.
+            if i + 2 >= bytes.len() || bytes[i + 2] != b')' || !bytes[i + 1].is_ascii_alphabetic() {
+                return (prompt.trim_end().to_string(), Vec::new());
+            }
+            let key = bytes[i + 1] as char;
+            let rest_start = i + 3;
+            let mut end = rest_start;
+            while end < bytes.len() && bytes[end] != b'(' {
+                end += 1;
+            }
+            let rest = prompt[rest_start..end].trim();
+            // Labels stay lowercase: the option key is drawn bold
+            // (a bold capital would suggest Shift+key).
+            let label = format!("{key}{rest}");
+            options.push((key, label));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    match first_paren {
+        Some(start) if options.len() >= 2 && start > 0 => {
+            (prompt[..start].trim_end().to_string(), options)
+        }
+        _ => (prompt.trim_end().to_string(), Vec::new()),
+    }
+}
+
+/// The live timestamp chip for a date prompt input (empty previews
+/// `today`; unparseable input shows no chip). With a shift-session
+/// `base`, the chip carries the cumulative shift (`+2d`/`-1d`)
+/// unless the input is back at the base date.
+pub fn date_chip_text(input: &str, today: Date, base: Option<Date>) -> Option<String> {
+    match parse_date_input(input, today) {
+        DateInput::Date(d) => {
+            let chip = timestamp_chip(d);
+            match base {
+                Some(b) => {
+                    let delta = d.to_days() - b.to_days();
+                    if delta != 0 {
+                        Some(format!("{chip} {delta:+}d"))
+                    } else {
+                        Some(chip)
+                    }
+                }
+                None => Some(chip),
+            }
+        }
+        DateInput::Clear => Some(timestamp_chip(today)),
+        DateInput::Invalid => None,
+    }
 }
 
 /// Frecency key for a candidate payload, shared by sorting here
@@ -230,6 +305,8 @@ impl MiniState {
             spell_chosen: Vec::new(),
             spell_buffer_id: None,
             frecency: HashMap::new(),
+            date_today: None,
+            date_base: None,
         }
     }
 
@@ -242,6 +319,8 @@ impl MiniState {
         self.prompt = prompt.into();
         self.spell_chosen.clear();
         self.spell_buffer_id = None;
+        self.date_today = None;
+        self.date_base = None;
         self.input.clear();
         self.candidates = candidates;
         self.selected = 0;
@@ -262,6 +341,8 @@ impl MiniState {
         self.prompt = prompt.into();
         self.spell_chosen.clear();
         self.spell_buffer_id = None;
+        self.date_today = None;
+        self.date_base = None;
         self.input = input;
         self.candidates = candidates;
         self.selected = 0;
@@ -638,6 +719,42 @@ impl MinibufferView {
         self.accept_callback = Some(cb);
     }
 
+    /// Enable (or disable) the live date chip for the open prompt.
+    pub fn set_date_today(&mut self, today: Option<Date>, cx: &mut Context<Self>) {
+        self.state.date_today = today;
+        self.state.date_base = None;
+        cx.notify();
+    }
+
+    /// Shift+arrows inside a date prompt: move the parsed date by
+    /// `delta` days (empty/unparseable input starts from `today`),
+    /// rewritten as an ISO date so repeated presses accumulate.
+    pub fn shift_date_input(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let Some(today) = self.state.date_today else {
+            return;
+        };
+        let base = match parse_date_input(&self.state.input, today) {
+            DateInput::Date(d) => d,
+            _ => today,
+        };
+        // The first Shift+arrow of a session remembers the date
+        // it started from; the chip shows the cumulative shift.
+        if self.state.date_base.is_none() {
+            self.state.date_base = Some(base);
+        }
+        let shifted = base.add_days(delta);
+        self.state.input = format!(
+            "{:04}-{:02}-{:02}",
+            shifted.year, shifted.month, shifted.day
+        );
+        self.head = self.state.input.len();
+        self.anchor = self.head;
+        self.selection_active = false;
+        self.marked = None;
+        self.state.selected = 0;
+        cx.notify();
+    }
+
     pub fn set_search_provider(
         &mut self,
         provider: std::sync::Arc<dyn Fn(&str) -> Vec<Candidate> + Send + Sync>,
@@ -657,12 +774,24 @@ impl MinibufferView {
             if let Some(provider) = &self.search_provider {
                 let cands = provider(&self.state.input.clone());
                 self.state.candidates = cands;
-                self.state.refilter();
+                // The provider already filtered (title search, or
+                // body search for `b:` queries whose hits' titles
+                // need not contain the query at all): every
+                // candidate stays, in provider order. A generic
+                // `refilter` here would fuzzy-match the full input
+                // (`b:kubernetes`) against titles and drop the hits.
+                let n = self.state.candidates.len();
+                self.state.filtered = (0..n).collect();
+                if self.state.selected >= n {
+                    self.state.selected = 0;
+                }
             }
         }
     }
 
     fn set_input(&mut self, text: String, caret: usize) {
+        // Manual editing ends any Shift+arrow date session.
+        self.state.date_base = None;
         self.state.input = text;
         self.anchor = caret;
         self.head = caret;
@@ -851,6 +980,13 @@ impl MinibufferView {
         let (a, b) = self.selection_range();
         self.replace(a, b, &clean);
         window.notify_text_input_changed(&self.focus_handle);
+    }
+
+    /// Prefill the open prompt with `text`, caret at the end (the
+    /// stuck-projects matcher, the agenda filter and the tags
+    /// prompt start from a suggested value the user extends).
+    pub fn prefill(&mut self, text: String) {
+        self.set_input_text(text, false);
     }
 
     /// Replace the input text programmatically (Tab completion,
@@ -1555,21 +1691,91 @@ impl Render for MinibufferView {
         if !counter_label.is_empty() {
             input_row = input_row.child(div().flex_none().text_color(t.muted).child(counter_label));
         }
-        let input_row = input_row
-            .child(
+        // Confirm prompts render their `(s)ave …` options as
+        // buttons (modeline-button style: chip background, hover
+        // selection, pointer) with the answer key bold lowercase
+        // inside; date prompts show the timestamp resolved from
+        // the input as a chip after it.
+        let (prompt_label, confirm_opts) = if self.state.mode == MiniMode::Confirm {
+            confirm_options_from_prompt(&prompt)
+        } else {
+            (prompt.trim_end().to_string(), Vec::new())
+        };
+        let date_chip = self
+            .state
+            .date_today
+            .and_then(|today| date_chip_text(&self.state.input, today, self.state.date_base));
+        let mut input_row = input_row.child(
+            div()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .truncate()
+                .text_color(t.muted)
+                .child(prompt_label),
+        );
+        for (key, label) in confirm_opts {
+            let entity2 = cx.entity();
+            // Labels start with the (ASCII) key letter; the rest
+            // renders in the regular weight next to the bold key.
+            let rest = label[1..].to_string();
+            let opt = div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .px(px(crate::theme::space(2.0)))
+                .py(px(2.0))
+                .rounded_sm()
+                .bg(t.chip_bg)
+                .text_color(t.ink)
+                .cursor_pointer()
+                .id(format!("confirm-opt-{key}"))
+                .hover(|s| s.bg(t.selection))
+                .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                    let cb = entity2.read(cx).accept_callback.clone();
+                    entity2.update(cx, |view, cx| {
+                        view.state.input = key.to_string();
+                        cx.notify();
+                    });
+                    if let Some(cb) = cb {
+                        cb(window, cx);
+                    }
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::BOLD)
+                        .child(key.to_string()),
+                )
+                .child(div().flex_none().child(rest));
+            input_row = input_row.child(opt);
+        }
+        let input_slot = if date_chip.is_some() {
+            div()
+                .flex_shrink(1.0)
+                .min_w(px(140.0))
+                .child(MbInputElement { view: cx.entity() })
+        } else {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(MbInputElement { view: cx.entity() })
+        };
+        input_row = input_row.child(input_slot);
+        if let Some(chip_text) = date_chip {
+            input_row = input_row.child(
                 div()
-                    .flex_shrink(1.0)
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_color(t.muted)
-                    .child(prompt.trim_end().to_string()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(MbInputElement { view: cx.entity() }),
+                    .flex_none()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded_sm()
+                    .bg(t.chip_bg)
+                    .text_color(t.ink)
+                    .child(format!("=> {chip_text}")),
             );
+        }
+        let input_row = input_row;
 
         let entity = cx.entity();
         let row_count = candidates.len();
@@ -2239,5 +2445,60 @@ mod tests {
         st.input = "uk".into();
         st.refilter();
         assert_eq!(st.accept(), Some(Payload::SpellLanguage(lid("uk_UA"))));
+    }
+
+    #[test]
+    fn confirm_options_parse_save_prompts() {
+        let (label, opts) =
+            confirm_options_from_prompt("Save modified buffers? (s)ave all (d)iscard (c)ancel");
+        assert_eq!(label, "Save modified buffers?");
+        assert_eq!(
+            opts,
+            vec![
+                ('s', "save all".to_string()),
+                ('d', "discard".to_string()),
+                ('c', "cancel".to_string()),
+            ]
+        );
+        let (label, opts) =
+            confirm_options_from_prompt("Save modified buffer? (s)ave (d)iscard (c)ancel");
+        assert_eq!(label, "Save modified buffer?");
+        assert_eq!(opts.len(), 3);
+        // Non-option parentheticals stay plain text.
+        let (label, opts) = confirm_options_from_prompt("Create directory? (y or n) ");
+        assert!(opts.is_empty(), "{opts:?}");
+        assert_eq!(label, "Create directory? (y or n)");
+    }
+
+    #[test]
+    fn date_chip_resolves_input() {
+        let today = Date::new(2026, 12, 23).unwrap();
+        assert_eq!(
+            date_chip_text("", today, None).as_deref(),
+            Some("<2026-12-23 Wed>")
+        );
+        assert_eq!(
+            date_chip_text("2026-12-16", today, None).as_deref(),
+            Some("<2026-12-16 Wed>")
+        );
+        assert_eq!(
+            date_chip_text("+1w", today, None).as_deref(),
+            Some("<2026-12-30 Wed>")
+        );
+        assert_eq!(date_chip_text("junk", today, None), None);
+        // Shift-session base: cumulative shift shows, returning to
+        // the base date drops the suffix again.
+        assert_eq!(
+            date_chip_text("2026-12-24", today, Some(today)).as_deref(),
+            Some("<2026-12-24 Thu> +1d")
+        );
+        assert_eq!(
+            date_chip_text("2026-12-22", today, Some(today)).as_deref(),
+            Some("<2026-12-22 Tue> -1d")
+        );
+        assert_eq!(
+            date_chip_text("2026-12-23", today, Some(today)).as_deref(),
+            Some("<2026-12-23 Wed>")
+        );
     }
 }
