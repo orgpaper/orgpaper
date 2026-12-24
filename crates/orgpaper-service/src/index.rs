@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use orgpaper_core::model::{Entry, Priority, TimestampData};
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const SEP: char = '\u{1f}';
 
 pub struct Index {
@@ -53,6 +53,12 @@ fn entry_to_row(e: &Entry) -> rusqlite::Result<EntryRow> {
         body_timestamps: serde_json::to_string(&e.body_timestamps).map_err(to_rusqlite)?,
         id: e.id.clone(),
         effort: e.effort.clone(),
+        running_clock: e
+            .running_clock
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_rusqlite)?,
     })
 }
 
@@ -82,6 +88,7 @@ struct EntryRow {
     body_timestamps: String,
     id: Option<String>,
     effort: Option<String>,
+    running_clock: Option<String>,
 }
 
 fn split_tags(s: &str) -> Vec<String> {
@@ -133,10 +140,11 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         .unwrap_or_default(),
         id: r.get("id")?,
         effort: r.get("effort")?,
+        running_clock: de_ts(r.get("running_clock")?)?,
     })
 }
 
-const ENTRY_COLS: &str = "file, start, heading_end, subtree_end, level, todo, is_done, commented, priority, title, tags_all, tags_own, scheduled, deadline, closed, properties, properties_inherited, doc_priority_default, body_timestamps, id, effort";
+const ENTRY_COLS: &str = "file, start, heading_end, subtree_end, level, todo, is_done, commented, priority, title, tags_all, tags_own, scheduled, deadline, closed, properties, properties_inherited, doc_priority_default, body_timestamps, id, effort, running_clock";
 
 /// One FTS body-search result.
 pub struct BodyHit {
@@ -184,7 +192,8 @@ impl Index {
                    properties TEXT NOT NULL DEFAULT '[]',
                    properties_inherited TEXT NOT NULL DEFAULT '[]',
                    doc_priority_default TEXT,
-                   body_timestamps TEXT NOT NULL DEFAULT '[]', id TEXT, effort TEXT
+                   body_timestamps TEXT NOT NULL DEFAULT '[]', id TEXT, effort TEXT,
+                   running_clock TEXT
                  );
                  CREATE INDEX idx_entries_file ON entries(file);
                  CREATE INDEX idx_entries_id ON entries(id);
@@ -236,7 +245,7 @@ impl Index {
                 let row = entry_to_row(e).map_err(|e| e.to_string())?;
                 conn.execute(
                     &format!(
-                        "INSERT INTO entries({ENTRY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)"
+                        "INSERT INTO entries({ENTRY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)"
                     ),
                     params![
                         row.file.display().to_string(),
@@ -260,6 +269,7 @@ impl Index {
                         row.body_timestamps,
                         row.id,
                         row.effort,
+                        row.running_clock,
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -391,9 +401,10 @@ impl Index {
     }
 
     /// Full-text search over entry bodies (FTS5). Every whitespace
-    /// term must match; results carry a snippet and the byte offset
-    /// of the first hit in the file, ordered by (file, start) for a
-    /// stable result set.
+    /// term must match as a token prefix (partial words match, as
+    /// in Emacs `org-search-view` substring search); results carry
+    /// a snippet and the byte offset of the first hit in the file,
+    /// ordered by (file, start) for a stable result set.
     pub fn search_body(&self, query: &str) -> Vec<BodyHit> {
         let terms: Vec<String> = query.split_whitespace().map(|s| s.to_string()).collect();
         if terms.is_empty() {
@@ -401,7 +412,7 @@ impl Index {
         }
         let expr = terms
             .iter()
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" ");
         // Entry lookup first: `all_entries` takes the same lock, so
@@ -516,6 +527,11 @@ mod tests {
             hits[0].snippet
         );
         assert_eq!(&src[hits[0].offset..hits[0].offset + 10], "kubernetes");
+        // Partial words match as token prefixes (substring-style).
+        let hits = idx.search_body("kube");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&src[hits[0].offset..hits[0].offset + 4], "kube");
+        assert_eq!(idx.search_entries("shi").len(), 1);
         idx.delete_file(&file).unwrap();
         assert!(idx.all_entries().is_empty());
         let _ = std::fs::remove_dir_all(&dir);

@@ -12,5 +12,6 @@ pub use config::{
 };
 pub use index::BodyHit;
 pub use service::{
-    AgendaHit, AgendaQuery, FileEntry, OrgService, PlanningSlot, ServiceEvent, now_utc,
+    AgendaHit, AgendaQuery, FileEntry, OrgService, PlanningSlot, RunningClock, ServiceEvent,
+    now_utc,
 };

@@ -62,6 +62,20 @@ pub struct AgendaHit {
     /// Title of the level-1 ancestor (the entry itself at level 1);
     /// drives the `^` top-headline agenda filter.
     pub top_headline: String,
+    /// Absolute minutes (`TimestampData::absolute_minutes`) of the
+    /// entry's running CLOCK start, when a clock is running on it.
+    pub clock_started_minutes: Option<i64>,
+}
+
+/// One running (unclosed) clock across the indexed Org files, for
+/// the modeline indicator. Survives reload: it is read back from
+/// the indexed `CLOCK:` line, not from session state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningClock {
+    pub title: String,
+    pub entry_ref: EntryRef,
+    /// Absolute minutes of the CLOCK start stamp.
+    pub started_minutes: i64,
 }
 
 /// Which planning slot an operation targets.
@@ -414,7 +428,7 @@ impl OrgService {
     /// resolution). Setup chains are depth-capped and cycle-safe;
     /// an unreadable or cyclic setup file leaves the global config
     /// in effect (the file still indexes).
-    fn effective_core_config(&self, path: &Path, text: &str) -> CoreConfig {
+    pub fn effective_core_config(&self, path: &Path, text: &str) -> CoreConfig {
         let base = self.config().core.clone();
         let mut visited: HashSet<PathBuf> = HashSet::new();
         visited.insert(canon_path(path));
@@ -926,6 +940,10 @@ impl OrgService {
                     time_label,
                     effort: e.effective_effort().map(|s| s.to_string()),
                     top_headline: top_headline_title(entries, it.entry),
+                    clock_started_minutes: e
+                        .running_clock
+                        .as_ref()
+                        .and_then(|t| t.absolute_minutes()),
                 }
             })
             .collect()
@@ -957,23 +975,6 @@ impl OrgService {
 
     pub fn search_entries(&self, query: &str) -> Vec<Entry> {
         self.index.search_entries(query)
-    }
-
-    /// Persist the last-used agenda view key (sticky-lite).
-    pub fn save_agenda_state(&self, key: &str) {
-        let p = self.locations.agenda_state_file();
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&p, format!("{key}\n"));
-    }
-
-    /// The last-used agenda view key, if any.
-    pub fn load_agenda_state(&self) -> Option<String> {
-        let p = self.locations.agenda_state_file();
-        let s = std::fs::read_to_string(p).ok()?;
-        let key = s.trim().to_string();
-        if key.is_empty() { None } else { Some(key) }
     }
 
     /// Full-text body search (`b:` in the search prompt).
@@ -1061,6 +1062,24 @@ impl OrgService {
 
     pub fn entry_by_id(&self, id: &str) -> Option<Entry> {
         self.index.entry_by_id(id)
+    }
+
+    /// Every running clock in the indexed files, oldest first.
+    pub fn running_clocks(&self) -> Vec<RunningClock> {
+        let entries = self.index.all_entries();
+        let mut out: Vec<RunningClock> = entries
+            .iter()
+            .filter_map(|e| {
+                let started_minutes = e.running_clock.as_ref()?.absolute_minutes()?;
+                Some(RunningClock {
+                    title: e.title.clone(),
+                    entry_ref: EntryRef::from_entry(e),
+                    started_minutes,
+                })
+            })
+            .collect();
+        out.sort_by_key(|c| c.started_minutes);
+        out
     }
 
     // -- links --------------------------------------------------------------
@@ -1189,6 +1208,38 @@ impl OrgService {
         Ok(CoreConfig::sequences_from_orgcst(
             doc.config().todo_sequences(),
         ))
+    }
+
+    /// Every TODO keyword usable in agenda views: the global
+    /// config's sequences plus each agenda file's effective
+    /// sequences (file `#+TODO:` over setup-file over global),
+    /// deduplicated in first-seen order. For the dispatcher `T`
+    /// picker, which has no single file.
+    pub fn all_todo_keywords(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut add = |kw: &str| {
+            if seen.insert(kw.to_string()) {
+                out.push(kw.to_string());
+            }
+        };
+        for seq in &self.config().core.todo {
+            for kw in seq.all_keywords() {
+                add(&kw);
+            }
+        }
+        let cfg = self.config();
+        for f in &cfg.agenda_files {
+            let p = resolve_org_path(&cfg.org_dir, &f.display().to_string());
+            if let Ok(seqs) = self.file_todo_sequences(&p) {
+                for seq in &seqs {
+                    for kw in seq.all_keywords() {
+                        add(&kw);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn entry_has_running_clock(&self, path: &Path, start: usize) -> bool {
@@ -1586,7 +1637,10 @@ impl OrgService {
     }
 
     /// Move the entry at `start` in `src` under `dest_headline` (or to the
-    /// end of `dest` when `None`), releveling as Org does on refile.
+    /// end of `dest` when `None`), releveling as Org does on refile. A
+    /// `dest` file that does not exist yet is created (entry at top
+    /// level); a named headline that is not in an existing `dest` is
+    /// an error, as the picker only offers existing headings.
     pub fn refile_entry(
         &self,
         src: &Path,
@@ -1604,9 +1658,17 @@ impl OrgService {
             .clone();
         let subtree = src_text[entry.start..entry.subtree_end].to_string();
 
-        let (dest_text, dest_hash) = self.read_file(dest)?;
+        // A destination that does not exist yet is created by the
+        // write below (with the entry at top level), mirroring
+        // `archive_entry`'s missing-archive-file handling.
+        let dest_missing = !dest.exists();
+        let (dest_text, dest_hash) = if dest_missing {
+            (String::new(), fsio::hash_text(""))
+        } else {
+            self.read_file(dest)?
+        };
         let dest_entries = parse_entries(&dest_text, dest, &self.config().core);
-        let (insert_at, level) = match dest_headline {
+        let (insert_at, level) = match dest_headline.filter(|_| !dest_missing) {
             Some(title) => {
                 let found = dest_entries
                     .iter()
@@ -1893,42 +1955,14 @@ fn top_headline_title(entries: &[Entry], idx: usize) -> String {
 }
 
 /// The entry's own-section-plus-subtree text between the heading
-/// line and the subtree end, minus the planning line and the
-/// PROPERTIES drawer — the FTS body. Raw (un-normalized) so byte
-/// offsets into the file stay meaningful.
+/// line and the subtree end — the FTS body. Kept verbatim (planning
+/// line and PROPERTIES drawer included) so byte offsets into the
+/// file stay meaningful: `search_body` derives the caret offset of
+/// a hit as `heading_end + index in this body`.
 fn entry_body(text: &str, e: &Entry) -> String {
-    let slice = text
-        .get(e.heading_end.min(text.len())..e.subtree_end.min(text.len()))
-        .unwrap_or("");
-    let mut lines = slice.lines();
-    let mut kept: Vec<&str> = Vec::new();
-    let mut first = true;
-    let mut in_properties = false;
-    for line in &mut lines {
-        let t = line.trim_start();
-        if first {
-            first = false;
-            let up = t.to_ascii_uppercase();
-            if up.starts_with("SCHEDULED:")
-                || up.starts_with("DEADLINE:")
-                || up.starts_with("CLOSED:")
-            {
-                continue;
-            }
-        }
-        if in_properties {
-            if t.eq_ignore_ascii_case(":END:") {
-                in_properties = false;
-            }
-            continue;
-        }
-        if t.eq_ignore_ascii_case(":PROPERTIES:") {
-            in_properties = true;
-            continue;
-        }
-        kept.push(line);
-    }
-    kept.join("\n")
+    text.get(e.heading_end.min(text.len())..e.subtree_end.min(text.len()))
+        .unwrap_or("")
+        .to_string()
 }
 
 /// `#+SETUPFILE:` targets declared before the first heading,
@@ -1941,11 +1975,11 @@ fn setup_files_of(text: &str, of_file: &Path) -> Vec<PathBuf> {
         if t.starts_with('*') {
             break;
         }
-        if t.get(..11)
-            .map(|p| p.eq_ignore_ascii_case("#+setupfile"))
+        if t.get(..12)
+            .map(|p| p.eq_ignore_ascii_case("#+setupfile:"))
             .unwrap_or(false)
         {
-            let raw = t[11..].trim().trim_matches('"').trim();
+            let raw = t[12..].trim().trim_matches('"').trim();
             if raw.is_empty() {
                 continue;
             }
@@ -2388,6 +2422,208 @@ mod tests {
         assert!(err.contains("not a directory"), "{err}");
         // ...including as a missing intermediate component.
         assert!(svc.make_directory(&file.join("sub")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setupfile_todo_vocabulary_applies() {
+        let dir = tempdir("setupfile");
+        std::fs::write(
+            dir.join("setup.org"),
+            "#+TODO: TODO(t) NEXT(n) WAIT(w@/!) | DONE(d) CANCELED(c)\n",
+        )
+        .unwrap();
+        let file = dir.join("tasks.org");
+        std::fs::write(
+            &file,
+            "#+SETUPFILE: setup.org\n* WAIT Blocked\n* CANCELED Dead\n",
+        )
+        .unwrap();
+        let svc = test_service(&dir);
+        let seqs = svc.file_todo_sequences(&file).unwrap();
+        let kws: Vec<String> = seqs.iter().flat_map(|s| s.all_keywords()).collect();
+        assert!(kws.iter().any(|k| k == "WAIT"), "{kws:?}");
+        assert!(kws.iter().any(|k| k == "DONE"), "{kws:?}");
+        assert!(kws.iter().any(|k| k == "CANCELED"), "{kws:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn running_clocks_and_hit_clock_minutes() {
+        let dir = tempdir("runclock");
+        std::fs::write(
+            dir.join("tasks.org"),
+            "* NEXT Clocked task\n:LOGBOOK:\nCLOCK: [2026-12-24 Thu 09:00]\n:END:\n* TODO Plain\n* TODO Closed\n:LOGBOOK:\nCLOCK: [2026-12-24 Thu 09:00]--[2026-12-24 Thu 10:00] =>  1:00\n:END:\n",
+        )
+        .unwrap();
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        let clocks = svc.running_clocks();
+        assert_eq!(clocks.len(), 1, "{clocks:?}");
+        assert_eq!(clocks[0].title, "Clocked task");
+        let day = Date::new(2026, 12, 24).unwrap().to_days();
+        assert_eq!(clocks[0].started_minutes, day * 1440 + 9 * 60);
+        let hits = svc.agenda(AgendaView::All, Date::new(2026, 12, 24).unwrap());
+        let clocked = hits.iter().find(|h| h.title == "Clocked task").unwrap();
+        assert_eq!(
+            clocked.clock_started_minutes,
+            Some(day * 1440 + 9 * 60),
+            "{clocked:?}"
+        );
+        let plain = hits.iter().find(|h| h.title == "Plain").unwrap();
+        assert_eq!(plain.clock_started_minutes, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_block_and_upcoming_commands_query() {
+        // The manual-test fixture shape: =d= (My day) as a block
+        // with today / work-TODO / WAIT sections and =u= (Upcoming
+        // 30d) flat. The queries below are exactly what the panel
+        // builds from those commands.
+        let dir = tempdir("custom-commands");
+        std::fs::write(
+            dir.join("tasks.org"),
+            "#+TODO: TODO NEXT WAIT | DONE CANCELED\n* TODO Today task :work:\nSCHEDULED: <2026-12-24 Thu>\n* WAIT Waiting for client :work:\n* TODO Write docs :work:\n* TODO Future thing\nSCHEDULED: <2027-01-10 Sun>\n* NEXT Call landlord\nDEADLINE: <2026-12-29 Tue>\n",
+        )
+        .unwrap();
+        let cfg_base = dir.with_extension("cfgcustom");
+        let _ = std::fs::remove_dir_all(&cfg_base);
+        let loc = Locations {
+            config_file: cfg_base.join("config.toml"),
+            init_file: cfg_base.join("init.org"),
+            index_db: cfg_base.join("index.sqlite"),
+            spell_personal_dir: cfg_base.join("spell"),
+            enchant_dir: cfg_base.join("enchant"),
+            welcome_file: cfg_base.join("welcome.org"),
+            pinned_file: cfg_base.join("pinned.txt"),
+        };
+        let mut cfg = AppConfig::default();
+        cfg.org_dir = dir.clone();
+        cfg.agenda_files = Vec::new();
+        let text = "#+begin_src toml\norg_dir = \"x\"\n\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
+        let parsed: AppConfig =
+            toml::from_str(&crate::config::merge_org_toml_blocks(text)).unwrap();
+        cfg.agenda_commands = parsed.agenda_commands;
+        assert_eq!(cfg.agenda_commands.len(), 2);
+        crate::config::save_init_org(&loc, &cfg).unwrap();
+        let svc = OrgService::new(loc).unwrap();
+        svc.rescan_all().unwrap();
+        let today = Date::new(2026, 12, 24).unwrap();
+        fn titles<'a>(hits: &'a [AgendaHit]) -> Vec<&'a str> {
+            hits.iter().map(|h| h.title.as_str()).collect()
+        }
+        // Section 1: today's agenda.
+        let mut q = AgendaQuery::new(AgendaView::Span {
+            start: today,
+            days: 1,
+        });
+        let hits = svc.agenda_query(&q, today);
+        assert!(titles(&hits).contains(&"Today task"), "{hits:?}");
+        // Section 2: work TODOs.
+        q = AgendaQuery::new(AgendaView::Search {
+            todo_only: true,
+            show_done: false,
+        });
+        q.matcher = AgendaMatcher::compile("+work").ok();
+        let hits = svc.agenda_query(&q, today);
+        let ts = titles(&hits);
+        assert!(
+            ts.contains(&"Today task")
+                && ts.contains(&"Waiting for client")
+                && ts.contains(&"Write docs"),
+            "{ts:?}"
+        );
+        // Section 3: WAIT only.
+        q = AgendaQuery::new(AgendaView::All);
+        q.matcher = AgendaMatcher::compile("TODO=\"WAIT\"").ok();
+        let hits = svc.agenda_query(&q, today);
+        assert_eq!(titles(&hits), vec!["Waiting for client"]);
+        // =u=: flat upcoming list over 30 days.
+        let hits = svc.agenda_query(&AgendaQuery::new(AgendaView::Upcoming { days: 30 }), today);
+        let ts = titles(&hits);
+        assert!(
+            ts.contains(&"Future thing")
+                && ts.contains(&"Call landlord")
+                && ts.contains(&"Today task"),
+            "{ts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg_base);
+    }
+
+    #[test]
+    fn refile_creates_missing_dest_file() {
+        let dir = tempdir("refile-new");
+        let src = dir.join("tasks.org");
+        std::fs::write(&src, "* TODO Move me\nbody\n* Keep\n").unwrap();
+        let dest = dir.join("projects.org");
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        let now = Now {
+            date: Date::new(2026, 12, 15).unwrap(),
+            time: (10, 0),
+        };
+        svc.refile_entry(&src, 0, &dest, None, now).unwrap();
+        let dest_text = std::fs::read_to_string(&dest).unwrap();
+        assert!(dest_text.contains("* TODO Move me"), "{dest_text}");
+        let src_text = std::fs::read_to_string(&src).unwrap();
+        assert!(!src_text.contains("Move me"), "{src_text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_todo_keywords_unions_setup_vocab() {
+        let dir = tempdir("all-kw");
+        std::fs::write(
+            dir.join("setup.org"),
+            "#+TODO: TODO(t) NEXT(n) WAIT(w@/!) | DONE(d) CANCELED(c)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tasks.org"),
+            "#+SETUPFILE: setup.org\n* WAIT Blocked\n",
+        )
+        .unwrap();
+        let cfg_base = dir.with_extension("cfgkw");
+        let _ = std::fs::remove_dir_all(&cfg_base);
+        let loc = Locations {
+            config_file: cfg_base.join("config.toml"),
+            init_file: cfg_base.join("init.org"),
+            index_db: cfg_base.join("index.sqlite"),
+            spell_personal_dir: cfg_base.join("spell"),
+            enchant_dir: cfg_base.join("enchant"),
+            welcome_file: cfg_base.join("welcome.org"),
+            pinned_file: cfg_base.join("pinned.txt"),
+        };
+        let mut cfg = AppConfig::default();
+        cfg.org_dir = dir.clone();
+        cfg.agenda_files = vec![PathBuf::from("tasks.org")];
+        crate::config::save_init_org(&loc, &cfg).unwrap();
+        let svc = OrgService::new(loc).unwrap();
+        let kws = svc.all_todo_keywords();
+        assert!(kws.iter().any(|k| k == "WAIT"), "{kws:?}");
+        assert!(kws.iter().any(|k| k == "CANCELED"), "{kws:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg_base);
+    }
+
+    #[test]
+    fn body_search_offset_skips_planning_line() {
+        let dir = tempdir("body-offset");
+        let file = dir.join("tasks.org");
+        let text = "* TODO Ship\nSCHEDULED: <2026-12-23 Wed>\nRelease to kubernetes today\n";
+        std::fs::write(&file, text).unwrap();
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        let hits = svc.search_body("kubernetes");
+        assert_eq!(hits.len(), 1);
+        assert!(
+            text[hits[0].offset..].starts_with("kubernetes"),
+            "offset {} does not point at the match: {:?}",
+            hits[0].offset,
+            &text[hits[0].offset..]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

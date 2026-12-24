@@ -255,7 +255,7 @@ pub struct AppConfig {
     #[serde(default = "default_capture_templates")]
     pub capture_templates: Vec<CaptureTemplateCfg>,
     /// Custom agenda commands (`[[agenda_command]]` tables).
-    #[serde(default)]
+    #[serde(default, rename = "agenda_command", alias = "agenda_commands")]
     pub agenda_commands: Vec<AgendaCommandCfg>,
     /// Add an `:ID:` property to captured entries (`off | id`).
     #[serde(default = "default_capture_id")]
@@ -811,12 +811,14 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
     };
     let agenda_files_toml = path_list(&cfg.agenda_files);
 
-    // TODO block: priority default plus one [[todo]] table per
-    // sequence (active/done states, interpretation, rich keywords).
-    let mut todo_toml = format!(
+    // TODO block: the priority default is a bare root key, written
+    // with the other bare keys; the [[todo]] tables go at the end
+    // of the file (TOML root keys must precede every table).
+    let todo_default_toml = format!(
         "priority_default = {}\n",
         quoted(&cfg.core.priority_default.to_string())
     );
+    let mut todo_toml = String::new();
     for seq in &cfg.core.todo {
         todo_toml.push_str("\n[[todo]]\n");
         todo_toml.push_str(&format!("active = {}\n", toml_array(&seq.active, "    ")));
@@ -935,7 +937,8 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         render_agenda_command(c, "[[agenda_command]]", &mut agenda_commands_toml);
     }
 
-    let mut capture_toml = format!("capture_id = {}\n\n", quoted(&cfg.capture_id));
+    let capture_id_toml = format!("capture_id = {}\n", quoted(&cfg.capture_id));
+    let mut capture_toml = String::new();
     for t in &cfg.capture_templates {
         capture_toml.push_str("[[capture_templates]]\n");
         capture_toml.push_str(&format!(
@@ -1067,36 +1070,49 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
          * Agenda\n\n\
          =agenda_files= lists the files searched by the agenda. Paths are relative to =org_dir= unless they are absolute.\n\n\
          =agenda_key= opens the agenda dispatcher (see Keybindings above).\n\n\
-         Custom agenda commands appear in the dispatcher beside the built-in views. Types are =agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming= and =block= (with =parts=). =match= is a matcher expression. Settings override the global behavior keys for that section.\n\n\
+         Custom agenda commands appear in the dispatcher beside the built-in views. Types are =agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming= and =block= (with =parts=). =match= is a matcher expression. Settings override the global behavior keys for that section. The =[[agenda_command]]= tables are written at the end of this file.\n\n\
          #+begin_src toml\n",
     );
     out.push_str(&format!("agenda_files = {agenda_files_toml}\n"));
-    out.push_str(&agenda_commands_toml);
+    // [[agenda_command]] tables are emitted at the end of the file.
     out.push_str("#+end_src\n\n");
     out.push_str(
-        "* TODOs\n\n\
-         Set the default priority for new entries.\n\n\
-         =todo= defines the TODO keywords and their order. Each sequence has active and done states.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&todo_toml);
-    out.push_str(
-        "#+end_src\n\n\
-         * Behavior\n\n\
+        "* Behavior\n\n\
          These settings control how Org Paper handles entries, timestamps, tags and completed tasks.\n\n\
          #+begin_src toml\n",
     );
     out.push_str(&behavior_toml);
     out.push_str(
         "#+end_src\n\n\
+         * TODOs\n\n\
+         Set the default priority for new entries. =todo= defines the TODO keywords and their order; each sequence has active and done states, and the =[[todo]]= tables are written at the end of this file.\n\n\
+         #+begin_src toml\n",
+    );
+    out.push_str(&todo_default_toml);
+    out.push_str(
+        "#+end_src\n\n\
          * Capture\n\n\
          Capture templates define the entries created by the capture command.\n\n\
          Each template has a single-character key, a name, a target file and a template body. The target file is relative to org_dir unless it is an absolute path. headline is optional.\n\n\
-         Template placeholders are expanded when the entry is captured.\n\n\
+         Template placeholders are expanded when the entry is captured. The =[[capture_templates]]= tables are written at the end of this file.\n\n\
          #+begin_src toml\n",
     );
+    out.push_str(&capture_id_toml);
+    out.push_str(
+        "#+end_src\n\n\
+         TOML root keys must come before any table, so every bare key is above and the tables are collected at the end of this file.\n\n\
+         * TODO sequences\n\n\
+         #+begin_src toml\n",
+    );
+    out.push_str(&todo_toml);
+    out.push_str("#+end_src\n\n* Capture templates\n\n#+begin_src toml\n");
     out.push_str(&capture_toml);
     out.push_str("#+end_src\n");
+    if !agenda_commands_toml.trim().is_empty() {
+        out.push_str("\n* Agenda commands\n\n#+begin_src toml\n");
+        out.push_str(&agenda_commands_toml);
+        out.push_str("#+end_src\n");
+    }
     out
 }
 
@@ -1545,6 +1561,38 @@ mod tests {
         ensure_first_run_files(&loc, &cfg).unwrap();
         assert_eq!(std::fs::read_to_string(&welcome).unwrap(), "mine\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agenda_commands_parse_block_and_upcoming() {
+        let text = "#+begin_src toml\norg_dir = \"/tmp/opencode/agenda-manual-test/org\"\nagenda_files = [\"inbox.org\", \"projects.org\"]\nagenda_span = \"week\"\nagenda_key = \"C-c a\"\n\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
+        let merged = merge_org_toml_blocks(text);
+        let cfg: AppConfig = toml::from_str(&merged).unwrap();
+        let keys: Vec<&str> = cfg.agenda_commands.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, vec!["d", "u"], "{:?}", cfg.agenda_commands);
+        assert_eq!(cfg.agenda_commands[0].parts.len(), 3);
+        assert_eq!(cfg.agenda_commands[0].display_name(), "My day");
+        assert_eq!(cfg.agenda_commands[1].typ, "upcoming");
+        // The rendered init.org round-trips back to the same commands
+        // and to non-default bare keys (all root keys precede the
+        // [[table]] headers, or TOML would swallow them into the
+        // preceding table).
+        let mut cfg = cfg;
+        cfg.core.deadline_warning_days = 99;
+        cfg.capture_id = "id".to_string();
+        let rendered = render_init_org(&cfg);
+        assert!(rendered.contains("[[agenda_command]]"), "{rendered}");
+        let reparsed: AppConfig = toml::from_str(&merge_org_toml_blocks(&rendered)).unwrap();
+        let keys2: Vec<&str> = reparsed
+            .agenda_commands
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        assert_eq!(keys2, vec!["d", "u"], "{:?}", reparsed.agenda_commands);
+        assert_eq!(reparsed.agenda_commands[0].parts.len(), 3);
+        assert_eq!(reparsed.agenda_commands[1].typ, "upcoming");
+        assert_eq!(reparsed.core.deadline_warning_days, 99);
+        assert_eq!(reparsed.capture_id, "id");
     }
 
     #[test]
