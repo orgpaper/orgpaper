@@ -21,7 +21,7 @@ let
 in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "orgpaper";
-  version = "0.8.0";
+  version = "0.8.1";
 
   # TODO: fill in the real hashes after tagging v0.8.0 (the tagged
   # tree contains this file, so the hashes cannot match themselves).
