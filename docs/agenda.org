@@ -1,12 +1,11 @@
 #+title: Agenda panel (application side)
 #+language: en
 #+options: toc:nil num:nil
+#+snapshot_date: 2026-12-25
 
 Application-side notes for the agenda panel. Query semantics live
 in the core repository (=orgpaper-core/docs/agenda.org=); this file
 records only how the UI maps onto them.
-
-Status snapshot: 2026-12-24.
 
 * What the panel shows
 
@@ -99,9 +98,9 @@ instead of editing whatever now sits at the old offset.
 Refile (=C-c C-w=) asks for the destination file, then for the
 target heading from that file's headlines (not free text). A
 destination file that does not exist yet is created, with the
-entry at its top level. A heading name that is not in an existing
-destination file is an error; the picker only offers existing
-headlines.
+entry at its top level. The picker offers the destination file's
+existing headlines plus an =(end of file)= choice; typed free text
+is never accepted.
 
 Freshness: the watcher poll also compares the wall-clock date, so
 at midnight the counters and the open week re-query without any
@@ -123,10 +122,14 @@ clamps at the first and last rows.
 From =init.org= (TOML blocks): =agenda_files= (default
 =inbox.org=, =agenda.org=), =agenda_key=, =agenda_span=
 (=day|week|fortnight|month|year|N=), =[[agenda_command]]= tables
-with =key=, =name=, =type=, =match=, =span=, =start-day=,
-=settings= (dedup, warning-days, future-repeats, show-done), plus
+with =key=, =name=, =type= (=agenda=, =todo=, =alltodo=, =tags=,
+=tags-todo=, =search=, =stuck=, =upcoming=, or =block= with =parts=
+sub-tables), =match=, =span=, =start-day=, =settings= (a table
+with =dedup=, =warning-days=, =future-repeats=, =show-done=;
+=show-done= has no global counterpart), plus
 core keys =deadline_warning_days=, =future_repeats=,
-=agenda_dedup= (core repository, =docs/agenda.org=).
+=agenda_dedup=, =stuck_match=, =stuck_next= (core repository,
+=docs/agenda.org=).
 
 * Not shown yet
 

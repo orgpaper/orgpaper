@@ -1,10 +1,11 @@
 #+title: Editor rendering: what's decorated, what's raw
 #+language: en
 #+options: toc:nil num:nil
+#+snapshot_date: 2026-12-25
 
-What the GPUI editor (=crates/orgpaper-app/src/decorations.rs= +
-=editor.rs=) actually shows for each Org construct, as of
-2026-12-19. The parser (orgcst) recognizes everything in
+What the GPUI editor (=crates/orgpaper-app/src/decorations/= +
+=editor/=) actually shows for each Org construct, as of
+status snapshot. The parser (=orgcst=) recognizes everything in
 =org-syntax.html=; this file is the gap list between *parsed* and
 *presented* - kept so progress is visible without holding it in
 our heads.
@@ -58,7 +59,8 @@ range/duration chips via a dedicated clock collection.
 
 * Inline objects (=object_segs_in= / =body_segs=)
 
-Only four object kinds get segments; the match ends in `_ => {}`:
+Every =orgcst= object kind gets segments (the match over =Object= is
+exhaustive, with no catch-all arm):
 
 | Object            | Visual state | Display                                                                                               |
 |-------------------+--------------+-------------------------------------------------------------------------------------------------------|
@@ -107,7 +109,7 @@ x₂ and α and see note¹ text        (click/RET on the ¹ jumps to [fn:1])
 | Tag chip / planning chip / timestamp chip / cookie chip | -                                                               | widgets are =None=; visual only                                                                     |
 | Footnote ref / definition label                           | jump to the definition / first reference                        | Full; also RET on the element and Ctrl+click on a link (below)                                       |
 | Link (Ctrl+click)                                         | follow like =org-open-at-point=                                 | Full with Ctrl held; plain click keeps Typora caret reveal. Pointer cursor shows under Ctrl+hover      |
-| Fold indicators (heading/drawer/src)                    | fold / unfold                                                   | Full - drawers start folded by default (config); =:VISIBILITY:= honored at load; =#+STARTUP:= ignored |
+| Fold indicators (heading/drawer/src)                    | fold / unfold                                                   | Full - drawers start folded by default (config); =:VISIBILITY:= honored at load; =#+STARTUP: overview/folded= folds every heading, =content/showall/showeverything= opens all and suppresses the drawer default, other values ignored |
 | Table row/column icons                                  | insert/delete row or column                                     | Full (core structural ops)                                                                        |
 | #+TBLFM: right-edge Recalculate button                  | apply that formula line only                                    | Full; hidden in source mode and on lines reaching the right edge                                  |
 
@@ -153,28 +155,31 @@ rather than at capture, unless =capture_id = "id"= is set.
   =C-c *= for the current row, table context-menu items
   ("Recalculate row" / "Recalculate table"; on a formula line
   "Apply formulas"), and =M-x org-table-recalculate= /
-  =org-table-calc-current-TBLFM=. Pausing after =C-c= opens
+  =org-table-calc-current-TBLFM=. In-table =C-c C-c= (via
+  =org-ctrl-c-ctrl-c=) aligns and recalculates the current row and
+  =C-u C-c C-c= recalculates the whole table, as in Emacs; the
+  contextual which-key listing advertises =C-c C-c= only on a
+  formula line. Pausing after =C-c= opens
   which-key, which lists the contextual sequences for the caret's
   context (=C-c *= everywhere it applies, =C-c C-c= only on a
   formula line) with the command each will run there. A table
   with no formulas in the requested scope is left untouched and
   says so in the status line. See =docs/table.org= in the core
-  repo for scopes and
-  what is deliberately not implemented (in-table =C-c C-c=,
-  =C-u= forms).
+  repo for scopes and the deliberate limits (no
+  =org-table-iterate=, no cell-only recalculation).
 
 * Images
 
 Inline preview for a standalone-line =file:= image link (image
 extension png/jpg/jpeg/gif/webp/svg/bmp/ico/avif — the extension is
 the mimetype proxy; dimensions are sniffed from the bytes). A link
-=description= (= [[file:img.png][My workspace]]=) only lets the
-preview happen; it is not shown. An affiliated =#+CAPTION:= stays
-visible on its own line above the image as a ` CAPTION ` chip plus
-the caption text (the image itself carries no text). A
-missing/unloadable file paints a grey placeholder box naming the
-file. Still link text: image links mid-paragraph and inside table
-cells (v1 scope limit).
+description (= [[file:img.png][My workspace]]=) becomes the caption
+shown under the image. An affiliated =#+CAPTION:= stays visible on
+its own line above the image as a ` CAPTION ` chip plus the caption
+text; the two never show at once, the affiliated caption wins when
+both exist. A missing/unloadable file paints a grey placeholder box
+naming the file. Still link text: image links mid-paragraph and
+inside table cells (v1 scope limit).
 
 * Source-block highlighting
 

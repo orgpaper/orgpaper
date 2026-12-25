@@ -1,6 +1,7 @@
 #+title: Keybindings
 #+language: en
 #+options: toc:nil num:nil
+#+snapshot_date: 2026-12-25
 
 The keyboard shortcuts are selected by =keymap_profile= in =init.org=:
 
@@ -26,7 +27,7 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =undo=                     | =C-x u=, =C-/=, =C-_= | =Cmd+Z=      | =Ctrl+Z=              |
 | =undo-redo=                | =C-M-_=, =C-?=  | =Cmd+Shift+Z=      | =Ctrl+Shift+Z=, =Ctrl+Y= |
 | =mark-whole-buffer=        | =C-x h=         | =Cmd+A=            | =Ctrl+A=              |
-| =keyboard-quit=            | =C-g=           | =Esc=              | =Esc=                 |
+| =keyboard-quit=            | =C-g=           | - (Esc cancels prompts, menus and search) | - (Esc cancels prompts, menus and search) |
 | =next-buffer=              | =C-x <right>=   | =Ctrl+Tab=         | =Ctrl+Tab=            |
 | =previous-buffer=          | =C-x <left>=    | =Ctrl+Shift+Tab=   | =Ctrl+Shift+Tab=      |
 
@@ -62,6 +63,19 @@ the window already showing a buffer.
 The opt-in toggles (=sidebar_key=, =inspector_key=, =agenda_key= in =init.org=) have no keybinding unless set explicitly, in every profile. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere).
 
 Note on =org-archive-subtree=: it has no keybinding in any profile. It runs from the command palette (type =archive=) and the editor context menu.
+
+Commands without a key in either profile, run from the palette (or from the places noted):
+
+| Command                        | Also reachable from                 | What it does                                                     |
+|--------------------------------+-------------------------------------+------------------------------------------------------------------|
+| =org-capture=                  | modeline Capture button             | capture pipeline; no default key by design                        |
+| =org-archive-subtree=          | editor context menu                 | archive the subtree at point                                      |
+| =org-agenda-list=              | modeline Agenda button (right-click)| open the agenda panel with the week view                          |
+| =search-entries=               | titlebar Search button                                   | standalone entry search; =b:= prefix searches bodies (FTS)        |
+| =rename-file=                  | Files sidebar context menu          | rename the current file or a sidebar entry                        |
+| =make-directory=               | Files sidebar context menu          | create a directory                                                |
+| =org-paper-show-init-example=  | -                                   | render the default configuration into a scratch buffer            |
+| =line-number-mode=, =global-line-number-mode= | modeline "Toggle line numbers" button          | toggle gutter line numbers for the window / globally              |
 
 * Editor
 
@@ -133,7 +147,7 @@ There is no kill-line, kill-region, yank, mark, transpose, or fill-paragraph key
 | Minibuffer         | Select all input           | =C-x h=                                | =Cmd+A= (macOS) / =Ctrl+A=                  |
 | Minibuffer         | Copy / cut / paste region  | =M-w= / =C-w= / =C-y=                  | =Cmd+C/X/V= / =Ctrl+C/X/V=                  |
 | Minibuffer         | Word delete / path kill    | =C-w=, =Ctrl+Backspace=                | =Ctrl+Backspace= (macOS: =Option+Backspace=) |
-| Agenda (focused)   | Full =org-agenda-mode= map | See "Agenda panel" below | same |
+| Agenda (focused)   | Full =org-agenda-mode= map | See "Agenda panel" below                | See "Agenda panel" below                    |
 | Confirm prompt     | Answer                     | =y=, =n=, =r=, =s=, =d=, =c=           | same                                        |
 | Confirm prompt     | Toggle the explanation     | =C-h= (or =Ctrl+Backspace=)            | =?=                                         |
 
@@ -153,7 +167,7 @@ to the next line, =a= archives).
 
 | Key(s)               | Action                                                       |
 |----------------------+--------------------------------------------------------------|
-| =n=, =p=, Up/Down, =C-n=, =C-p= | Next / previous line                              |
+| =n=, =p=, Up/Down, =C-n=, =C-p= | Next / previous line; =Left=/=Right= also move the selection |
 | =RET=                | Open entry, hide panel (=org-agenda-switch-to=)              |
 | =TAB=                | Open entry, keep panel (=org-agenda-goto=)                   |
 | =SPC=                | Show entry in the other window (=org-agenda-show-and-scroll-up=) |
@@ -171,6 +185,7 @@ to the next line, =a= archives).
 | =C-c C-w=            | Refile the current entry                                     |
 | =C-k=                | Kill the entry and its subtree (confirmed)                   |
 | =a=                  | Archive the current entry (confirmed)                        |
+| =$=                  | Archive all marked entries (confirmed)                        |
 | =C-c C-s=, =C-c C-d=  | Schedule / set deadline (prompt also accepts empty = clear)  |
 | =C-s=, =C-r=         | Incremental search over the panel rows (typing walks matches; =C-s= / =C-r= again for next / previous; =RET= / =Esc= keep the row, =C-g= restores the starting row) |
 | >>=                  | Prompt for the current entry's timestamp                     |
@@ -188,7 +203,7 @@ to the next line, =a= archives).
 | =\|=                  | Remove all filters                                           |
 | =s=                  | Save all Org buffers                                         |
 | =A=                  | Append another agenda view (dispatcher)                      |
-| =o=                  | Open entry and delete other windows                          |
+| =o=                  | Open entry in the focused window, hide the panel (=org-agenda-switch-to=; no window deletion) |
 | =C-u=, digits        | Prefix argument (repeat counts; digits after =C-u=)          |
 | =C-_=                | Undo the last remote agenda edit                             |
 | =q=, =x=             | Quit the panel                                               |

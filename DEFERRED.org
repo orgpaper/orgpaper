@@ -17,7 +17,7 @@ Supported keywords:
 - =#+TAGS:= and =#+FILETAGS:= -- tag inheritance.
 - =#+CATEGORY:=
 - =#+ARCHIVE:=
-- =#+TITLE:= -- used in =C-x C-f= file candidates and fuzzy search.
+- =#+TITLE:= -- parsed and readable through the service, but no UI consumes it today (file candidates and fuzzy search match file names, not titles).
 
 ** Agenda
 

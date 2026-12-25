@@ -1,10 +1,11 @@
 #+title: Roadmap: Org semantics not yet implemented
 #+language: en
 #+options: toc:nil num:nil
+#+snapshot_date: 2026-12-25
 
 One-page progress map of "exists in Org semantics (or in our parser)
 but not yet in the product". Detail lives in the topic docs; this
-file is the index. Status snapshot: 2026-12-19.
+file is the index.
 
 Status words: *Missing* = planned work, *Partial* = works with
 documented deviations, *Non-goal (v1)* = deliberate refusal or scope
@@ -31,7 +32,7 @@ the short list; these files carry the detail + examples.)
 | Area                                                                                                                   | Status                                                                                                                       | Where detailed                                    |
 |------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------|
 | Agenda: Upcoming view; Anytime/Someday/Logbook views                                                                       | Upcoming done; others missing                                                                                                | docs/agenda.org (core)                            |
-| Agenda: custom commands, search views, clockreport, habits, effort, timeline, diary                                    | Custom/search done; clockreport/habits non-goal; effort partial; timeline/diary missing                                     | docs/agenda.org (core)                            |
+| Agenda: custom commands, search views, stuck projects, clockreport, habits, effort, timeline, diary    | Custom/search/stuck done; clockreport/habits non-goal; effort partial; timeline/diary missing                              | docs/agenda.org (core)                            |
 | Agenda dedup                                                                                                           | Partial (default on, deviation)                                                                                              | docs/agenda.org (core)                            |
 | Tables: Elisp/Calc formulas, Calc function lib                                                                         | Non-goal (refused)                                                                                                           | docs/table.org (core)                             |
 | Tables: remote/named-table formulas, ;%.2f flags, auto-recalc                                                          | Missing                                                                                                                      | docs/table.org (core)                             |
@@ -51,8 +52,8 @@ the short list; these files carry the detail + examples.)
 | Links: elisp:/shell: execution                                                                                         | Non-goal (refused)                                                                                                           | docs/link.org (core)                              |
 | Diary timestamps                                                                                                       | Missing (dropped in model)                                                                                                   | docs/semantics.org (core)                         |
 | LOGBOOK state-change logging, org-log-done="note" prompt                                                               | Done (notes written + parseable; log view not wired)                                                                           | docs/semantics.org (core)                         |
-| Inherited properties (#+PROPERTY defaults, KEY+) in model/UI                                                           | Done in model (effective Effort/CATEGORY/matcher); inspector completions partial                                             | docs/semantics.org (core)                         |
-| #+SETUPFILE:, #+OPTIONS:, #+STARTUP:, #+TOC:, #+INCLUDE:                                                               | SETUPFILE TODO merge + STARTUP visibility done; OPTIONS/TOC/INCLUDE missing                                                | docs/semantics.org (core)                         |
+| Inherited properties (#+PROPERTY defaults, KEY+) in model/UI                                                           | Done in model (effective_property/effective_effort joins); inspector completions partial                                     | docs/semantics.org (core)                         |
+| #+SETUPFILE:, #+OPTIONS:, #+STARTUP:, #+TOC:, #+INCLUDE:                                                               | SETUPFILE TODO merge + STARTUP overview/folded visibility done; OPTIONS/TOC/INCLUDE missing                                | docs/semantics.org (core)                         |
 | Macro expansion (={{{name}}}=)                                                                                           | Partial (editor display expansion from #+MACRO:; no core expander, body not re-parsed)                                      | docs/semantics.org (core)                         |
 | Affiliated CAPTION/NAME/ATTR_* consumption                                                                              | Partial (CAPTION consumed as image caption; NAME/ATTR_* still inert)                                                         | docs/semantics.org (core), docs/editor.org (here) |
 
