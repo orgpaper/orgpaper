@@ -361,6 +361,8 @@ impl WorkspaceView {
         }
     }
 
+    /// Prompt for a new name/path for `old` (rename-file). The
+    /// initial input is the current file name, editable in place.
     pub(super) fn prompt_rename(
         &mut self,
         old: &Path,

@@ -221,6 +221,8 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// True (once) if a drag just ended on this file: suppresses
+    /// the synthetic click that would open it after releasing.
     pub(super) fn take_file_click_guard(&mut self, path: &Path) -> bool {
         match &self.click_guard_file {
             Some((p, until)) if p == path && Instant::now() < *until => {
