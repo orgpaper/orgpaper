@@ -4,7 +4,7 @@ pub(super) fn paint_table(
     view: &EditorView,
     tv: &TableVisual,
     origin: Point<Pixels>,
-    _cache: &LayoutCache,
+    cache: &LayoutCache,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<(Bounds<Pixels>, Hsla)> {
@@ -55,6 +55,27 @@ pub(super) fn paint_table(
     let mut caret_rect: Option<Bounds<Pixels>> = None;
     let mut caret_in_any_cell = false;
     let mut fallback: Option<(usize, Bounds<Pixels>)> = None;
+    // The active cell is recorded during the loop and painted
+    // last, on top of every other cell (Excel-style): its raw
+    // text (markup markers visible while editing) can exceed
+    // the column — by cookie/marker width or by the scaled-down
+    // allocation in a narrow window — and must stay fully
+    // visible instead of being clipped at the column border or
+    // overpainted by the following cells/rows.
+    struct ActivePaint {
+        x: f32,
+        y: Pixels,
+        w: f32,
+        h: f32,
+        highlighted: bool,
+        text: String,
+        rs: usize,
+        caret_local: usize,
+        sel: (usize, usize),
+        wraps: bool,
+        cap: usize,
+    }
+    let mut active_paint: Option<ActivePaint> = None;
     let mut y = origin.y;
     let hover_here = view
         .hover_table
@@ -123,32 +144,16 @@ pub(super) fn paint_table(
                     theme.selection,
                 ));
             }
-            // For the active cell, paint the pipe-to-pipe segment
-            // minus one padding space per side, so spaces typed at
-            // the edges are visible where the caret lands.
+            // For the active cell, paint its trimmed content
+            // range (extended over the caret/selection in the
+            // padding), never the raw pipe-to-pipe segment: the
+            // segment's alignment padding would otherwise paint
+            // as leading spaces and push typed text into the
+            // middle of the cell.
             let raw_range = if is_active {
-                seg_range.map(|(s0, e0)| {
-                    let text = &view.buffer.text;
-                    let mut ds = s0;
-                    let mut de = e0;
-                    if ds < de && text.as_bytes()[ds] == b' ' {
-                        ds += 1;
-                    }
-                    if de > ds && text.as_bytes()[de - 1] == b' ' {
-                        de -= 1;
-                    }
-                    if ds > de {
-                        ds = de;
-                    }
-                    // Whitespace-only (empty aligned) cell: display
-                    // nothing instead of every padding space, so
-                    // the caret sits at the cell start — painting
-                    // the spaces pushed it past the cell border
-                    // into the neighbouring column.
-                    if text[ds..de].trim().is_empty() {
-                        de = ds;
-                    }
-                    (ds, de)
+                seg_range.map(|seg| {
+                    let content = raw_range.unwrap_or(seg);
+                    active_cell_range(&view.buffer.text, seg, content, caret, (sel_a, sel_b))
                 })
             } else {
                 raw_range
@@ -192,158 +197,37 @@ pub(super) fn paint_table(
                 &runs,
                 None,
             );
-            // Active cell wider than its column cap (cookie width,
-            // or the scaled-down allocated width): wrap the raw
-            // text the same way (caret/selection mapped through
-            // line ranges).
-            if is_active {
-                let nw = tv.col_cap_chars(ci);
-                let wraps = raw_range
-                    .is_some_and(|(rs, re)| UnicodeWidthStr::width(&view.buffer.text[rs..re]) > nw);
-                if wraps {
-                    if let Some((rs, re)) = raw_range {
-                        caret_in_any_cell = true;
-                        let raw = &view.buffer.text[rs..re];
-                        let ranges = wrap_cell_ranges(raw, nw);
-                        let (sa, sb) = view.buffer.selection_range();
-                        for (li, (ls, le)) in ranges.iter().enumerate() {
-                            let seg_text = shape_safe(&raw[*ls..*le]);
-                            let srun = TextRun {
-                                len: seg_text.len(),
-                                font: fnt.clone(),
-                                color: theme.ink,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            let seg_line = window.text_system().shape_line(
-                                SharedString::from(seg_text),
-                                px(14.5),
-                                &[srun],
-                                None,
-                            );
-                            let ly = y + px(7.0 + li as f32 * 19.0);
-                            // Whitespace past this visual line's end
-                            // belongs to no range (wrap ranges end at
-                            // the last word): the caret/selection in
-                            // that gap still advances by the gap's own
-                            // shaped width, so a typed trailing space
-                            // visibly moves the caret instead of
-                            // leaving it glued to the word's end.
-                            let gap_end = ranges
-                                .get(li + 1)
-                                .map(|r| r.0)
-                                .unwrap_or(raw.len());
-                            let x_at = |off: usize, window: &mut Window| -> f32 {
-                                if off <= *le {
-                                    f32::from(seg_line.x_for_index(off.saturating_sub(*ls)))
-                                } else {
-                                    let gap = shape_safe(&raw[*le..off.min(raw.len())]);
-                                    let grun = TextRun {
-                                        len: gap.len(),
-                                        font: fnt.clone(),
-                                        color: theme.ink,
-                                        background_color: None,
-                                        underline: None,
-                                        strikethrough: None,
-                                    };
-                                    let gap_line = window.text_system().shape_line(
-                                        SharedString::from(gap),
-                                        px(14.5),
-                                        &[grun],
-                                        None,
-                                    );
-                                    f32::from(seg_line.width()) + f32::from(gap_line.width())
-                                }
-                            };
-                            if selected {
-                                let ia = sa.max(rs + ls);
-                                let ib = sb.min(rs + gap_end);
-                                if ib > ia {
-                                    let mut sel_color = theme.accent;
-                                    sel_color.a = 0.45;
-                                    let x0 = x_at(ia - rs, window);
-                                    let x1 = x_at(ib - rs, window);
-                                    window.paint_quad(fill(
-                                        Bounds::new(
-                                            point(origin.x + px(cx0 + 8.0 + x0), ly),
-                                            size(px((x1 - x0).max(0.0)), px(19.0)),
-                                        ),
-                                        sel_color,
-                                    ));
-                                }
-                            }
-                            let _ = seg_line.paint(
-                                point(origin.x + px(cx0 + 8.0), ly),
-                                px(16.0),
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                            if caret_rect.is_none() {
-                                // The caret at (or in the trimmed
-                                // whitespace gap just past) a visual
-                                // line's end belongs to that line:
-                                // paint it at the line's end width
-                                // plus the gap advance instead of
-                                // dropping it between lines (invisible
-                                // caret) or clamping it to the word.
-                                let local = caret.saturating_sub(rs);
-                                if visual_line_index(&ranges, local) == li {
-                                    let cxpos = x_at(local, window);
-                                    caret_rect = Some(Bounds::new(
-                                        point(origin.x + px(cx0 + 8.0 + cxpos), ly),
-                                        size(px(2.0), px(16.0)),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if ci + 1 < row.cells.len() {
-                        window.paint_quad(fill(
-                            Bounds::new(point(origin.x + px(cx0 + cw), y), size(px(1.0), px(rh))),
-                            theme.border,
-                        ));
-                    }
-                    continue;
-                }
-            }
+            // Active cell: record it for the overlay pass after
+            // the loop (painted last, on top of all neighbours)
+            // and skip the in-place painting below.
             if is_active {
                 caret_in_any_cell = true;
-                // Text selection overlay only in the highlighted cell.
-                if selected {
-                    if let Some((rs, re)) = raw_range {
-                        let (sa, sb) = view.buffer.selection_range();
-                        let ia = sa.max(rs);
-                        let ib = sb.min(re);
-                        if ib > ia {
-                            let mut sel_color = theme.accent;
-                            sel_color.a = 0.45;
-                            let x0 = f32::from(line.x_for_index(ia - rs));
-                            let x1 = f32::from(line.x_for_index(ib - rs));
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(origin.x + px(cx0 + 8.0 + x0), y),
-                                    size(px((x1 - x0).max(0.0)), px(rh)),
-                                ),
-                                sel_color,
-                            ));
-                        }
-                    }
+                if let Some((rs, re)) = raw_range {
+                    let raw = &view.buffer.text[rs..re];
+                    let cap = tv.col_cap_chars(ci);
+                    active_paint = Some(ActivePaint {
+                        x: cx0,
+                        y,
+                        w: cw,
+                        h: rh,
+                        highlighted: selected,
+                        text: raw.to_string(),
+                        rs,
+                        caret_local: caret.saturating_sub(rs),
+                        sel: (sel_a, sel_b),
+                        wraps: UnicodeWidthStr::width(raw) > cap,
+                        cap,
+                    });
                 }
-                // Caret rect (painted by paint_layout).
-                if caret_rect.is_none() {
-                    if let Some((rs, re)) = raw_range {
-                        let local = caret.saturating_sub(rs).min(re - rs);
-                        let cxpos = f32::from(line.x_for_index(local));
-                        caret_rect = Some(Bounds::new(
-                            point(origin.x + px(cx0 + 8.0 + cxpos), y + px(7.0)),
-                            size(px(2.0), px(16.0)),
-                        ));
-                    }
+                if ci + 1 < row.cells.len() {
+                    window.paint_quad(fill(
+                        Bounds::new(point(origin.x + px(cx0 + cw), y), size(px(1.0), px(rh))),
+                        theme.border,
+                    ));
                 }
-            } else if caret_in_table_range {
+                continue;
+            }
+            if caret_in_table_range {
                 // Caret on raw pipes/spaces between cells: remember
                 // the nearest cell boundary so the caret stays visible
                 // instead of vanishing inside the widget.
@@ -609,6 +493,227 @@ pub(super) fn paint_table(
             let _ = plus.paint(point(pxx, pyy), px(16.0), TextAlign::Left, None, window, cx);
         }
     }
+    // Active-cell overlay: repaint the cell being edited on top
+    // of everything (neighbours, borders, frame) so its full raw
+    // text stays visible. Wrapped cells get a background covering
+    // all their visual lines (which may extend past the row the
+    // height allocation reserved, since markers count here but
+    // not there); single-line cells widen to the right over the
+    // following columns, scrolling horizontally to keep the
+    // caret visible when even the table edge is not enough.
+    if let Some(ap) = active_paint {
+        caret_in_any_cell = true;
+        let fnt = font(crate::theme::DOC_FONT, gpui::FontWeight::NORMAL);
+        let bg = if ap.highlighted {
+            theme.selection
+        } else {
+            theme.table_alt
+        };
+        let outline =
+            |window: &mut Window, x: f32, y: Pixels, w: f32, h: f32, color: Hsla, cx: &mut App| {
+                let _ = cx;
+                window.paint_quad(fill(
+                    Bounds::new(point(origin.x + px(x), y), size(px(w), px(1.0))),
+                    color,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(origin.x + px(x), y + px(h - 1.0)),
+                        size(px(w), px(1.0)),
+                    ),
+                    color,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(point(origin.x + px(x), y), size(px(1.0), px(h))),
+                    color,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(point(origin.x + px(x + w - 1.0), y), size(px(1.0), px(h))),
+                    color,
+                ));
+            };
+        if ap.wraps {
+            let ranges = wrap_cell_ranges(&ap.text, ap.cap);
+            let nlines = ranges.len().max(1);
+            let rect_h = ap.h.max(7.0 + nlines as f32 * 19.0 + 4.0);
+            window.paint_quad(fill(
+                Bounds::new(point(origin.x + px(ap.x), ap.y), size(px(ap.w), px(rect_h))),
+                bg,
+            ));
+            outline(window, ap.x, ap.y, ap.w, rect_h, theme.border, cx);
+            let raw = ap.text.clone();
+            for (li, (ls, le)) in ranges.iter().enumerate() {
+                let seg_text = shape_safe(&raw[*ls..*le]);
+                let srun = TextRun {
+                    len: seg_text.len(),
+                    font: fnt.clone(),
+                    color: theme.ink,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let seg_line = window.text_system().shape_line(
+                    SharedString::from(seg_text),
+                    px(14.5),
+                    &[srun],
+                    None,
+                );
+                let ly = ap.y + px(7.0 + li as f32 * 19.0);
+                let gap_end = ranges.get(li + 1).map(|r| r.0).unwrap_or(raw.len());
+                let x_at = |off: usize, window: &mut Window| -> f32 {
+                    if off <= *le {
+                        f32::from(seg_line.x_for_index(off.saturating_sub(*ls)))
+                    } else {
+                        let gap = shape_safe(&raw[*le..off.min(raw.len())]);
+                        f32::from(seg_line.width())
+                            + trailing_run_width(window, &fnt, theme.ink, &gap)
+                    }
+                };
+                if ap.highlighted {
+                    let ia = ap.sel.0.max(ap.rs + ls);
+                    let ib = ap.sel.1.min(ap.rs + gap_end);
+                    if ib > ia {
+                        let mut sel_color = theme.accent;
+                        sel_color.a = 0.45;
+                        let x0 = x_at(ia - ap.rs, window);
+                        let x1 = x_at(ib - ap.rs, window);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(origin.x + px(ap.x + 8.0 + x0), ly),
+                                size(px((x1 - x0).max(0.0)), px(19.0)),
+                            ),
+                            sel_color,
+                        ));
+                    }
+                }
+                let _ = seg_line.paint(
+                    point(origin.x + px(ap.x + 8.0), ly),
+                    px(16.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                if visual_line_index(&ranges, ap.caret_local) == li {
+                    let cxpos = x_at(ap.caret_local, window);
+                    caret_rect = Some(Bounds::new(
+                        point(origin.x + px(ap.x + 8.0 + cxpos), ly),
+                        size(px(2.0), px(16.0)),
+                    ));
+                }
+            }
+            if caret_rect.is_none() {
+                caret_rect = Some(Bounds::new(
+                    point(origin.x + px(ap.x + 8.0), ap.y + px(7.0)),
+                    size(px(2.0), px(16.0)),
+                ));
+            }
+        } else {
+            let text = shape_safe(&ap.text);
+            let run = TextRun {
+                len: text.len(),
+                font: fnt.clone(),
+                color: theme.ink,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(
+                SharedString::from(text.clone()),
+                px(14.5),
+                &[run],
+                None,
+            );
+            let tw = f32::from(line.width());
+            let caret_x = shaped_x_for_offset(
+                window,
+                &fnt,
+                theme.ink,
+                &line,
+                &text,
+                ap.caret_local.min(text.len()),
+            );
+            // Widen rightwards over following columns, up to the
+            // table's right edge or the window edge (whichever
+            // comes first); scroll inside that span for longer
+            // text so the caret stays in view.
+            let table_right = (total_w - ap.x).max(ap.w);
+            let win_right = (f32::from(cache.bounds.right() - origin.x) - ap.x).max(ap.w);
+            let limit = table_right.min(win_right).max(17.0);
+            let bg_w = (tw + 16.0).min(limit).max(ap.w.min(limit));
+            let avail = (bg_w - 16.0).max(1.0);
+            let scroll = (caret_x + 2.0 - avail).max(0.0).min((tw - avail).max(0.0));
+            window.paint_quad(fill(
+                Bounds::new(point(origin.x + px(ap.x), ap.y), size(px(bg_w), px(ap.h))),
+                bg,
+            ));
+            outline(window, ap.x, ap.y, bg_w, ap.h, theme.border, cx);
+            // Visible substring only: painting the full shaped
+            // line would spill past the overlay on both sides.
+            let raw_start = line.closest_index_for_x(px(scroll)).min(text.len());
+            let raw_end = line
+                .closest_index_for_x(px(scroll + avail))
+                .min(text.len())
+                .max(raw_start);
+            let vis_start = (raw_start..=raw_end)
+                .find(|i| text.is_char_boundary(*i))
+                .unwrap_or(raw_start);
+            let vis_end = (raw_start..=raw_end)
+                .rev()
+                .find(|i| text.is_char_boundary(*i))
+                .unwrap_or(raw_end);
+            let sub = &text[vis_start..vis_end];
+            let srun = TextRun {
+                len: sub.len(),
+                font: fnt.clone(),
+                color: theme.ink,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let sub_line = window.text_system().shape_line(
+                SharedString::from(sub.to_string()),
+                px(14.5),
+                &[srun],
+                None,
+            );
+            let sub_x0 = f32::from(line.x_for_index(vis_start));
+            let text_x = ap.x + 8.0 + (sub_x0 - scroll).max(0.0);
+            if ap.highlighted {
+                let ia = ap.sel.0.max(ap.rs);
+                let ib = ap.sel.1.min(ap.rs + text.len());
+                if ib > ia {
+                    let mut sel_color = theme.accent;
+                    sel_color.a = 0.45;
+                    let x0 = shaped_x_for_offset(window, &fnt, theme.ink, &line, &text, ia - ap.rs)
+                        .clamp(scroll, scroll + avail);
+                    let x1 = shaped_x_for_offset(window, &fnt, theme.ink, &line, &text, ib - ap.rs)
+                        .clamp(scroll, scroll + avail);
+                    if x1 > x0 {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(origin.x + px(ap.x + 8.0 + x0 - scroll), ap.y),
+                                size(px(x1 - x0), px(ap.h)),
+                            ),
+                            sel_color,
+                        ));
+                    }
+                }
+            }
+            let _ = sub_line.paint(
+                point(origin.x + px(text_x), ap.y + px(7.0)),
+                px(16.0),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            caret_rect = Some(Bounds::new(
+                point(origin.x + px(ap.x + 8.0 + caret_x - scroll), ap.y + px(7.0)),
+                size(px(2.0), px(16.0)),
+            ));
+        }
+    }
     if let Some(rect) = caret_rect {
         return Some((rect, theme.accent));
     }
@@ -618,6 +723,66 @@ pub(super) fn paint_table(
         }
     }
     None
+}
+
+/// Shaped width of one run of `text` at the table font size.
+fn shaped_run_width(window: &mut Window, fnt: &gpui::Font, color: Hsla, text: &str) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: fnt.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(
+        SharedString::from(text.to_string()),
+        px(14.5),
+        &[run],
+        None,
+    );
+    f32::from(line.width())
+}
+
+/// Width of a whitespace run that sits at a shaped line's end.
+/// Shaping the run on its own (or at the end of a word) can trim
+/// it to nothing, so bracket it with sentinel letters and
+/// subtract the sentinel-only width.
+fn trailing_run_width(window: &mut Window, fnt: &gpui::Font, color: Hsla, gap: &str) -> f32 {
+    if gap.is_empty() {
+        return 0.0;
+    }
+    let bracketed = format!("a{gap}a");
+    let extra = shaped_run_width(window, fnt, color, &bracketed)
+        - shaped_run_width(window, fnt, color, "aa");
+    extra.max(0.0)
+}
+
+/// X for byte offset `off` in a shaped table line, advancing over
+/// a trailing-space run ending at `off` (which `x_for_index`
+/// leaves glued to the preceding word).
+fn shaped_x_for_offset(
+    window: &mut Window,
+    fnt: &gpui::Font,
+    color: Hsla,
+    line: &gpui::ShapedLine,
+    text: &str,
+    off: usize,
+) -> f32 {
+    let off = off.min(text.len());
+    let Some(upto) = text.get(..off) else {
+        return f32::from(line.x_for_index(off));
+    };
+    let trimmed = upto.trim_end_matches(' ');
+    let base = f32::from(line.x_for_index(trimmed.len()));
+    if trimmed.len() == off {
+        base
+    } else {
+        base + trailing_run_width(window, fnt, color, &upto[trimmed.len()..])
+    }
 }
 
 // ---------------------------------------------------------------------------

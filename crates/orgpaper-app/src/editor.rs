@@ -921,6 +921,77 @@ mod tests {
     }
 
     #[test]
+    fn allocate_col_widths_fits_available_width() {
+        // The Dune table's desired widths (<1>, <20>, <4>, <5>, <10>
+        // cookies + one flex column): at every window width the
+        // allocation must fit the page instead of spilling past
+        // its right edge (the 48px floors used to break this).
+        let desired = [24.2, 180.0, 48.8, 57.0, 98.0, 254.0];
+        let has_cookie = [true, true, true, true, true, false];
+        for available in [780.0, 360.0, 200.0, 120.0] {
+            let widths = allocate_col_widths(&desired, &has_cookie, available);
+            let total: f32 = widths.iter().sum();
+            assert!(
+                total <= available + 1e-3,
+                "avail {available}: total {total} widths {widths:?}"
+            );
+            assert!(
+                widths.iter().all(|w| *w > 0.0),
+                "avail {available}: {widths:?}"
+            );
+            for w in &widths {
+                assert!(col_cap_chars_for_width(*w) >= 1, "cap for {w}");
+            }
+        }
+        // Wide enough: cookie columns keep their cookie width
+        // (the <20> title column at 180px).
+        let widths = allocate_col_widths(&desired, &has_cookie, 780.0);
+        assert!((widths[1] - 180.0).abs() < 1e-3, "{widths:?}");
+        // No cookies: the space splits evenly and fills exactly.
+        let widths = allocate_col_widths(&[100.0, 100.0], &[false, false], 300.0);
+        assert!((widths[0] - 150.0).abs() < 1e-3, "{widths:?}");
+        assert!((widths[1] - 150.0).abs() < 1e-3, "{widths:?}");
+    }
+
+    #[test]
+    fn active_cell_range_skips_alignment_padding() {
+        fn seg_of(t: &str, cell: usize) -> (usize, usize) {
+            let pipes: Vec<usize> = t.match_indices('|').map(|(i, _)| i).collect();
+            (pipes[cell] + 1, pipes[cell + 1])
+        }
+        // Aligned row as `org-table-align` leaves it. Empty cell:
+        // content is the zero-width slot at the closing pipe.
+        let t = "| a |       |\n";
+        let seg = seg_of(t, 1);
+        let content = (seg.1, seg.1);
+        // Caret at the pipe (Tab/click into the empty cell):
+        // nothing paints, caret at the display start.
+        assert_eq!(
+            active_cell_range(t, seg, content, seg.1, (seg.1, seg.1)),
+            content
+        );
+        // Text typed at the pipe: content is now the word itself
+        // (after the padding) and paints from its start — the
+        // padding in front of it must not shift it right.
+        let t2 = "| a |   foo|\n";
+        let seg2 = seg_of(t2, 1);
+        assert_eq!(active_cell_range(t2, seg2, (8, 11), 11, (11, 11)), (8, 11));
+        assert_eq!(&t2[8..11], "foo");
+        // A trailing space typed after the word extends the
+        // display range to the caret (past the content end) so
+        // the caret advance can be measured.
+        let t3 = "| a |   foo |\n";
+        let seg3 = seg_of(t3, 1);
+        assert_eq!(active_cell_range(t3, seg3, (8, 11), 12, (12, 12)), (8, 12));
+        // Non-empty cell: padding on both sides excluded.
+        let t4 = "|   foo   |\n";
+        assert_eq!(
+            active_cell_range(t4, seg_of(t4, 0), (4, 7), 7, (7, 7)),
+            (4, 7)
+        );
+    }
+
+    #[test]
     fn cont_trim_caret_interpolates_across_indent() {
         // Regression: caret steps inside the trimmed leading
         // whitespace of a continuation line all painted at the

@@ -854,41 +854,14 @@ impl EditorView {
             }
             desired[c] = (w * TABLE_CHAR_W + 16.0).max(48.0);
         }
-        let available = content_w.max(cols as f32 * 48.0);
-        let total_desired: f32 = desired.iter().sum();
-        let cookie_sum: f32 = (0..cols)
-            .filter(|&c| cookies[c].width.is_some())
-            .map(|c| desired[c])
-            .sum();
         // Columns without a width cookie try to be equal: each
         // gets the same share of what the cookie columns leave
         // (scaled proportionally in the overflow case, where the
-        // cookie columns themselves shrink).
-        let overflow = total_desired > available;
-        let flex_count = (0..cols).filter(|&c| cookies[c].width.is_none()).count();
-        let cookie_taken = if overflow && total_desired > 0.0 {
-            cookie_sum * available / total_desired
-        } else {
-            cookie_sum
-        };
-        let flex_share = if flex_count > 0 {
-            ((available - cookie_taken) / flex_count as f32).max(48.0)
-        } else {
-            0.0
-        };
-        let mut col_widths = Vec::with_capacity(cols);
-        for c in 0..cols {
-            let cw = if cookies[c].width.is_some() {
-                if overflow {
-                    desired[c] * available / total_desired
-                } else {
-                    desired[c]
-                }
-            } else {
-                flex_share
-            };
-            col_widths.push(cw.max(48.0));
-        }
+        // cookie columns themselves shrink). The allocation never
+        // totals more than the page content width, so a narrow
+        // window wraps the table instead of clipping it.
+        let has_cookie: Vec<bool> = cookies.iter().map(|c| c.width.is_some()).collect();
+        let col_widths = allocate_col_widths(&desired, &has_cookie, content_w);
         let mut col_x = Vec::with_capacity(cols);
         let mut acc = 0.0f32;
         for cw in &col_widths {

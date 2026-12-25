@@ -93,17 +93,19 @@ impl EditorView {
                                         let e0 = text[re..].find('|').map(|i| re + i).unwrap_or(re);
                                         let caret_now = self.buffer.cursor();
                                         if caret_now >= s0 && caret_now <= e0 {
-                                            let mut ds = s0;
-                                            if ds < e0 && text.as_bytes()[ds] == b' ' {
-                                                ds += 1;
-                                            }
-                                            let mut de = e0;
-                                            if de > ds && text.as_bytes()[de - 1] == b' ' {
-                                                de -= 1;
-                                            }
-                                            if ds > de {
-                                                ds = de;
-                                            }
+                                            // Same display range the
+                                            // active cell paints
+                                            // (`active_cell_range`):
+                                            // trimmed content, so a
+                                            // click maps through the
+                                            // text as laid out.
+                                            let (ds, de) = active_cell_range(
+                                                text,
+                                                (s0, e0),
+                                                (rs, re),
+                                                rs,
+                                                (rs, rs),
+                                            );
                                             let raw_owned = shape_safe(&text[ds..de]);
                                             let cap = tv.col_cap_chars(col);
                                             let local_x = (cx_rel - tv.col_x[col] - 8.0).max(0.0);

@@ -422,25 +422,128 @@ pub(super) fn col_cap_chars_for_width(cw: f32) -> usize {
     (((cw - 16.0) / TABLE_CHAR_W) + 0.01).floor().max(1.0) as usize
 }
 
+/// Allocate column widths from the desired widths: width-cookie
+/// columns keep their cookie width, the rest share what is left
+/// equally. The result never totals more than `available` (the
+/// page content width): when the desired widths overflow it,
+/// cookie columns shrink proportionally and flex columns split
+/// the remainder; a final proportional pass absorbs any residue
+/// from the 48px floor applied to tiny cookie columns, so a
+/// narrow window wraps/skews the table instead of clipping its
+/// right edge off-screen.
+pub(super) fn allocate_col_widths(
+    desired: &[f32],
+    has_cookie: &[bool],
+    available: f32,
+) -> Vec<f32> {
+    let available = available.max(1.0);
+    let total_desired: f32 = desired.iter().sum();
+    let flex_count = has_cookie.iter().filter(|c| !**c).count();
+    let mut widths: Vec<f32> = Vec::with_capacity(desired.len());
+    if total_desired > available {
+        let scale = available / total_desired;
+        let cookie_taken: f32 = desired
+            .iter()
+            .zip(has_cookie)
+            .filter(|(_, c)| **c)
+            .map(|(d, _)| d * scale)
+            .sum();
+        let flex_share = if flex_count > 0 {
+            ((available - cookie_taken) / flex_count as f32).max(0.0)
+        } else {
+            0.0
+        };
+        for (d, cookie) in desired.iter().zip(has_cookie) {
+            widths.push(if *cookie { d * scale } else { flex_share });
+        }
+    } else {
+        let cookie_taken: f32 = desired
+            .iter()
+            .zip(has_cookie)
+            .filter(|(_, c)| **c)
+            .map(|(d, _)| d.max(48.0))
+            .sum();
+        let flex_share = if flex_count > 0 {
+            ((available - cookie_taken) / flex_count as f32).max(0.0)
+        } else {
+            0.0
+        };
+        for (d, cookie) in desired.iter().zip(has_cookie) {
+            widths.push(if *cookie { d.max(48.0) } else { flex_share });
+        }
+    }
+    let total: f32 = widths.iter().sum();
+    if total > available && total > 0.0 {
+        let scale = available / total;
+        for w in &mut widths {
+            *w *= scale;
+        }
+    }
+    widths
+}
+
 impl TableVisual {
     /// Wrap cap in display chars for column `ci`, from its
     /// allocated width. Columns without a width cookie wrap here
     /// too when the table overflows the available width and they
     /// were scaled down; a cookie column's cap is its cookie
     /// width unless scaling shrank it further.
-pub(super)     fn col_cap_chars(&self, ci: usize) -> usize {
+    pub(super) fn col_cap_chars(&self, ci: usize) -> usize {
         let cw = self.col_widths.get(ci).copied().unwrap_or(48.0);
         col_cap_chars_for_width(cw)
     }
 
     /// Source content range of one cell, if present.
-pub(super)     fn cell_range(&self, addr_row: usize, ci: usize) -> Option<(usize, usize)> {
+    pub(super) fn cell_range(&self, addr_row: usize, ci: usize) -> Option<(usize, usize)> {
         self.cell_ranges
             .get(addr_row)
             .and_then(|v| v.as_ref())
             .and_then(|ranges| ranges.get(ci))
             .copied()
     }
+}
+
+/// Display range of the active (being edited) cell: the trimmed
+/// content range `content` (orgcst excludes the alignment padding
+/// around the text), extended to cover the caret and the selection
+/// when they sit in that padding — a typed trailing space lies
+/// past `content.end`, spaces typed at the cell start lie before
+/// `content.start`. Alignment padding itself is never displayed,
+/// so text typed into an aligned empty cell (whose insertion
+/// point is at the closing pipe, after the padding) paints at the
+/// cell's left edge instead of after the padding. A
+/// whitespace-only range collapses to a point: nothing paints and
+/// the caret sits at the display start.
+pub(super) fn active_cell_range(
+    text: &str,
+    seg: (usize, usize),
+    content: (usize, usize),
+    caret: usize,
+    sel: (usize, usize),
+) -> (usize, usize) {
+    let (s0, e0) = seg;
+    let cs = content.0.clamp(s0, e0);
+    let ce = content.1.clamp(s0, e0);
+    let in_seg = |off: usize| (s0..=e0).contains(&off);
+    let mut ds = cs;
+    let mut de = ce;
+    if in_seg(caret) {
+        ds = ds.min(caret);
+        de = de.max(caret);
+    }
+    for off in [sel.0, sel.1] {
+        if in_seg(off) {
+            ds = ds.min(off);
+            de = de.max(off);
+        }
+    }
+    if de < ds {
+        de = ds;
+    }
+    if text[ds..de].trim().is_empty() {
+        de = ds;
+    }
+    (ds, de)
 }
 
 /// Parse one separator segment into a cookie (`<l>`, `<15>`, `<c10>`…).
