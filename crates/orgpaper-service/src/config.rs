@@ -289,16 +289,16 @@ pub struct AppConfig {
 /// Built-in Org-language -> grammar aliases. These cover common Org
 /// spellings that are not grammar tokens on their own (`emacs-lisp`);
 /// most short forms (`rs`, `py`, `js`, …) already resolve as grammar
-/// file extensions and need no entry. The table is user-editable in
-/// `init.org`; an entry whose target does not resolve simply leaves the
-/// block on the naive highlighter.
+/// file extensions and need no entry. The alias table is consulted
+/// only after a direct grammar match fails, so a key that already
+/// resolves as a grammar token (`lisp`, `el`, `h`, `zsh`, …) would
+/// never apply and stays out of the table. The table is user-editable
+/// in `init.org`; an entry whose target does not resolve simply leaves
+/// the block on the naive highlighter.
 pub fn default_syntax_aliases() -> std::collections::BTreeMap<String, String> {
     let mut m = std::collections::BTreeMap::new();
     m.insert("emacs-lisp".to_string(), "lisp".to_string());
     m.insert("elisp".to_string(), "lisp".to_string());
-    m.insert("el".to_string(), "lisp".to_string());
-    m.insert("lisp".to_string(), "lisp".to_string());
-    m.insert("zsh".to_string(), "bash".to_string());
     m.insert("shell".to_string(), "bash".to_string());
     m.insert("console".to_string(), "bash".to_string());
     m.insert("python2".to_string(), "python".to_string());
@@ -307,15 +307,9 @@ pub fn default_syntax_aliases() -> std::collections::BTreeMap<String, String> {
     m.insert("node".to_string(), "javascript".to_string());
     m.insert("babel".to_string(), "javascript".to_string());
     m.insert("jsx".to_string(), "javascript".to_string());
-    m.insert("tsx".to_string(), "typescript".to_string());
-    m.insert("cc".to_string(), "c++".to_string());
-    m.insert("cxx".to_string(), "c++".to_string());
-    m.insert("hpp".to_string(), "c++".to_string());
-    m.insert("h".to_string(), "c".to_string());
     m.insert("docker".to_string(), "dockerfile".to_string());
     m.insert("sqlite3".to_string(), "sql".to_string());
     m.insert("sqlite".to_string(), "sql".to_string());
-    m.insert("proto".to_string(), "protobuf".to_string());
     m
 }
 

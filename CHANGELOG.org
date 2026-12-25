@@ -11,6 +11,10 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.9.0...HEAD][Unreleased]]
 
+*** Changed
+
+- The default =syntax_aliases= table lists only spellings that genuinely need a redirect. Entries whose key already resolves as a grammar token (=lisp=, =el=, =h=, =cc=, =cxx=, =hpp=, =proto=, =tsx=, =zsh=) were dropped: the alias table is consulted only after a direct match fails, so they never applied.
+
 *** Fixed
 
 - =M-x org-paper-show-init-example= shows the default config as the example; it rendered the current config's values before.

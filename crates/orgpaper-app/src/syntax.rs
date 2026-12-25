@@ -328,6 +328,21 @@ mod tests {
     }
 
     #[test]
+    fn default_alias_keys_need_the_alias() {
+        // resolve_syntax consults the alias table only after a direct
+        // grammar match fails, so a default entry whose key already
+        // resolves as a grammar token would never apply. Keep the
+        // shipped table to spellings that genuinely need a redirect.
+        let eng = engine();
+        for key in orgpaper_service::config::default_syntax_aliases().keys() {
+            assert!(
+                eng.syntax_set.find_syntax_by_token(key).is_none(),
+                "default alias {key:?} already resolves as a grammar token; the entry never applies"
+            );
+        }
+    }
+
+    #[test]
     fn default_alias_targets_resolve() {
         // Every value in the shipped alias table must name a real
         // grammar, otherwise the default config would silently drop
