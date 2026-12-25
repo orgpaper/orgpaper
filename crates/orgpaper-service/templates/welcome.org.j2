@@ -6,17 +6,33 @@
 
 Org Paper is an editor for plain Org files. It brings together writing, task management and an agenda in one place.
 
-Your documents are ordinary text files stored on disk. You can open them in Emacs, another editor, or work with them directly in Org Paper.
+Your documents are ordinary text files stored on disk. You can open them in Emacs, another editor, or work with them directly in Org Paper. This file itself is an example: everything you see here is Org syntax.
 
-If you're not familiar with Emacs shortcuts, you can switch to the =system= keymap profile in Settings.
+* The basics you need first
 
-** Settings
+** Saving
 
-Open Settings using the button at the bottom-right corner of the window.
+Save the current file with =C-x C-s= (press =Crtl-X= and then =Ctrl-S=) in the Emacs keymap profile, or with =Cmd+S= (macOS) / =Ctrl+S= (other systems) in the =system= profile. This document assumes the =emacs= profile below; if you switched to =system=, =C-x C-f= is =Cmd/Ctrl+O= and =M-x= is =Cmd/Ctrl+Shift+P=.
 
-You can change the theme, Org directory, keyboard shortcuts, spelling dictionaries and agenda files.
+** Keys shown in this document
 
-Changes take effect as soon as you save the settings.
+| You type      | Emacs profile | System profile (macOS / other) |
+|---------------+---------------+--------------------------------|
+| Open a file   | =C-x C-f=     | =Cmd+O= / =Ctrl+O=             |
+| Run a command | =M-x=         | =Cmd+Shift+P= / =Ctrl+Shift+P= |
+| Save          | =C-x C-s=     | =Cmd+S= / =Ctrl+S=             |
+
+** Where your files live
+
+Documents live in your Org directory (default =~/org=). This welcome file and the settings file =init.org= live next to each other in the configuration directory, not in the Org directory.
+
+* Settings
+
+Open the settings with the mode-line button at the bottom-right corner of the window: it opens =init.org= in the editor. You can change the theme, Org directory, keyboard profile and shortcuts, spelling dictionaries and agenda files there.
+
+The settings are TOML blocks inside an Org file. Changes take effect when you save the file. =M-x org-paper-show-init-example= shows an example with the default values in a split buffer.
+
+If Emacs shortcuts are not for you, set =keymap_profile = "system"= in the Keybindings block of the settings.
 
 * A quick look at Org
 
@@ -54,9 +70,9 @@ Add a TODO keyword to a heading to make it a task.
 ** NEXT Read about Org syntax
 ** DONE Open the Welcome document
 
-** Checkboxes
+** Checkboxes [1/4] or [25%]
 
-Use checkboxes for smaller tasks within a heading.
+Use checkboxes for smaller tasks within a heading. Click a checkbox to toggle it; the =[-]= state marks a partially done parent, and statistics cookies above update on toggle.
 
 - [X] Open Org Paper
 - [-] Read this page
@@ -65,7 +81,7 @@ Use checkboxes for smaller tasks within a heading.
 
 ** Tables
 
-Tables can be edited directly in the document.
+Tables can be edited directly in the document: =Tab= moves between cells and the table stays aligned.
 
 | Item      | Quantity | Done |
 |-----------+----------+------|
@@ -75,44 +91,52 @@ Tables can be edited directly in the document.
 
 ** Links
 
-Links can point to websites, files or other places in your Org documents.
+Links can point to websites, files or other places in your Org documents. =Ctrl+click= (or =Cmd+click= on macOS) follows a link.
+
+#+begin_example
+[[file:notes.org::*Project Plan]]        -> opens notes.org at "Project Plan"
+[[file:notes.org::42]]                   -> opens notes.org at line 42
+[[file:code.rs::(setup)]]                -> opens code.rs, finds "(setup)"
+[[id:9f2c...]]                           -> jumps via index to that entry
+[[Plain Heading]]                        -> same-file heading jump
+[[#links]]                               -> jumps to the heading with CUSTOM_ID links
+[[(setup)]]                              -> STATUS: Coderef not resolved: (setup)
+[[shell:ls -la]]                         -> STATUS: shell: links are never executed
+[[doi:10.1000/xyz]]                      -> https://doi.org/10.1000/xyz (with #+LINK: doi), else External literal
+https://orgmode.org                      -> External, OS opener
+<<<important>>> ... important            -> radio targets; definition chip, same-file occurrence jumps
+#+end_example
+
+See more on:
 
 - [[https://orgmode.org/][Org Mode manual]]
 - [[https://orgmode.org/worg/][Worg community documentation]]
 
 ** Timestamps
 
-Org understands dates and times. They can be used for scheduled tasks, deadlines and agenda entries.
+Org understands dates and times. They can be used for scheduled tasks, deadlines and agenda entries. A timestamp shows as a compact chip on screen and keeps its full form in the file.
 
-A scheduled task:
+*** TODO Plan the week
+SCHEDULED: <2097-12-22 Sat>
 
-** TODO Plan the week
-SCHEDULED: <2026-12-22 Tue>
-
-A deadline:
-
-** TODO Finish the project
-DEADLINE: <2026-12-28 Mon>
+*** TODO Finish the project
+DEADLINE: <2097-12-28 Sun>
 
 * Make it yours
 
 ** Your files
 
-Org Paper works with files in your Org directories. Use =C-x C-f= to open an existing file or create a new one.
-
-You can keep your notes, projects and task lists in separate files or organize everything in one place.
+Use =C-x C-f= to open an existing file or create a new one in your Org directory. You can keep your notes, projects and task lists in separate files or organize everything in one place. Pin the files you use daily in the Files sidebar.
 
 ** The agenda
 
-The agenda collects tasks and scheduled events from the files configured for it.
+The agenda collects tasks and scheduled events from the files configured for it. By default it reads =inbox.org= and =agenda.org= from your Org directory. The week view is empty until those files exist, so create one and add a task with a =SCHEDULED:= or =DEADLINE:= line.
 
-Open the agenda using the mode-line button or =M-x org-agenda=.
+Open the agenda with the mode-line Agenda button or =M-x org-agenda=. The dispatcher lists the built-in views; pick =a= for the week agenda or =t= for all TODOs.
 
 ** Capture
 
-Capture lets you add a task or note without first opening its destination file.
-
-Capture templates can be changed in Settings.
+Capture lets you add a task or note without first opening its destination file. Capture has no default keybinding: use the Capture button in the mode-line or =M-x org-capture=. The default templates write a task, a scheduled task and a link-review entry to =inbox.org=. Templates can be changed in the settings.
 
 * Learn more
 
