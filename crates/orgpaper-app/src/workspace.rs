@@ -24,7 +24,7 @@ use orgpaper_core::model::{EntryRef, Priority, TimestampData};
 use orgpaper_core::spell::{LanguageId, LanguageSource, ResolvedLanguages, resolve_requested};
 use orgpaper_service::SpellSaveLanguages;
 use orgpaper_service::service::{AgendaHit, AgendaQuery, FileEntry, ServiceEvent};
-use orgpaper_service::{OrgService, ThemeChoice};
+use orgpaper_service::{AppConfig, OrgService, ThemeChoice};
 
 use crate::buffer::Buffer;
 use crate::datefmt::{DateInput, DateLocale, parse_date_input, timestamp_chip, weekday_abbr};
@@ -5602,12 +5602,13 @@ impl WorkspaceView {
     }
 
     /// `M-x org-paper-show-init-example`: show a freshly rendered
-    /// example settings document in a split to the right. It is a
-    /// scratch-like buffer with no file: saving it prompts for a
-    /// file (write-file), like any other scratch buffer.
+    /// example settings document in a split to the right. The example
+    /// is the default config, not the user's current values: the real
+    /// init.org is opened from the modeline menu. It is a scratch-like
+    /// buffer with no file: saving it prompts for a file
+    /// (write-file), like any other scratch buffer.
     fn show_init_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cfg = self.service.config().clone();
-        let text = orgpaper_service::config::render_init_org(&cfg);
+        let text = orgpaper_service::config::render_init_org(&AppConfig::default());
         let id = self.next_buffer_id;
         self.next_buffer_id += 1;
         let buffer = Buffer::new_named_scratch(id, "init.org (example)".to_string(), text);

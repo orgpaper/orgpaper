@@ -11,6 +11,10 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.9.0...HEAD][Unreleased]]
 
+*** Fixed
+
+- =M-x org-paper-show-init-example= shows the default config as the example; it rendered the current config's values before.
+
 ** [[compare:v0.8.1...v0.9.0][0.9.0]] -- 2026-12-25
 
 *** Added
