@@ -170,6 +170,12 @@ pub(crate) struct AgendaState {
     pub(crate) digit_arg: Option<i64>,
     pub(crate) follow: bool,
     pub(crate) ensure_frames: u8,
+    /// While ensuring the selection visible after upward motion,
+    /// anchor on the day header above the row (so the header
+    /// stays on screen); downward motion anchors on the row
+    /// itself, otherwise GPUI's align-bottom would leave the row
+    /// just below the viewport.
+    pub(crate) ensure_up_anchor: bool,
     /// Date of the last `refresh_stats` (midnight re-query check).
     pub(crate) stats_date: Date,
     /// Remote-edit undo stack: (file, before text, after text).
@@ -190,6 +196,21 @@ pub(crate) struct AgendaState {
     pub(crate) search_last: String,
     pub(crate) search_index: usize,
     pub(crate) search_total: usize,
+}
+
+/// Child index to scroll to for the selected row: the row
+/// itself, or (after upward motion) its day-header anchor when
+/// the row is a day's first.
+pub(crate) fn agenda_scroll_target(
+    row_child_ix: usize,
+    header_ix: Option<usize>,
+    up_anchor: bool,
+) -> usize {
+    if up_anchor {
+        header_ix.unwrap_or(row_child_ix)
+    } else {
+        row_child_ix
+    }
 }
 
 impl AgendaState {
@@ -215,6 +236,7 @@ impl AgendaState {
             digit_arg: None,
             follow: false,
             ensure_frames: 0,
+            ensure_up_anchor: false,
             stats_date: today,
             undo_stack: Vec::new(),
             shift_base: None,
@@ -473,6 +495,18 @@ mod agenda_key_tests {
     use super::search::*;
     use super::*;
     use gpui::{Keystroke, Modifiers};
+
+    #[test]
+    fn scroll_target_anchors_header_only_moving_up() {
+        // Downward: the row itself (aligning its day header to
+        // the viewport bottom left the row below the fold).
+        assert_eq!(agenda_scroll_target(7, Some(6), false), 7);
+        // Upward: keep the day header on screen.
+        assert_eq!(agenda_scroll_target(7, Some(6), true), 6);
+        // No header anchor: the row either way.
+        assert_eq!(agenda_scroll_target(7, None, true), 7);
+        assert_eq!(agenda_scroll_target(7, None, false), 7);
+    }
 
     pub(crate) fn ks(key: &str) -> Keystroke {
         Keystroke {

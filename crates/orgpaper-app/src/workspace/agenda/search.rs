@@ -74,6 +74,7 @@ impl WorkspaceView {
                 if pos != self.agenda.selected {
                     self.agenda.selected = pos;
                     self.agenda.ensure_frames = 2;
+                    self.agenda.ensure_up_anchor = self.agenda.search_backward;
                     if self.agenda.follow
                         && let Some(hit) = self.agenda_selected_hit()
                     {
@@ -105,12 +106,14 @@ impl WorkspaceView {
         }
         if ks.modifiers.control && !ks.modifiers.alt && ks.key == "g" {
             let origin = self.agenda.search_origin;
+            let up_anchor = origin < self.agenda.selected;
             self.finish_agenda_search();
             let n = self.agenda.selectable_count();
             if n > 0 {
                 self.agenda.selected = origin.min(n - 1);
             }
             self.agenda.ensure_frames = 2;
+            self.agenda.ensure_up_anchor = up_anchor;
             cx.notify();
             return true;
         }

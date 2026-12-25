@@ -214,7 +214,11 @@ impl WorkspaceView {
                 let row_idx = sel_idx;
                 if selected && scroll_target.is_none() {
                     let anchor: Option<usize> = $scroll_anchor;
-                    scroll_target = Some(anchor.unwrap_or(child_ix));
+                    scroll_target = Some(super::agenda_scroll_target(
+                        child_ix,
+                        anchor,
+                        self.agenda.ensure_up_anchor,
+                    ));
                 }
                 child_ix += 1;
                 let marked = self.agenda.marks.contains(&AgendaMark::from(hit));
@@ -495,8 +499,19 @@ impl WorkspaceView {
         // above, so no second walk over the hit lists is needed.
         if self.agenda.ensure_frames > 0 {
             self.agenda.ensure_frames -= 1;
+            if self.agenda.ensure_frames == 0 {
+                self.agenda.ensure_up_anchor = false;
+            }
             if let Some(ix) = scroll_target {
-                self.agenda_scroll.scroll_to_item(ix);
+                let total = self.agenda.selectable_count();
+                if total > 0 && self.agenda.selected + 1 >= total {
+                    // Last row: align the content bottom so the
+                    // final item is fully visible, not one row
+                    // short of the viewport edge.
+                    self.agenda_scroll.scroll_to_bottom();
+                } else {
+                    self.agenda_scroll.scroll_to_item(ix);
+                }
             }
         }
 

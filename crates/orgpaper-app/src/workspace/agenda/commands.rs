@@ -26,6 +26,7 @@ impl WorkspaceView {
                     if next != self.agenda.selected {
                         self.agenda.selected = next;
                         self.agenda.ensure_frames = 2;
+                        self.agenda.ensure_up_anchor = *d < 0;
                         if self.agenda.follow {
                             if let Some(hit) = self.agenda_selected_hit() {
                                 self.agenda_open_hit(&hit, AgendaOpenMode::Show, window, cx);
