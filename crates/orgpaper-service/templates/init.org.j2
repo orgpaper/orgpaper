@@ -1,0 +1,172 @@
+#+title: Org Paper settings
+#+version: {{ version }}
+
+Use =M-x org-paper-show-init-example= to view an example in a split buffer.
+
+Edit the =toml= blocks below and save with =C-x C-s=. Changes take effect immediately. All blocks are merged into a single configuration.
+
+* Appearance
+
+Choose the color theme.
+
+#+begin_src toml
+theme = "{{ theme }}"
+#+end_src
+
+Available themes:
+- =paper= (light)
+- =graphite= (dark)
+- =system= (follow the system appearance)
+
+* Files
+
+=org_dir= is the directory used for Org files. =startup_doc= is opened at launch instead of the scratch buffer.
+
+=find_file_dir= sets the starting directory for =C-x C-f= when the current buffer has no file. Defaults to =$HOME=.
+
+#+begin_src toml
+org_dir = "{{ org_dir }}"
+{{ startup }}find_file_dir = "{{ find_file_dir }}"
+#+end_src
+
+* Editor
+
+Show absolute line numbers in the gutter when a window opens. This setting applies to all windows.
+
+Line numbers can also be toggled per window with =M-x line-number-mode=. Use the mode-line button or =M-x global-line-number-mode= to change the global setting.
+
+#+begin_src toml
+line_numbers = {{ line_numbers }}
+#+end_src
+
+* Sidebar
+
+Files pinned to the top of the sidebar (or manage via right-click). Pins made in the UI are stored in =pinned.txt= next to this file and merged after the list below.
+
+#+begin_src toml
+pinned_docs = {{ pinned_docs }}
+recent_files = {{ recent_files }}
+#+end_src
+
+* Keybindings
+
+The keymap profile determines the keyboard shortcuts. =emacs= (the default) uses Emacs-style keys. =system= uses the platform convention: Cmd on macOS, Ctrl elsewhere. See the repository's =docs/keybindings.org= for the full table of both profiles.
+
+=sidebar_key= toggles the Files sidebar. =inspector_key= toggles the inspector. =agenda_key= toggles the agenda panel. None of them has a keybinding unless you set one here explicitly. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=).
+
+Save the file to apply changes. In Emacs mode, press =C-x C-s= (=Ctrl-X=, then =Ctrl-S=). Subsequent shortcuts use the selected keymap profile.
+
+#+begin_src toml
+keymap_profile = "{{ keymap_profile }}"
+{{ sidebar_key }}{{ inspector_key }}{{ agenda_key }}#+end_src
+
+* Spelling
+
+Default dictionaries used when a file does not specify
+its own languages.
+
+#+begin_src toml
+{{ spell_languages }}#+end_src
+
+** Language selection
+
+A file can set its spelling languages with =#+SPELL_LANGUAGES=. This takes priority over
+=#+LANGUAGE=, which is treated as a language hint.
+
+For example:
+
+- =#+SPELL_LANGUAGES: en_US uk_UA= sets both dictionaries.
+- =#+LANGUAGE: en= uses the document language as a hint.
+
+Emacs Local Variables are also supported:
+
+- =ispell-local-dictionary: "de_DE,en_US"=
+- =jinx-languages: "de_DE en_US"=
+
+A language selected for the current buffer takes priority over all file and global settings.
+
+Use canonical language codes such as =en_GB=. Hyphenated codes like =en-GB= are also accepted. A bare language code such as =en= selects the only available English dictionary.
+
+*Dictionary paths*
+
+On Linux, personal dictionaries live under =$XDG_CONFIG_HOME= (default =~/.config=). On macOS, they live under =~/Library/Application Support=. Here =<config>= stands for that base directory. Words added by the user go to =<config>/enchant/<Lang>.dic= when that file exists. Otherwise, Org Paper uses =<config>/orgpaper/spell/<Lang>.dic=.
+
+=spell_path= names Hunspell dictionaries explicitly. The value is a per-language map, a directory scanned for dictionaries, or a single =.dic= file. An invalid explicit path is reported as an error.
+
+#+begin_src toml
+{{ spell_path }}#+end_src
+
+Example: src_toml{spell_path = { en_US = "/path/to/en_US.dic", uk_UA = "/path/to/uk_UA.dic" }} or src_toml{spell_path = "/path/to/dicts/"}.
+
+*Saving language changes*
+
+=spell_save_languages= controls what happens after using Change languages:
+
+- =ask= (ask whether to save the choice to the file)
+- =always= (write =#+SPELL_LANGUAGES= to the file)
+- =never= (keep the choice for the current buffer only)
+
+#+begin_src toml
+{{ spell_save_languages }}#+end_src
+
+* Agenda
+
+=agenda_files= lists the files searched by the agenda. Paths are relative to =org_dir= unless they are absolute.
+
+=agenda_key= opens the agenda dispatcher (see Keybindings above).
+
+Custom agenda commands appear in the dispatcher beside the built-in views. Types are =agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming= and =block= (with =parts=). =match= is a matcher expression. Settings override the global behavior keys for that section. The =[[agenda_command]]= tables are written at the end of this file.
+
+#+begin_src toml
+agenda_files = {{ agenda_files }}
+#+end_src
+
+* Behavior
+
+These settings control how Org Paper handles entries, timestamps, tags and completed tasks.
+
+#+begin_src toml
+{{ behavior }}#+end_src
+
+* TODOs
+
+Set the default priority for new entries. =todo= defines the TODO keywords and their order; each sequence has active and done states, and the =[[todo]]= tables are written at the end of this file.
+
+#+begin_src toml
+{{ todo_default }}#+end_src
+
+* Capture
+
+Capture templates define the entries created by the capture command.
+
+Each template has a single-character key, a name, a target file and a template body. The target file is relative to org_dir unless it is an absolute path. headline is optional.
+
+Template placeholders are expanded when the entry is captured. The =[[capture_templates]]= tables are written at the end of this file.
+
+#+begin_src toml
+{{ capture_id }}#+end_src
+
+TOML root keys must come before any table, so every bare key is above and the tables are collected at the end of this file.
+
+* TODO sequences
+
+#+begin_src toml
+{{ todo }}#+end_src
+
+* Capture templates
+
+#+begin_src toml
+{{ capture }}#+end_src
+{% if agenda_commands %}
+* Agenda commands
+
+#+begin_src toml
+{{ agenda_commands }}#+end_src
+{% endif %}
+* Syntax highlighting
+
+Source blocks (#+begin_src …) and inline src bodies are highlighted with per-language grammars. =syntax_aliases= maps an Org language name to a grammar name; it is consulted only after a direct grammar match on the language fails. Keys are Org language names (lowercased), values are grammar names. Add, edit or remove entries here and save to apply. A language that resolves to no grammar (and has no working alias) falls back to the language-agnostic naive highlighter.
+
+#+begin_src toml
+[syntax_aliases]
+{{ syntax_aliases }}#+end_src

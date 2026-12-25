@@ -16,6 +16,11 @@ use orgpaper_core::config::CoreConfig;
 use orgpaper_core::spell::LanguageId;
 use serde::{Deserialize, Serialize};
 
+/// Embedded minijinja templates for the generated Org files, kept in
+/// `templates/` so the document layout is easy to read and edit.
+const INIT_ORG_TEMPLATE: &str = include_str!("../templates/init.org.j2");
+const WELCOME_ORG_TEMPLATE: &str = include_str!("../templates/welcome.org.j2");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
@@ -792,6 +797,18 @@ pub fn tilde_display(p: &Path) -> String {
     p.display().to_string()
 }
 
+/// Render an embedded minijinja template. A template failure is a
+/// programmer error (the template ships inside the binary), so it panics.
+fn render_embedded(template: &str, ctx: &minijinja::Value) -> String {
+    let mut env = minijinja::Environment::new();
+    // The generated files end with a newline; minijinja strips it by default.
+    env.set_keep_trailing_newline(true);
+    let tmpl = env
+        .template_from_str(template)
+        .expect("embedded template parses");
+    tmpl.render(ctx).expect("embedded template renders")
+}
+
 /// Render the settings Org file: one documented section per block,
 /// pre-filled with the given config's current values.
 pub fn render_init_org(cfg: &AppConfig) -> String {
@@ -988,70 +1005,8 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         capture_toml.push_str(&format!("template = {:?}\n\n", t.template));
     }
 
-    let mut out = String::new();
-    out.push_str(&format!(
-        "#+title: Org Paper settings\n\
-         #+version: {}\n\
-         \n\
-         Use =M-x org-paper-show-init-example= to view an example in a split buffer.\n\
-         \n\
-         Edit the =toml= blocks below and save with =C-x C-s=. Changes take effect immediately. All blocks are merged into a single configuration.\n\
-         \n\
-         * Appearance\n\
-         \n\
-         Choose the color theme.\n\
-         \n\
-         #+begin_src toml\n\
-         theme = \"{theme_name}\"\n\
-         #+end_src\n\
-         \n\
-         Available themes:\n\
-         - =paper= (light)\n\
-         - =graphite= (dark)\n\
-         - =system= (follow the system appearance)\n\
-         \n",
-        env!("CARGO_PKG_VERSION")
-    ));
-    out.push_str("* Files\n\n");
-    out.push_str(
-        "=org_dir= is the directory used for Org files. =startup_doc= is opened at launch instead of the scratch buffer.\n\n\
-         =find_file_dir= sets the starting directory for =C-x C-f= when the current buffer has no file. Defaults to =$HOME=.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&format!("org_dir = {}\n", quoted(&org_dir)));
-    out.push_str(&startup);
-    out.push_str(&format!("find_file_dir = {}\n", quoted(&find_file_dir)));
-    out.push_str("#+end_src\n\n");
-    out.push_str(
-        "* Editor\n\n\
-         Show absolute line numbers in the gutter when a window opens. This setting applies to all windows.\n\n\
-         Line numbers can also be toggled per window with =M-x line-number-mode=. Use the mode-line button or =M-x global-line-number-mode= to change the global setting.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&format!("line_numbers = {}\n", cfg.line_numbers));
-    out.push_str(
-        "#+end_src\n\n\
-         * Sidebar\n\n\
-         Files pinned to the top of the sidebar (or manage via right-click). Pins made in the UI are stored in =pinned.txt= next to this file and merged after the list below.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&format!("pinned_docs = {}\n", path_list(&cfg.pinned_docs)));
-    out.push_str(&format!(
-        "recent_files = {}\n",
-        path_list(&cfg.recent_files)
-    ));
-    out.push_str(
-        "#+end_src\n\n\
-         * Keybindings\n\n\
-         The keymap profile determines the keyboard shortcuts. =emacs= (the default) uses Emacs-style keys. =system= uses the platform convention: Cmd on macOS, Ctrl elsewhere. See the repository's =docs/keybindings.org= for the full table of both profiles.\n\n\
-         =sidebar_key= toggles the Files sidebar. =inspector_key= toggles the inspector. =agenda_key= toggles the agenda panel. None of them has a keybinding unless you set one here explicitly. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=).\n\n\
-         Save the file to apply changes. In Emacs mode, press =C-x C-s= (=Ctrl-X=, then =Ctrl-S=). Subsequent shortcuts use the selected keymap profile.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&format!(
-        "keymap_profile = {}\n",
-        quoted(&cfg.keymap_profile)
-    ));
+    // Sidebar/inspector/agenda key examples follow the active profile:
+    // system notation on `system`, Emacs notation otherwise.
     let (sidebar_ex, inspector_ex, agenda_ex) = if cfg.keymap_profile == "system" {
         if cfg!(target_os = "macos") {
             ("Cmd-B", "Cmd-I", "Cmd-Shift-A")
@@ -1061,95 +1016,7 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
     } else {
         ("C-c s", "C-c i", "C-c a")
     };
-    out.push_str(&key_line("sidebar_key", &cfg.sidebar_key, sidebar_ex));
-    out.push_str(&key_line("inspector_key", &cfg.inspector_key, inspector_ex));
-    out.push_str(&key_line("agenda_key", &cfg.agenda_key, agenda_ex));
-    out.push_str("#+end_src\n\n");
-    out.push_str(
-        "* Spelling\n\n\
-         Default dictionaries used when a file does not specify\n\
-         its own languages.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&one("spell_languages", &cfg.spell_languages));
-    out.push_str(
-        "#+end_src\n\n\
-         ** Language selection\n\n\
-         A file can set its spelling languages with =#+SPELL_LANGUAGES=. This takes priority over\n\
-         =#+LANGUAGE=, which is treated as a language hint.\n\n\
-         For example:\n\n\
-         - =#+SPELL_LANGUAGES: en_US uk_UA= sets both dictionaries.\n\
-         - =#+LANGUAGE: en= uses the document language as a hint.\n\n\
-         Emacs Local Variables are also supported:\n\n\
-         - =ispell-local-dictionary: \"de_DE,en_US\"=\n\
-         - =jinx-languages: \"de_DE en_US\"=\n\n\
-         A language selected for the current buffer takes priority over all file and global settings.\n\n\
-         Use canonical language codes such as =en_GB=. Hyphenated codes like =en-GB= are also accepted. A bare language code such as =en= selects the only available English dictionary.\n\n\
-         *Dictionary paths*\n\n\
-         On Linux, personal dictionaries live under =$XDG_CONFIG_HOME= (default =~/.config=). On macOS, they live under =~/Library/Application Support=. Here =<config>= stands for that base directory. Words added by the user go to =<config>/enchant/<Lang>.dic= when that file exists. Otherwise, Org Paper uses =<config>/orgpaper/spell/<Lang>.dic=.\n\n\
-         =spell_path= names Hunspell dictionaries explicitly. The value is a per-language map, a directory scanned for dictionaries, or a single =.dic= file. An invalid explicit path is reported as an error.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&one("spell_path", &cfg.spell_path));
-    out.push_str(
-        "#+end_src\n\n\
-         Example: src_toml{spell_path = { en_US = \"/path/to/en_US.dic\", uk_UA = \"/path/to/uk_UA.dic\" }} or src_toml{spell_path = \"/path/to/dicts/\"}.\n\n\
-         *Saving language changes*\n\n\
-         =spell_save_languages= controls what happens after using Change languages:\n\n\
-         - =ask= (ask whether to save the choice to the file)\n\
-         - =always= (write =#+SPELL_LANGUAGES= to the file)\n\
-         - =never= (keep the choice for the current buffer only)\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&one("spell_save_languages", &cfg.spell_save_languages));
-    out.push_str(
-        "#+end_src\n\n\
-         * Agenda\n\n\
-         =agenda_files= lists the files searched by the agenda. Paths are relative to =org_dir= unless they are absolute.\n\n\
-         =agenda_key= opens the agenda dispatcher (see Keybindings above).\n\n\
-         Custom agenda commands appear in the dispatcher beside the built-in views. Types are =agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming= and =block= (with =parts=). =match= is a matcher expression. Settings override the global behavior keys for that section. The =[[agenda_command]]= tables are written at the end of this file.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&format!("agenda_files = {agenda_files_toml}\n"));
-    // [[agenda_command]] tables are emitted at the end of the file.
-    out.push_str("#+end_src\n\n");
-    out.push_str(
-        "* Behavior\n\n\
-         These settings control how Org Paper handles entries, timestamps, tags and completed tasks.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&behavior_toml);
-    out.push_str(
-        "#+end_src\n\n\
-         * TODOs\n\n\
-         Set the default priority for new entries. =todo= defines the TODO keywords and their order; each sequence has active and done states, and the =[[todo]]= tables are written at the end of this file.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&todo_default_toml);
-    out.push_str(
-        "#+end_src\n\n\
-         * Capture\n\n\
-         Capture templates define the entries created by the capture command.\n\n\
-         Each template has a single-character key, a name, a target file and a template body. The target file is relative to org_dir unless it is an absolute path. headline is optional.\n\n\
-         Template placeholders are expanded when the entry is captured. The =[[capture_templates]]= tables are written at the end of this file.\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&capture_id_toml);
-    out.push_str(
-        "#+end_src\n\n\
-         TOML root keys must come before any table, so every bare key is above and the tables are collected at the end of this file.\n\n\
-         * TODO sequences\n\n\
-         #+begin_src toml\n",
-    );
-    out.push_str(&todo_toml);
-    out.push_str("#+end_src\n\n* Capture templates\n\n#+begin_src toml\n");
-    out.push_str(&capture_toml);
-    out.push_str("#+end_src\n");
-    if !agenda_commands_toml.trim().is_empty() {
-        out.push_str("\n* Agenda commands\n\n#+begin_src toml\n");
-        out.push_str(&agenda_commands_toml);
-        out.push_str("#+end_src\n");
-    }
+
     // Syntax-highlighting aliases: a `[syntax_aliases]` table at the end
     // (with the other tables, so every root key still precedes it), one
     // `"org-language" = "grammar"` line per entry so the map is easy to
@@ -1158,18 +1025,41 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
     for (k, v) in &cfg.syntax_aliases {
         syntax_aliases_toml.push_str(&format!("{} = {}\n", quoted(k), quoted(v)));
     }
-    out.push_str(
-        "\n* Syntax highlighting\n\n\
-         Source blocks (#+begin_src …) and inline src bodies are highlighted with per-language grammars. \
-         =syntax_aliases= maps an Org language name to a grammar name; it is consulted only after a direct \
-         grammar match on the language fails. Keys are Org language names (lowercased), values are grammar \
-         names. Add, edit or remove entries here and save to apply. A language that resolves to no grammar \
-         (and has no working alias) falls back to the language-agnostic naive highlighter.\n\n\
-         #+begin_src toml\n[syntax_aliases]\n",
-    );
-    out.push_str(&syntax_aliases_toml);
-    out.push_str("#+end_src\n");
-    out
+
+    // The document skeleton and prose live in the embedded minijinja
+    // template (`templates/init.org.j2`); the computed TOML fragments
+    // are passed in as pre-rendered strings. Each fragment is a run of
+    // complete lines ending with its own newline, so the template puts
+    // `#+end_src` (or the next key) directly after `{{ fragment }}`;
+    // the template must not add a newline there, or an empty fragment
+    // would leave a blank line behind.
+    let ctx = minijinja::context! {
+        version => env!("CARGO_PKG_VERSION"),
+        theme => theme_name,
+        org_dir => org_dir,
+        find_file_dir => find_file_dir,
+        startup => startup,
+        // minijinja renders bools Python-style (`False`); TOML wants lowercase.
+        line_numbers => cfg.line_numbers.to_string(),
+        pinned_docs => path_list(&cfg.pinned_docs),
+        recent_files => path_list(&cfg.recent_files),
+        keymap_profile => cfg.keymap_profile.clone(),
+        sidebar_key => key_line("sidebar_key", &cfg.sidebar_key, sidebar_ex),
+        inspector_key => key_line("inspector_key", &cfg.inspector_key, inspector_ex),
+        agenda_key => key_line("agenda_key", &cfg.agenda_key, agenda_ex),
+        spell_languages => one("spell_languages", &cfg.spell_languages),
+        spell_path => one("spell_path", &cfg.spell_path),
+        spell_save_languages => one("spell_save_languages", &cfg.spell_save_languages),
+        agenda_files => agenda_files_toml,
+        behavior => behavior_toml,
+        todo_default => todo_default_toml,
+        todo => todo_toml,
+        capture_id => capture_id_toml,
+        capture => capture_toml,
+        agenda_commands => agenda_commands_toml,
+        syntax_aliases => syntax_aliases_toml,
+    };
+    render_embedded(INIT_ORG_TEMPLATE, &ctx)
 }
 
 /// Write the settings Org file for `cfg` (first run / legacy migration).
@@ -1183,134 +1073,9 @@ pub fn save_init_org(loc: &Locations, cfg: &AppConfig) -> Result<(), String> {
 /// `init.org` is first created, pinned (in `pinned.txt`), and opened
 /// as the startup buffer so a new user lands on a guided tour.
 pub fn welcome_org() -> String {
-    format!(
-        r#"#+title: Welcome to Org Paper
-#+subtitle: A place for your notes, tasks and ideas.
-#+version: {}
-
-* Welcome
-
-Org Paper is an editor for plain Org files. It brings together writing, task management and an agenda in one place.
-
-Your documents are ordinary text files stored on disk. You can open them in Emacs, another editor, or work with them directly in Org Paper.
-
-If you're not familiar with Emacs shortcuts, you can switch to the =system= keymap profile in Settings.
-
-** Settings
-
-Open Settings using the button at the bottom-right corner of the window.
-
-You can change the theme, Org directory, keyboard shortcuts, spelling dictionaries and agenda files.
-
-Changes take effect as soon as you save the settings.
-
-* A quick look at Org
-
-Org is a plain-text format for writing and organizing information. A few examples are enough to get started.
-
-** Heading
-
-Headings organize a document into sections. Use them to split notes into smaller parts.
-
-*** Subheading
-
-Headings can be nested as deeply as needed.
-
-** Lists
-
-Unordered lists are useful for notes and simple checklists.
-
-- First item
-- Second item
-  - A nested item
-  - Another nested item
-- Third item
-
-Ordered lists work too:
-
-1) First step
-2) Second step
-3) Third step
-
-* Tasks
-
-Add a TODO keyword to a heading to make it a task.
-
-** TODO Try Org Paper
-** NEXT Read about Org syntax
-** DONE Open the Welcome document
-
-** Checkboxes
-
-Use checkboxes for smaller tasks within a heading.
-
-- [X] Open Org Paper
-- [-] Read this page
-- [ ] Create your first document
-- [ ] Add a few tasks
-
-** Tables
-
-Tables can be edited directly in the document.
-
-| Item      | Quantity | Done |
-|-----------+----------+------|
-| Books     |        3 | yes  |
-| Notebooks |        2 | no   |
-| Pens      |        5 | yes  |
-
-** Links
-
-Links can point to websites, files or other places in your Org documents.
-
-- [[https://orgmode.org/][Org Mode manual]]
-- [[https://orgmode.org/worg/][Worg community documentation]]
-
-** Timestamps
-
-Org understands dates and times. They can be used for scheduled tasks, deadlines and agenda entries.
-
-A scheduled task:
-
-** TODO Plan the week
-SCHEDULED: <2026-12-22 Tue>
-
-A deadline:
-
-** TODO Finish the project
-DEADLINE: <2026-12-28 Mon>
-
-* Make it yours
-
-** Your files
-
-Org Paper works with files in your Org directories. Use =C-x C-f= to open an existing file or create a new one.
-
-You can keep your notes, projects and task lists in separate files or organize everything in one place.
-
-** The agenda
-
-The agenda collects tasks and scheduled events from the files configured for it.
-
-Open the agenda using the mode-line button or =M-x org-agenda=.
-
-** Capture
-
-Capture lets you add a task or note without first opening its destination file.
-
-Capture templates can be changed in Settings.
-
-* Learn more
-
-Org Paper uses the Org file format developed for Emacs.
-
-The Org Mode website has a manual covering its syntax, timestamps, links, tables, tasks and other features.
-
-- [[https://orgmode.org/][Org Mode]]
-- [[https://orgmode.org/manual/][Org Mode manual]]
-- [[https://orgmode.org/worg/][Worg]]
-"#,
-        env!("CARGO_PKG_VERSION")
+    render_embedded(
+        WELCOME_ORG_TEMPLATE,
+        &minijinja::context! { version => env!("CARGO_PKG_VERSION") },
     )
 }
 

@@ -1,0 +1,125 @@
+#+title: Welcome to Org Paper
+#+subtitle: A place for your notes, tasks and ideas.
+#+version: {{ version }}
+
+* Welcome
+
+Org Paper is an editor for plain Org files. It brings together writing, task management and an agenda in one place.
+
+Your documents are ordinary text files stored on disk. You can open them in Emacs, another editor, or work with them directly in Org Paper.
+
+If you're not familiar with Emacs shortcuts, you can switch to the =system= keymap profile in Settings.
+
+** Settings
+
+Open Settings using the button at the bottom-right corner of the window.
+
+You can change the theme, Org directory, keyboard shortcuts, spelling dictionaries and agenda files.
+
+Changes take effect as soon as you save the settings.
+
+* A quick look at Org
+
+Org is a plain-text format for writing and organizing information. A few examples are enough to get started.
+
+** Heading
+
+Headings organize a document into sections. Use them to split notes into smaller parts.
+
+*** Subheading
+
+Headings can be nested as deeply as needed.
+
+** Lists
+
+Unordered lists are useful for notes and simple checklists.
+
+- First item
+- Second item
+  - A nested item
+  - Another nested item
+- Third item
+
+Ordered lists work too:
+
+1) First step
+2) Second step
+3) Third step
+
+* Tasks
+
+Add a TODO keyword to a heading to make it a task.
+
+** TODO Try Org Paper
+** NEXT Read about Org syntax
+** DONE Open the Welcome document
+
+** Checkboxes
+
+Use checkboxes for smaller tasks within a heading.
+
+- [X] Open Org Paper
+- [-] Read this page
+- [ ] Create your first document
+- [ ] Add a few tasks
+
+** Tables
+
+Tables can be edited directly in the document.
+
+| Item      | Quantity | Done |
+|-----------+----------+------|
+| Books     |        3 | yes  |
+| Notebooks |        2 | no   |
+| Pens      |        5 | yes  |
+
+** Links
+
+Links can point to websites, files or other places in your Org documents.
+
+- [[https://orgmode.org/][Org Mode manual]]
+- [[https://orgmode.org/worg/][Worg community documentation]]
+
+** Timestamps
+
+Org understands dates and times. They can be used for scheduled tasks, deadlines and agenda entries.
+
+A scheduled task:
+
+** TODO Plan the week
+SCHEDULED: <2026-12-22 Tue>
+
+A deadline:
+
+** TODO Finish the project
+DEADLINE: <2026-12-28 Mon>
+
+* Make it yours
+
+** Your files
+
+Org Paper works with files in your Org directories. Use =C-x C-f= to open an existing file or create a new one.
+
+You can keep your notes, projects and task lists in separate files or organize everything in one place.
+
+** The agenda
+
+The agenda collects tasks and scheduled events from the files configured for it.
+
+Open the agenda using the mode-line button or =M-x org-agenda=.
+
+** Capture
+
+Capture lets you add a task or note without first opening its destination file.
+
+Capture templates can be changed in Settings.
+
+* Learn more
+
+Org Paper uses the Org file format developed for Emacs.
+
+The Org Mode website has a manual covering its syntax, timestamps, links, tables, tasks and other features.
+
+- [[https://orgmode.org/][Org Mode]]
+- [[https://orgmode.org/manual/][Org Mode manual]]
+- [[https://orgmode.org/worg/][Worg]]

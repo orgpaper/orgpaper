@@ -12,6 +12,7 @@ orgpaper-core = { version = "0.5.0", git = "https://github.com/orgpaper/orgpaper
 orgcst = { git = "https://github.com/orgpaper/orgcst", tag = "v0.4.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+minijinja = "2"
 toml = "0.9"
 dirs = "7"
 thiserror = "2"
