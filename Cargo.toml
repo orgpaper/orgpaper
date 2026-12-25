@@ -21,6 +21,7 @@ unicode-width = "0.2"
 jiff = "0.2"
 gpui = "=0.3.0"
 unicode-segmentation = "1"
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 
 [profile.release]
 lto = "thin"

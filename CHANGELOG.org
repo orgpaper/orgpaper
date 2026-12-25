@@ -11,6 +11,10 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.8.1...HEAD][Unreleased]]
 
+*** Added
+
+- Per-language code syntax highlighting in =#+begin_src=, =#+begin_example= and =#+begin_export= block bodies and inline =src_lang{…}= spans. Grammars are the Sublime Text definitions bundled with =two-face=, driven by =syntect= on the pure-Rust =fancy-regex= backend. A block body is highlighted as a whole, so block comments and multi-line strings carry across lines. Colours follow the active paper/graphite theme. A language that resolves to no grammar keeps the previous language-agnostic highlighter. The Org-language to grammar alias table is editable in =init.org= under the /Syntax highlighting/ heading (=syntax_aliases=).
+
 ** [[compare:v0.8.0...v0.8.1][0.8.1]] -- 2026-12-24
 
 *** Fixed

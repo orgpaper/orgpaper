@@ -33,6 +33,7 @@ use crate::decorations::{
     BlockClass, DecoStore, Decorations, FoldRange, LineDeco, RunStyle, Seg, WidgetKind,
     affected_line_indices, build_with_doc, rebuild_affected,
 };
+use crate::syntax::SyntaxRole;
 use crate::theme::{Theme, font, mono_font};
 
 actions!(
@@ -1490,6 +1491,10 @@ pub struct EditorView {
     /// cursor the moment Ctrl is pressed/released (no move needed).
     last_mouse_pos: Option<Point<Pixels>>,
     core_cfg: CoreConfig,
+    /// User-editable Org-language-name -> grammar-name alias table for
+    /// code highlighting (from `AppConfig::syntax_aliases`), pushed by
+    /// the workspace on config load/reload.
+    syntax_aliases: std::collections::BTreeMap<String, String>,
     pub source_mode: bool,
     last_deco_source: Option<bool>,
     /// Emacs mark mode (C-Space): movement extends the region from
@@ -1654,6 +1659,7 @@ impl EditorView {
             hover_sb: false,
             last_mouse_pos: None,
             core_cfg: CoreConfig::default(),
+            syntax_aliases: std::collections::BTreeMap::new(),
             source_mode: false,
             last_deco_source: None,
             mark_mode: false,
@@ -1723,6 +1729,20 @@ impl EditorView {
         self.folds_seeded = false;
         self.last_text = String::from("\u{0}invalidate");
         self.shape_cache.clear();
+    }
+
+    /// Replace the syntax-highlight alias table and invalidate shaped
+    /// lines so the next rebuild re-highlights with the new aliases.
+    pub fn set_syntax_aliases(&mut self, aliases: std::collections::BTreeMap<String, String>) {
+        if self.syntax_aliases != aliases {
+            self.syntax_aliases = aliases;
+            // The highlight memo is keyed by (language, text) and omits
+            // the aliases; drop it so a language whose resolution the
+            // new aliases change is recomputed.
+            crate::syntax::clear_cache();
+            self.last_text = String::from("\u{0}invalidate");
+            self.shape_cache.clear();
+        }
     }
 
     fn today(&self) -> Date {
@@ -1830,8 +1850,15 @@ impl EditorView {
             Some(b) => b,
             None => {
                 let doc_rc = self.incremental_document(edit_range);
-                let (dec, store) =
-                    build_with_doc(&doc_rc, caret, sel, today, locale, self.source_mode);
+                let (dec, store) = build_with_doc(
+                    &doc_rc,
+                    caret,
+                    sel,
+                    today,
+                    locale,
+                    self.source_mode,
+                    &self.syntax_aliases,
+                );
                 (dec, doc_rc, Rc::new(store))
             }
         };
@@ -6218,6 +6245,7 @@ impl EditorView {
                     | RunStyle::MetaChip
                     | RunStyle::MetaMono
                     | RunStyle::Code
+                    | RunStyle::Syntax(_)
             )
             || matches!(block, BlockClass::SrcBody | BlockClass::DrawerBody);
         let base_font = if mono {
@@ -6258,6 +6286,22 @@ impl EditorView {
             RunStyle::MonoComment => (t.faint, Some(t.code_bg), None, false),
             RunStyle::MonoNumber => (t.accent, Some(t.code_bg), None, false),
             RunStyle::MonoKeyword => (t.todo_active, Some(t.code_bg), None, false),
+            RunStyle::Syntax(role) => {
+                let p = &t.syntax;
+                let color = match role {
+                    SyntaxRole::Comment => p.comment,
+                    SyntaxRole::String => p.string,
+                    SyntaxRole::Keyword => p.keyword,
+                    SyntaxRole::Number => p.number,
+                    SyntaxRole::Type => p.type_,
+                    SyntaxRole::Function => p.function,
+                    SyntaxRole::Variable => p.variable,
+                    SyntaxRole::Constant => p.constant,
+                    SyntaxRole::Support => p.support,
+                    SyntaxRole::Default => t.ink,
+                };
+                (color, Some(t.code_bg), None, false)
+            }
             RunStyle::Code => (t.ink, Some(t.code_bg), None, false),
             RunStyle::TodoActive => (t.accent_contrast, Some(t.accent), None, false),
             RunStyle::TodoDone => (t.accent_contrast, Some(t.todo_done), None, false),
@@ -9434,7 +9478,8 @@ fn paint_layout(
                         | RunStyle::NoteChip
                         | RunStyle::WarningChip
                         | RunStyle::TipChip
-                        | RunStyle::MonoKeyword,
+                        | RunStyle::MonoKeyword
+                        | RunStyle::Syntax(_),
                     ) => theme.ink,
                     _ => theme.accent,
                 };

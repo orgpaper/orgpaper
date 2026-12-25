@@ -2631,9 +2631,11 @@ impl WorkspaceView {
             Some(p) => service.effective_core_config(p, &scratch.text),
             None => core_cfg.clone(),
         };
+        let init_aliases = service.config().syntax_aliases.clone();
         let editor = cx.new(|ec| {
             let mut e = EditorView::new(scratch, service.clone(), theme, ec);
             e.set_core_config(init_core_cfg);
+            e.set_syntax_aliases(init_aliases);
             e
         });
         let minibuffer = cx.new(|mc| MinibufferView::new(theme, mc));
@@ -3044,10 +3046,12 @@ impl WorkspaceView {
             Some(p) => self.service.effective_core_config(p, &buffer.text),
             None => self.service.core_config().clone(),
         };
+        let aliases = self.service.config().syntax_aliases.clone();
         let source = self.source_mode;
         let entity = cx.new(|ec| {
             let mut e = EditorView::new(buffer, service, theme, ec);
             e.set_core_config(core_cfg);
+            e.set_syntax_aliases(aliases);
             e.source_mode = source;
             e
         });
@@ -3978,6 +3982,7 @@ impl WorkspaceView {
                 }
                 let theme = self.theme;
                 let core = cfg.core.clone();
+                let aliases = cfg.syntax_aliases.clone();
                 for ed in self.all_editor_entities() {
                     let (path, text) = {
                         let e = ed.read(cx);
@@ -3990,6 +3995,7 @@ impl WorkspaceView {
                     ed.update(cx, |e, _| {
                         e.set_theme(theme);
                         e.set_core_config(eff);
+                        e.set_syntax_aliases(aliases.clone());
                     });
                 }
                 self.minibuffer.update(cx, |mb, mcx| {

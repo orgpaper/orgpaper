@@ -9,8 +9,9 @@
 //! Tables are *not* segmented here: the editor renders them as a widget
 //! from the core grid and marks their lines with [`BlockClass::Table`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use crate::syntax::SyntaxRole;
 use orgcst::{
     AstNode, BlockKind, CheckboxState, ClockPart, Document, FootnotePart, FootnoteShape, HasParts,
     Headline, InlineBabelCallPart, InlineSrcPart, Item, ItemPart, MarkupKind, Object, ScriptPart,
@@ -34,6 +35,11 @@ pub enum RunStyle {
     MonoComment,
     MonoNumber,
     MonoKeyword,
+    /// Per-language syntax-highlight role (src/example/export bodies and
+    /// inline-src bodies), resolved by the syntect/two-face grammars in
+    /// [`crate::syntax`]. The editor paints each role with the active
+    /// theme's syntax palette.
+    Syntax(SyntaxRole),
     Bold,
     Italic,
     Underline,
@@ -345,6 +351,15 @@ pub struct DecoStore {
     /// List item continuation lines: line start -> (item first line
     /// start, item text start on that line).
     cont_by_line: HashMap<usize, (usize, usize)>,
+    /// User-editable Org-language-name -> grammar-name alias table
+    /// (from `AppConfig::syntax_aliases`), consulted when resolving a
+    /// src/export/inline-src body's language.
+    syntax_aliases: BTreeMap<String, String>,
+    /// Per-line syntect-highlighted segments for src/example/export
+    /// block bodies, keyed by line start. Built once per full build
+    /// (highlighting is stateful and caret-independent); the per-line
+    /// builders read from it instead of re-highlighting.
+    syntax_by_line: HashMap<usize, Vec<Seg>>,
 }
 
 impl DecoStore {
@@ -390,8 +405,15 @@ pub fn build(
     reveal_all: bool,
 ) -> (Decorations, Document) {
     let doc = orgcst::parse_with(text, &cfg.parse_config());
-    let (dec, _store) =
-        build_with_doc(&doc, caret, selection, today, DateLocale::EN_US, reveal_all);
+    let (dec, _store) = build_with_doc(
+        &doc,
+        caret,
+        selection,
+        today,
+        DateLocale::EN_US,
+        reveal_all,
+        &BTreeMap::new(),
+    );
     (dec, doc)
 }
 
@@ -407,6 +429,7 @@ pub fn build_with_doc(
     today: Date,
     locale: DateLocale,
     reveal_all: bool,
+    aliases: &BTreeMap<String, String>,
 ) -> (Decorations, DecoStore) {
     let text = doc.source();
     let mut lines_spans: Vec<(usize, usize)> = Vec::new();
@@ -484,6 +507,7 @@ pub fn build_with_doc(
     let mut dynamic_header_lines: HashMap<usize, ()> = HashMap::new();
     let mut greater_by_line: HashMap<usize, GreaterLine> = HashMap::new();
     let mut folds: Vec<FoldRange> = Vec::new();
+    let mut syntax_by_line: HashMap<usize, Vec<Seg>> = HashMap::new();
 
     for block in doc.map::<orgcst::Block>() {
         let (bs, be) = sz(block.range());
@@ -516,6 +540,14 @@ pub fn build_with_doc(
                         src_header_lines.insert(*ls, ());
                     }
                 }
+                highlight_block_body(
+                    doc,
+                    block.language().as_deref(),
+                    aliases,
+                    &lines_spans,
+                    interior,
+                    &mut syntax_by_line,
+                );
                 folds.push(FoldRange {
                     key: bs,
                     kind: FoldKind::SrcBlock,
@@ -537,6 +569,19 @@ pub fn build_with_doc(
                     if Some(*ls) == end_line_ls {
                         headers.insert(*ls, ());
                     }
+                }
+                // Export bodies are highlighted like src bodies (the
+                // backend is the language); comment bodies stay plain
+                // muted mono (classify_line), so they are skipped.
+                if block.kind() == BlockKind::Export {
+                    highlight_block_body(
+                        doc,
+                        block.language().as_deref(),
+                        aliases,
+                        &lines_spans,
+                        interior,
+                        &mut syntax_by_line,
+                    );
                 }
                 folds.push(FoldRange {
                     key: bs,
@@ -969,6 +1014,8 @@ pub fn build_with_doc(
         ordered_labels,
         hang_by_line,
         cont_by_line,
+        syntax_aliases: aliases.clone(),
+        syntax_by_line,
     };
 
     let mut lines: Vec<LineDeco> = Vec::with_capacity(lines_spans.len());
@@ -1020,7 +1067,14 @@ fn classify_line(
             header_line_segs(ls, le, line_text, reveal),
         )
     } else if store.src_body_lines.contains_key(&ls) {
-        (BlockClass::SrcBody, src_body_segs(ls, line_text))
+        (
+            BlockClass::SrcBody,
+            store
+                .syntax_by_line
+                .get(&ls)
+                .cloned()
+                .unwrap_or_else(|| src_body_segs(ls, line_text)),
+        )
     } else if let Some(gl) = store.greater_by_line.get(&ls) {
         let class = if gl.label == "Center" {
             BlockClass::CenterBlock { start: gl.start }
@@ -1044,7 +1098,14 @@ fn classify_line(
             header_line_segs(ls, le, line_text, reveal),
         )
     } else if store.export_body_lines.contains_key(&ls) {
-        (BlockClass::ExportBody, src_body_segs(ls, line_text))
+        (
+            BlockClass::ExportBody,
+            store
+                .syntax_by_line
+                .get(&ls)
+                .cloned()
+                .unwrap_or_else(|| src_body_segs(ls, line_text)),
+        )
     } else if store.latex_header_lines.contains_key(&ls) {
         (
             BlockClass::LatexBlock,
@@ -2095,7 +2156,32 @@ fn one_object_segs(
                         style: RunStyle::Code,
                         widget: None,
                     });
-                    out.extend(src_body_segs(bs, &doc.source()[bs..be]));
+                    // Highlight the body with its language grammar; the
+                    // naive highlighter stays as the no-grammar fallback.
+                    let body_text = &doc.source()[bs..be];
+                    let lang = v.language();
+                    let highlighted = crate::syntax::highlight_block(
+                        Some(lang.as_str()),
+                        &store.syntax_aliases,
+                        &[body_text],
+                    )
+                    .and_then(|mut l| l.pop())
+                    .map(|toks| {
+                        toks.into_iter()
+                            .map(|(s2, e2, role)| {
+                                Seg::plain(
+                                    bs + s2,
+                                    bs + e2,
+                                    &body_text[s2..e2],
+                                    RunStyle::Syntax(role),
+                                )
+                            })
+                            .collect::<Vec<Seg>>()
+                    });
+                    match highlighted {
+                        Some(segs) => out.extend(segs),
+                        None => out.extend(src_body_segs(bs, body_text)),
+                    }
                     out.push(Seg {
                         src_start: be,
                         src_end: be,
@@ -2769,6 +2855,50 @@ fn drawer_body_segs(
     segs
 }
 
+/// Highlight a block body — the lines whose start falls in
+/// `[interior.0, interior.1)` — as a whole (the syntect highlighter is
+/// stateful, so block comments and multi-line strings carry across
+/// lines) and insert the resulting per-line segments into
+/// `syntax_by_line`. Segment source offsets are absolute and their
+/// display equals the source slice, so the editor's exact caret
+/// mapping applies. No-op when the language resolves to no grammar;
+/// `classify_line` then falls back to [`src_body_segs`].
+fn highlight_block_body(
+    doc: &Document,
+    lang: Option<&str>,
+    aliases: &BTreeMap<String, String>,
+    lines_spans: &[(usize, usize)],
+    interior: (usize, usize),
+    syntax_by_line: &mut HashMap<usize, Vec<Seg>>,
+) {
+    let mut bodies: Vec<(usize, &str)> = Vec::new();
+    for (ls, le) in lines_spans {
+        if *ls >= interior.0 && *ls < interior.1 {
+            bodies.push((*ls, &doc.source()[*ls..*le]));
+        }
+    }
+    if bodies.is_empty() {
+        return;
+    }
+    let texts: Vec<&str> = bodies.iter().map(|(_, t)| *t).collect();
+    let Some(out) = crate::syntax::highlight_block(lang, aliases, &texts) else {
+        return;
+    };
+    for (b, toks) in bodies.iter().zip(out.iter()) {
+        let (ls, text) = (b.0, b.1);
+        let mut segs = Vec::with_capacity(toks.len());
+        for &(s, e, role) in toks {
+            segs.push(Seg::plain(
+                ls + s,
+                ls + e,
+                &text[s..e],
+                RunStyle::Syntax(role),
+            ));
+        }
+        syntax_by_line.insert(ls, segs);
+    }
+}
+
 fn src_body_segs(ls: usize, line_text: &str) -> Vec<Seg> {
     // Naive highlighter: strings, comments (# or //), numbers, keywords.
     let mut segs = Vec::new();
@@ -2902,7 +3032,15 @@ mod tests {
         let src =
             "| Item | Total |\n|---+---|\n| a | |\n#+TBLFM: $2=$1*2\n#+TITLE: not a formula\n";
         let doc = orgcst::parse_with(src, &cfg.parse_config());
-        let (dec, store) = build_with_doc(&doc, 0, (0, 0), today, DateLocale::EN_US, false);
+        let (dec, store) = build_with_doc(
+            &doc,
+            0,
+            (0, 0),
+            today,
+            DateLocale::EN_US,
+            false,
+            &BTreeMap::new(),
+        );
         let line_start = src.find("#+TBLFM:").unwrap();
         // The store maps the formula line to its table; the editor
         // paints the button from this (the line text itself carries
@@ -3100,10 +3238,14 @@ mod tests {
         // The language word is hidden entirely; only the
         // highlighted body shows (raw source on reveal).
         assert!(!disp.contains("rust"), "{disp}");
+        // The body is highlighted by the rust grammar: the string
+        // literal carries a Syntax(String) role (the highlighter may
+        // split it into quote + content tokens, so match on the
+        // content rather than the exact `"hi"` span).
         assert!(
-            line.segs
-                .iter()
-                .any(|s| s.style == RunStyle::MonoString && s.display == "\"hi\""),
+            line.segs.iter().any(|s| {
+                matches!(s.style, RunStyle::Syntax(SyntaxRole::String)) && s.display.contains("hi")
+            }),
             "{:?}",
             line.segs
         );
@@ -3119,6 +3261,64 @@ mod tests {
             line.segs
                 .iter()
                 .any(|s| s.style == RunStyle::Code && s.display == " (1, 2) "),
+            "{:?}",
+            line.segs
+        );
+    }
+
+    #[test]
+    fn src_block_body_is_syntax_highlighted() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "#+begin_src rust\nfn main() {\n    let s = \"hi\"; // c\n}\n#+end_src\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        // Line 1 is a src body line.
+        let body = &dec.lines[1];
+        assert_eq!(body.block, BlockClass::SrcBody);
+        // Line 2 carries the string and comment roles from the rust
+        // grammar (stateful highlighting across the block).
+        let line2 = &dec.lines[2];
+        assert!(
+            line2
+                .segs
+                .iter()
+                .any(|s| matches!(s.style, RunStyle::Syntax(SyntaxRole::String))
+                    && s.display.contains("hi")),
+            "{:?}",
+            line2.segs
+        );
+        assert!(
+            line2
+                .segs
+                .iter()
+                .any(|s| matches!(s.style, RunStyle::Syntax(SyntaxRole::Comment))),
+            "{:?}",
+            line2.segs
+        );
+        // The highlighted segments tile the line and reproduce its text
+        // exactly, so caret mapping stays byte-accurate.
+        let disp: String = line2.segs.iter().map(|s| s.display.as_str()).collect();
+        assert_eq!(disp, "    let s = \"hi\"; // c");
+    }
+
+    #[test]
+    fn src_block_unknown_language_falls_back_to_naive() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        // A language with no grammar (and no alias) keeps the naive
+        // highlighter: `#` comment and a quoted string still get the
+        // legacy Mono* styles.
+        let src = "#+begin_src not-a-lang\nlet x = \"s\"; # note\n#+end_src\n";
+        let (dec, _) = build(src, &cfg, 0, (0, 0), today, false);
+        let line = &dec.lines[1];
+        assert_eq!(line.block, BlockClass::SrcBody);
+        assert!(
+            line.segs.iter().any(|s| s.style == RunStyle::MonoComment),
+            "{:?}",
+            line.segs
+        );
+        assert!(
+            line.segs.iter().any(|s| s.style == RunStyle::MonoString),
             "{:?}",
             line.segs
         );
@@ -3352,7 +3552,15 @@ mod tests {
         let src = "* Task\nSCHEDULED: <2026-12-20>\n";
         let doc = orgcst::parse_with(src, &cfg.parse_config());
         let uk = DateLocale::from_id("uk_UA.UTF-8");
-        let (dec, _) = build_with_doc(&doc, src.len(), (src.len(), src.len()), today, uk, false);
+        let (dec, _) = build_with_doc(
+            &doc,
+            src.len(),
+            (src.len(), src.len()),
+            today,
+            uk,
+            false,
+            &BTreeMap::new(),
+        );
         assert!(
             disp_of(&dec.lines[1]).contains("20 Dec · today"),
             "{:?}",
@@ -3365,6 +3573,7 @@ mod tests {
             today,
             DateLocale::EN_US,
             false,
+            &BTreeMap::new(),
         );
         assert!(
             disp_of(&dec.lines[1]).contains("Dec 20 · today"),

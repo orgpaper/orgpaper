@@ -69,7 +69,7 @@ the short list; these files carry the detail + examples.)
 | Descriptive list tags, ordered numbers                       | Done (visual)                   | term bold + hidden `::`, computed plain numbers, hanging indent |
 | Macros on screen                                             | Partial (visual)                | defined: expansion only; undefined: raw verbatim text |
 | Citations                                                    | Visual only                     | muted `@key` chips; no citation processor/bibliography |
-| Inline src                                                   | Visual only                     | body only, naively highlighted (language hidden until reveal); no execution |
+| Inline src                                                   | Visual only                     | body only, highlighted with its language grammar (language hidden until reveal); no execution |
 | Inline babel / `#+call:`                                     | Visual only                     | muted callee word + argument code span; no execution or result refresh |
 | Targets / radio targets                                      | Partial                         | bracketed chips; follow via org-open-at-point (C-c C-c) / Ctrl+click |
 | Export snippets / blocks                                     | Visual only (display raw)       | whole-snippet code span / raw highlighted block; export is not v1 |
@@ -78,7 +78,7 @@ the short list; these files carry the detail + examples.)
 | Mouse click follows links                                    | Done                            | Ctrl+click follows (plain click = caret reveal); pointer cursor under Ctrl |
 | Images: standalone line (described / captioned / missing)    | Done                            | #+CAPTION line shows as chip + caption text above the image; placeholder box |
 | Images: mid-paragraph / in-table                             | Missing                         | stays link-styled text (v1 scope limit)     |
-| Per-language src highlighting                                | Decision: keep naive            | language token + mono header args shown; no tree-sitter |
+| Per-language src highlighting                                | Done (visual)                   | two-face/syntect grammar per language token; editable alias table in init.org; naive fallback for unknown languages; no tree-sitter |
 
 Example of the block end state (now implemented):
 

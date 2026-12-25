@@ -7,6 +7,7 @@ mod keymap;
 mod minibuffer;
 mod nav;
 mod scrollbar;
+mod syntax;
 mod theme;
 mod workspace;
 

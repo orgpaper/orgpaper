@@ -77,6 +77,24 @@ pub fn mono_font(weight: FontWeight) -> Font {
     }
 }
 
+/// Per-role colours for code syntax highlighting (src/example/export
+/// bodies and inline-src bodies). Roles come from the syntect/two-face
+/// grammars (`crate::syntax::SyntaxRole`); the colours are derived from
+/// the warm paper / graphite tokens so code reads as part of the same
+/// palette rather than a foreign theme dropped on top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SyntaxPalette {
+    pub comment: Hsla,
+    pub string: Hsla,
+    pub keyword: Hsla,
+    pub number: Hsla,
+    pub type_: Hsla,
+    pub function: Hsla,
+    pub variable: Hsla,
+    pub constant: Hsla,
+    pub support: Hsla,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
     pub bg: Hsla,
@@ -96,6 +114,7 @@ pub struct Theme {
     pub todo_done: Hsla,
     pub todo_active: Hsla,
     pub table_alt: Hsla,
+    pub syntax: SyntaxPalette,
 }
 
 fn h(hex: u32) -> Hsla {
@@ -122,6 +141,20 @@ impl Theme {
             todo_done: h(0x8a7a5f),
             todo_active: h(0x7a4a21),
             table_alt: h(0xf1e9d8),
+            // Warm-earth code roles: reuse the paper tokens (accent,
+            // tip, faint, muted, error) plus a few new warm hues so the
+            // roles stay distinguishable on the cream code background.
+            syntax: SyntaxPalette {
+                comment: h(0x9a8c76),
+                string: h(0x5a723f),
+                keyword: h(0x7a4a21),
+                number: h(0xa8632a),
+                type_: h(0x7a6a3a),
+                function: h(0x8a5a3a),
+                variable: h(0x6f6455),
+                constant: h(0xa63d2a),
+                support: h(0x4f7a5a),
+            },
         }
     }
 
@@ -144,6 +177,20 @@ impl Theme {
             todo_done: h(0x8a7a63),
             todo_active: h(0xd29a5b),
             table_alt: h(0x272219),
+            // Graphite code roles: the graphite tokens (accent, tip,
+            // faint, muted, error) plus warmer/lighter hues for the
+            // roles that need to stand off the dark code background.
+            syntax: SyntaxPalette {
+                comment: h(0x7d7260),
+                string: h(0x9cbd7f),
+                keyword: h(0xd29a5b),
+                number: h(0xe0a86a),
+                type_: h(0xc9a86a),
+                function: h(0xd9a06a),
+                variable: h(0xb0a48e),
+                constant: h(0xd97a63),
+                support: h(0x8fbf9f),
+            },
         }
     }
 

@@ -264,9 +264,54 @@ pub struct AppConfig {
     pub pinned_docs: Vec<PathBuf>,
     #[serde(default, deserialize_with = "expand_tilde_list")]
     pub recent_files: Vec<PathBuf>,
+    /// Org language name -> syntax grammar name map, consulted when
+    /// resolving the language of `#+begin_src` / inline-src bodies for
+    /// code highlighting. Lookup order: a direct grammar match on the
+    /// language token (extension, then case-insensitive name), then
+    /// this map, then the mapped name retried as a grammar token. Keys
+    /// are lowercased Org language names; values are grammar names from
+    /// the bundled (two-face/syntect) set. Rendered as an editable
+    /// table in `init.org` so the aliases can be reviewed and adjusted
+    /// without a code change. An unresolvable language falls back to
+    /// the language-agnostic naive highlighter.
+    #[serde(default = "default_syntax_aliases")]
+    pub syntax_aliases: std::collections::BTreeMap<String, String>,
     /// Core (parsing/agenda) settings, flattened into the same file.
     #[serde(flatten)]
     pub core: CoreConfig,
+}
+
+/// Built-in Org-language -> grammar aliases. These cover common Org
+/// spellings that are not grammar tokens on their own (`emacs-lisp`);
+/// most short forms (`rs`, `py`, `js`, …) already resolve as grammar
+/// file extensions and need no entry. The table is user-editable in
+/// `init.org`; an entry whose target does not resolve simply leaves the
+/// block on the naive highlighter.
+pub fn default_syntax_aliases() -> std::collections::BTreeMap<String, String> {
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("emacs-lisp".to_string(), "lisp".to_string());
+    m.insert("elisp".to_string(), "lisp".to_string());
+    m.insert("el".to_string(), "lisp".to_string());
+    m.insert("lisp".to_string(), "lisp".to_string());
+    m.insert("zsh".to_string(), "bash".to_string());
+    m.insert("shell".to_string(), "bash".to_string());
+    m.insert("console".to_string(), "bash".to_string());
+    m.insert("python2".to_string(), "python".to_string());
+    m.insert("python3".to_string(), "python".to_string());
+    m.insert("nodejs".to_string(), "javascript".to_string());
+    m.insert("node".to_string(), "javascript".to_string());
+    m.insert("babel".to_string(), "javascript".to_string());
+    m.insert("jsx".to_string(), "javascript".to_string());
+    m.insert("tsx".to_string(), "typescript".to_string());
+    m.insert("cc".to_string(), "c++".to_string());
+    m.insert("cxx".to_string(), "c++".to_string());
+    m.insert("hpp".to_string(), "c++".to_string());
+    m.insert("h".to_string(), "c".to_string());
+    m.insert("docker".to_string(), "dockerfile".to_string());
+    m.insert("sqlite3".to_string(), "sql".to_string());
+    m.insert("sqlite".to_string(), "sql".to_string());
+    m.insert("proto".to_string(), "protobuf".to_string());
+    m
 }
 
 fn default_org_dir() -> PathBuf {
@@ -393,6 +438,7 @@ impl Default for AppConfig {
             capture_id: default_capture_id(),
             pinned_docs: Vec::new(),
             recent_files: Vec::new(),
+            syntax_aliases: default_syntax_aliases(),
             core: CoreConfig::default(),
         }
     }
@@ -1104,6 +1150,25 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         out.push_str(&agenda_commands_toml);
         out.push_str("#+end_src\n");
     }
+    // Syntax-highlighting aliases: a `[syntax_aliases]` table at the end
+    // (with the other tables, so every root key still precedes it), one
+    // `"org-language" = "grammar"` line per entry so the map is easy to
+    // review and edit.
+    let mut syntax_aliases_toml = String::new();
+    for (k, v) in &cfg.syntax_aliases {
+        syntax_aliases_toml.push_str(&format!("{} = {}\n", quoted(k), quoted(v)));
+    }
+    out.push_str(
+        "\n* Syntax highlighting\n\n\
+         Source blocks (#+begin_src …) and inline src bodies are highlighted with per-language grammars. \
+         =syntax_aliases= maps an Org language name to a grammar name; it is consulted only after a direct \
+         grammar match on the language fails. Keys are Org language names (lowercased), values are grammar \
+         names. Add, edit or remove entries here and save to apply. A language that resolves to no grammar \
+         (and has no working alias) falls back to the language-agnostic naive highlighter.\n\n\
+         #+begin_src toml\n[syntax_aliases]\n",
+    );
+    out.push_str(&syntax_aliases_toml);
+    out.push_str("#+end_src\n");
     out
 }
 
@@ -1362,6 +1427,42 @@ mod tests {
         assert!(text.contains("org_dir"), "{text}");
         assert!(text.contains("#+begin_src toml"), "{text}");
         assert_eq!(cfg.org_dir, AppConfig::default().org_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn syntax_aliases_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("orgpaper-cfg-aliases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let loc = Locations {
+            config_file: dir.join("config.toml"),
+            init_file: dir.join("init.org"),
+            index_db: dir.join("index.sqlite"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
+            welcome_file: dir.join("welcome.org"),
+            pinned_file: dir.join("pinned.txt"),
+        };
+        let mut cfg = AppConfig::default();
+        cfg.syntax_aliases
+            .insert("mylang".to_string(), "lisp".to_string());
+        save_init_org(&loc, &cfg).unwrap();
+        // The rendered file carries an editable `[syntax_aliases]` table
+        // with both the built-in defaults and the custom entry.
+        let text = std::fs::read_to_string(&loc.init_file).unwrap();
+        assert!(text.contains("[syntax_aliases]"), "{text}");
+        assert!(text.contains("\"mylang\" = \"lisp\""), "{text}");
+        assert!(text.contains("\"emacs-lisp\" = \"lisp\""), "{text}");
+        // Round-trip: custom entry and defaults survive save + load.
+        let loaded = load_config(&loc).unwrap();
+        assert_eq!(
+            loaded.syntax_aliases.get("mylang").map(String::as_str),
+            Some("lisp")
+        );
+        assert_eq!(
+            loaded.syntax_aliases.get("emacs-lisp").map(String::as_str),
+            Some("lisp")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

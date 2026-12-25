@@ -35,7 +35,7 @@ recomputes only affected lines (=rebuild_affected=).
 | =Heading {level}=           | TODO, priority, comment and tags become chips; title markup styled | Full for badges (below)                     |
 | =Planning=                  | =SCHEDULED:/DEADLINE:/CLOSED:= timestamps become humanized chips     | Visual only (no click-to-edit)              |
 | =SrcHeader=                 | =#+BEGIN_SRC/EXAMPLE= and matching =#+END_= lines                      | marker muted, language keyword-colored, switches/params mono muted (all at the 13.5 meta size) |
-| =SrcBody=                   | src/example interiors                                              | naive syntax highlight (below)              |
+| =SrcBody=                   | src/example interiors                                              | per-language syntax highlight (below)       |
 | =DrawerHeader= / =DrawerBody= | =:NAME:= / =:END:= lines muted; body muted mono                        | Full (fold); CLOCK lines get clock chips    |
 | =Table=                     | table lines handed to the table widget                             | Full (widget, below)                        |
 | =HorizontalRule=            | 5+ dashes only (text test, not CST)                                | faint empty line (hidden unless reveal-all) |
@@ -71,7 +71,7 @@ Only four object kinds get segments; the match ends in `_ => {}`:
 | Footnote reference | Full        | superscript label (or muted chip for unmappable labels); click/RET/Ctrl+click jumps to the definition   |
 | Macro             | Visual only  | defined macros show only their `#+MACRO:` expansion (call hidden until reveal); undefined macros drawn exactly as written in verbatim style; `results` reads muted word + code result; body markup not re-parsed |
 | Citation          | Visual only  | muted `@key` chips; style/prefix/suffix muted text. No citation processor or bibliography resolution     |
-| Inline src        | Visual only  | only the body with code-background padding spaces, highlighted like a verbatim span (language word hidden until reveal; no execution)           |
+| Inline src        | Visual only  | only the body with code-background padding spaces, highlighted with its language grammar (language word hidden until reveal; no execution)      |
 | Inline babel call | Visual only  | muted callee word + plain space + `(args)` as a code span, no highlighting, no execution                  |
 | Target / radio target | Visual only | chip label keeps the brackets (`<<anchor>>` / `<<<radio>>>`); radio occurrences in prose are link-styled and follow to the definition via org-open-at-point/Ctrl+click (definition jumps to first occurrence) |
 | Export snippet    | Visual only  | one continuous code span including `@@backend:` and the closing `@@` (never rendered to that backend)     |
@@ -178,16 +178,38 @@ cells (v1 scope limit).
 
 * Source-block highlighting
 
-Hand-rolled, language-agnostic: quoted strings ('...' and "..."),
-comments (# or // to end of line), numbers, and a hardcoded generic
-keyword list (fn/let/pub/def/class/...) get colors. No per-language
-grammar, no tree-sitter: a Rust raw string, a shell =#= inside a URL,
-or a keyword from an unlisted language will be colored wrong. The
-=#+BEGIN_SRC= header line is split: marker muted, language token
-keyword-colored, switches/header args (=:exports=, =:results=,
-=:var …=) monospace muted — at the same 13.5 size as =#+KEY:=
-lines. The same naive highlighter is reused for inline-src bodies
-and export-block bodies; it is not per-language.
+Src, example and export block bodies and inline-src bodies are
+highlighted per language with the Sublime Text grammars bundled in
+=two-face= (driven by =syntect=, pure-Rust =fancy-regex= backend).
+A block body is highlighted as a whole, so stateful constructs —
+block comments, multi-line strings, regions — carry across lines; the
+result is split back into per-line segments. The grammar is resolved
+from the block's language token (=find_syntax_by_token=, which tries a
+file extension then a case-insensitive name), then a user-editable
+alias table, then it gives up.
+
+Roles (comment, string, keyword, number, type, function, variable,
+constant, support) come from a fixed canonical theme: each role has a
+unique foreground colour, the resolved colour maps back to the role,
+and the editor paints the role with the active paper/graphite palette
+(=Theme::syntax=). Highlighting is therefore theme-independent —
+switching themes never re-highlights.
+
+Languages that resolve to no grammar (and have no working alias) fall
+back to the old language-agnostic naive highlighter (quoted strings,
+=#=//= comments, numbers, a generic keyword list), so an unknown
+language is never worse than before. =#+BEGIN_SRC= header lines are
+unaffected: marker muted, language token keyword-colored,
+switches/header args (=:exports=, =:results=, =:var …=) monospace
+muted at the 13.5 meta size.
+
+The alias table lives in =init.org= under /Syntax highlighting/ as a
+=syntax_aliases= table (Org language name = grammar name, e.g.
+=emacs-lisp = "lisp"=); edit it and save to apply. Most short forms
+already resolve as grammar file extensions (=rs=, =py=, =js=, =ts=…)
+and need no entry. Unresolved highlights are memoized per
+(language, block text), so typing inside one code block re-highlights
+only that block, not every block in the buffer.
 
 * Folding
 
