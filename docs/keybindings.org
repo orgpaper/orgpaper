@@ -51,7 +51,7 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =toggle-inspector=         | =inspector_key= (opt-in) | =inspector_key= (opt-in) | =inspector_key= (opt-in) |
 | =exchange-point-and-mark=  | =C-x C-x=       | -                  | -                     |
 | =delete-other-windows=     | =C-x 1=         | -                  | -                     |
-| =enlarge-window= / =shrink-window= | =C-x ^=, =C-x -=, =C-x v=, arrows | - | -                     |
+| =enlarge-window= / =shrink-window= | =C-x ^=, =C-x -=, =C-x v=, =C-x <up>/<down>= | - | -                     |
 | =enlarge-window-horizontally= / =shrink-window-horizontally= | =C-x }=, =C-x {= | - | - |
 | =balance-windows=          | =C-x +=         | -                  | -                     |
 | =line-number-mode=, =global-line-number-mode= | - (palette) | - (palette) | - (palette) |
@@ -174,7 +174,7 @@ The panel is a focused widget with the Emacs =org-agenda-mode= key map, identica
 | =$=                  | Archive all marked entries (confirmed)                        |
 | =C-c C-s=, =C-c C-d=  | Schedule / set deadline (prompt also accepts empty = clear)  |
 | =C-s=, =C-r=         | Incremental search over the panel rows (typing walks matches; =C-s= / =C-r= again for next / previous; =RET= / =Esc= keep the row, =C-g= restores the starting row) |
-| >>=                  | Prompt for the current entry's timestamp                     |
+| =>=                  | Prompt for the current entry's timestamp                     |
 | =+=, =-=, =Shift+Up/Down= | Raise / lower priority                                |
 | =,=                  | Set priority (prompt)                                        |
 | :=                   | Set tags (prompt)                                            |
@@ -185,8 +185,11 @@ The panel is a focused widget with the Emacs =org-agenda-mode= key map, identica
 | =B= then =t/$/r/s/d=  | Bulk action: TODO / archive / refile / schedule / deadline   |
 | =/=                  | Filter by matcher expression (=+work-John+, =TODO="NEXT"=, =/regexp/=; leading =++= accumulates) |
 | =\=                  | Filter by tag (picker over the tags in view)                 |
-| =<,^,=,_ =          | Filter by category / top headline / regexp / effort          |
-| =\|=                  | Remove all filters                                           |
+| =<=                  | Filter by category                                           |
+| =^=                  | Filter by top headline                                       |
+| =                    | Filter by regexp                                             |
+| =_=                  | Filter by effort                                             |
+| the pipe character   | Remove all filters                                           |
 | =s=                  | Save all Org buffers                                         |
 | =A=                  | Append another agenda view (dispatcher)                      |
 | =o=                  | Open entry in the focused window, hide the panel (=org-agenda-switch-to=; no window deletion) |
