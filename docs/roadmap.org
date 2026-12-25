@@ -3,17 +3,11 @@
 #+options: toc:nil num:nil
 #+snapshot_date: 2026-12-25
 
-One-page progress map of "exists in Org semantics (or in our parser)
-but not yet in the product". Detail lives in the topic docs; this
-file is the index.
+One-page progress map of "exists in Org semantics (or in our parser) but not yet in the product". Detail lives in the topic docs; this file is the index.
 
-Status words: *Missing* = planned work, *Partial* = works with
-documented deviations, *Non-goal (v1)* = deliberate refusal or scope
-limit.
+Status words: *Missing* = planned work, *Partial* = works with documented deviations, *Non-goal (v1)* = deliberate refusal or scope limit.
 
-Topic docs: core repo =docs/{agenda,table,capture,link,semantics}.org=;
-this repo =docs/{editor,agenda,roadmap}.org=. (DEFERRED.org remains
-the short list; these files carry the detail + examples.)
+Topic docs: core repo =docs/{agenda,table,capture,link,semantics}.org=; this repo =docs/{editor,agenda,roadmap}.org=. (DEFERRED.org remains the short list; these files carry the detail + examples.)
 
 * Parser (orgcst) vs. org-element
 
@@ -94,16 +88,8 @@ This is a useful note.
 
 * Explicit non-goals (v1 scope, README.org)
 
-Export to HTML/LaTeX/ODT/..., Babel execution and result refresh,
-Elisp and Calc evaluation (anywhere), LaTeX preview, org-plot,
-clocktable and habit graphs, Windows. (Alternative keymap profiles shipped: =emacs= default and =system=, see docs/keybindings.org.)
-These are scope decisions, not backlogs - revisit only by changing
-the README list first.
+Export to HTML/LaTeX/ODT/..., Babel execution and result refresh, Elisp and Calc evaluation (anywhere), LaTeX preview, org-plot, clocktable and habit graphs, Windows. (Alternative keymap profiles shipped: =emacs= default and =system=, see docs/keybindings.org.) These are scope decisions, not backlogs - revisit only by changing the README list first.
 
 * How to update these files
 
-When a row changes status, update its topic doc *and* this index in
-the same commit. The executable truth is the test suites:
-=agenda.rs=, =table.rs=, =capture.rs=, =link.rs= tests in the core;
-=decorations.rs= tests in the app. If a claim here cannot be traced
-to a test or a code site named in the topic doc, treat it as stale.
+When a row changes status, update its topic doc *and* this index in the same commit. The executable truth is the test suites: =agenda.rs=, =table.rs=, =capture.rs=, =link.rs= tests in the core; =decorations.rs= tests in the app. If a claim here cannot be traced to a test or a code site named in the topic doc, treat it as stale.

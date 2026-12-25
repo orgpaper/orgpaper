@@ -3,31 +3,17 @@
 #+options: toc:nil num:nil
 #+snapshot_date: 2026-12-25
 
-What the GPUI editor (=crates/orgpaper-app/src/decorations/= +
-=editor/=) actually shows for each Org construct, as of
-status snapshot. The parser (=orgcst=) recognizes everything in
-=org-syntax.html=; this file is the gap list between *parsed* and
-*presented* - kept so progress is visible without holding it in
-our heads.
+What the GPUI editor (=crates/orgpaper-app/src/decorations/= + =editor/=) actually shows for each Org construct, as of status snapshot. The parser (=orgcst=) recognizes everything in =org-syntax.html=; this file is the gap list between *parsed* and *presented* - kept so progress is visible without holding it in our heads.
 
 Legend for the "visual state" column:
 
-- *Full* - styled *and* functional (clickable widget, fold, chip
-  that acts).
-- *Visual only* - styled/transformed on screen, but clicking or
-  activating it does nothing extra.
+- *Full* - styled *and* functional (clickable widget, fold, chip that acts).
+- *Visual only* - styled/transformed on screen, but clicking or activating it does nothing extra.
 - *Raw* - shown as ordinary body text, byte for byte.
 
 * Reveal rule (applies to most of the below)
 
-Markers are hidden Typora-style and revealed when the caret or
-selection touches the element itself: heading stars are the
-exception (always drawn, raw glyphs). A TODO badge shows as a
-padded chip (" TODO ") off-element and as raw text ("TODO") with
-the badge background on-element; tags likewise (" work " vs
-":work:"). Timestamps humanize to chips off-element (" Dec 20 ·
-today +1w -2d ") and show raw source on-element. Moving the caret
-recomputes only affected lines (=rebuild_affected=).
+Markers are hidden Typora-style and revealed when the caret or selection touches the element itself: heading stars are the exception (always drawn, raw glyphs). A TODO badge shows as a padded chip (" TODO ") off-element and as raw text ("TODO") with the badge background on-element; tags likewise (" work " vs ":work:"). Timestamps humanize to chips off-element (" Dec 20 · today +1w -2d ") and show raw source on-element. Moving the caret recomputes only affected lines (=rebuild_affected=).
 
 * Line classification (=BlockClass=, decorations.rs)
 
@@ -52,15 +38,11 @@ recomputes only affected lines (=rebuild_affected=).
 | =ClockLine=                 | `CLOCK:` lines outside drawers                                       | timestamp + duration chips (see below)      |
 | =Body=                      | *everything else*                                                    | see raw list below                          |
 
-Drawer bodies are muted mono text; timestamps inside
-drawer bodies are humanized to chips, and CLOCK lines (whose
-timestamps orgcst excludes from the object walk) get the same
-range/duration chips via a dedicated clock collection.
+Drawer bodies are muted mono text; timestamps inside drawer bodies are humanized to chips, and CLOCK lines (whose timestamps orgcst excludes from the object walk) get the same range/duration chips via a dedicated clock collection.
 
 * Inline objects (=object_segs_in= / =body_segs=)
 
-Every =orgcst= object kind gets segments (the match over =Object= is
-exhaustive, with no catch-all arm):
+Every =orgcst= object kind gets segments (the match over =Object= is exhaustive, with no catch-all arm):
 
 | Object            | Visual state | Display                                                                                               |
 |-------------------+--------------+-------------------------------------------------------------------------------------------------------|
@@ -82,15 +64,9 @@ exhaustive, with no catch-all arm):
 | Ordered number    | Visual only  | computed counter (`[@20]` start honored) as plain text (no chip); source number revealed on caret         |
 | Descriptive term  | Styled       | term bold (markup pieces keep their styles), ` ::` hidden until reveal                                  |
 
-Chips carry one padding space inside each side of the chip
-background, purely visually: source spaces around an element are
-never consumed into a chip range (they stay ordinary text), so
-caret mapping around chips stays exact.
+Chips carry one padding space inside each side of the chip background, purely visually: source spaces around an element are never consumed into a chip range (they stay ordinary text), so caret mapping around chips stays exact.
 
-Still raw (parsed, shown byte-for-byte): diary sexps,
-property-drawer contents beyond muting (values are plain muted
-text, keys not distinguished), and markup inside footnote
-definitions' labels / macro bodies (shown as plain expanded text).
+Still raw (parsed, shown byte-for-byte): diary sexps, property-drawer contents beyond muting (values are plain muted text, keys not distinguished), and markup inside footnote definitions' labels / macro bodies (shown as plain expanded text).
 
 #+begin_example
 ;; examples of the current rendering (caret elsewhere):
@@ -115,131 +91,41 @@ x₂ and α and see note¹ text        (click/RET on the ¹ jumps to [fn:1])
 
 * Entry IDs (=org-id=)
 
-An entry's stable address is its =:ID:= property in its =:PROPERTIES:=
-drawer. The Org Paper commands follow the Emacs =org-id.el= split:
+An entry's stable address is its =:ID:= property in its =:PROPERTIES:= drawer. The Org Paper commands follow the Emacs =org-id.el= split:
 
-- =M-x org-id-get-create= :: return the entry at point's ID, creating
-  and stamping a fresh UUID first when it has none. An existing ID is
-  never overwritten; the echo shows it (=ID: <uuid>=).
-- =M-x org-id-copy= :: get-or-create as above, then copy the bare ID
-  to the kill ring and system clipboard.
-- =M-x org-id-new= :: legacy alias of =org-id-get-create= kept for
-  palette searches that still type the old name. In Emacs =org-id-new=
-  is the non-interactive generator the other commands call.
-- =M-x org-id-goto= :: prompt for an ID and jump to its entry. Lookup
-  uses the entry index (there is no =org-id-locations-file= to keep in
-  sync); saved =:ID:= values and captured entries with
-  =capture_id = "id"= are found the same way.
+- =M-x org-id-get-create= :: return the entry at point's ID, creating and stamping a fresh UUID first when it has none. An existing ID is never overwritten; the echo shows it (=ID: <uuid>=).
+- =M-x org-id-copy= :: get-or-create as above, then copy the bare ID to the kill ring and system clipboard.
+- =M-x org-id-new= :: legacy alias of =org-id-get-create= kept for palette searches that still type the old name. In Emacs =org-id-new= is the non-interactive generator the other commands call.
+- =M-x org-id-goto= :: prompt for an ID and jump to its entry. Lookup uses the entry index (there is no =org-id-locations-file= to keep in sync); saved =:ID:= values and captured entries with =capture_id = "id"= are found the same way.
 
-All four also work in the focused agenda panel on the selected row.
-IDs are created on demand (typically when a link is first stored)
-rather than at capture, unless =capture_id = "id"= is set.
+All four also work in the focused agenda panel on the selected row. IDs are created on demand (typically when a link is first stored) rather than at capture, unless =capture_id = "id"= is set.
 
 * Tables in the editor
 
-- Rendered as a widget from the core grid: header row left-aligned,
-  other columns by cookie (=<l>/<c>/<r>=, optional width =<r10>=)
-  else numeric-majority right alignment.
-- Cell contents: *markup and link descriptions are styled*
-  (same segment logic as body - a cell link shows only its
-  description); *images never preview inside cells* (link-styled
-  text instead, DEFERRED.org). Cookie tokens are lifted out of cell
-  text and rendered as separate tokens.
-- Editing is Word-like (cell navigation, no align-on-exit: the
-  widget paints aligned widths over compact source). Source mode
-  shows the raw table as plain text. Recalculation entry points
-  (all one action in the editor): the quiet =Recalculate= button
-  at the right edge of each =#+TBLFM:= line (click applies that
-  line only; hidden in source mode, and on lines whose text
-  reaches the right edge), =C-c C-c= on a formula line,
-  =C-c *= for the current row, table context-menu items
-  ("Recalculate row" / "Recalculate table"; on a formula line
-  "Apply formulas"), and =M-x org-table-recalculate= /
-  =org-table-calc-current-TBLFM=. In-table =C-c C-c= (via
-  =org-ctrl-c-ctrl-c=) aligns and recalculates the current row and
-  =C-u C-c C-c= recalculates the whole table, as in Emacs; the
-  contextual which-key listing advertises =C-c C-c= only on a
-  formula line. Pausing after =C-c= opens
-  which-key, which lists the contextual sequences for the caret's
-  context (=C-c *= everywhere it applies, =C-c C-c= only on a
-  formula line) with the command each will run there. A table
-  with no formulas in the requested scope is left untouched and
-  says so in the status line. See =docs/table.org= in the core
-  repo for scopes and the deliberate limits (no
-  =org-table-iterate=, no cell-only recalculation).
+- Rendered as a widget from the core grid: header row left-aligned, other columns by cookie (=<l>/<c>/<r>=, optional width =<r10>=) else numeric-majority right alignment.
+- Cell contents: *markup and link descriptions are styled* (same segment logic as body - a cell link shows only its description); *images never preview inside cells* (link-styled text instead, DEFERRED.org). Cookie tokens are lifted out of cell text and rendered as separate tokens.
+- Editing is Word-like (cell navigation, no align-on-exit: the widget paints aligned widths over compact source). Source mode shows the raw table as plain text. Recalculation entry points (all one action in the editor): the quiet =Recalculate= button at the right edge of each =#+TBLFM:= line (click applies that line only; hidden in source mode, and on lines whose text reaches the right edge), =C-c C-c= on a formula line, =C-c *= for the current row, table context-menu items ("Recalculate row" / "Recalculate table"; on a formula line "Apply formulas"), and =M-x org-table-recalculate= / =org-table-calc-current-TBLFM=. In-table =C-c C-c= (via =org-ctrl-c-ctrl-c=) aligns and recalculates the current row and =C-u C-c C-c= recalculates the whole table, as in Emacs; the contextual which-key listing advertises =C-c C-c= only on a formula line. Pausing after =C-c= opens which-key, which lists the contextual sequences for the caret's context (=C-c *= everywhere it applies, =C-c C-c= only on a formula line) with the command each will run there. A table with no formulas in the requested scope is left untouched and says so in the status line. See =docs/table.org= in the core repo for scopes and the deliberate limits (no =org-table-iterate=, no cell-only recalculation).
 
 * Images
 
-Inline preview for a standalone-line =file:= image link (image
-extension png/jpg/jpeg/gif/webp/svg/bmp/ico/avif — the extension is
-the mimetype proxy; dimensions are sniffed from the bytes). A link
-description (= [[file:img.png][My workspace]]=) becomes the caption
-shown under the image. An affiliated =#+CAPTION:= stays visible on
-its own line above the image as a ` CAPTION ` chip plus the caption
-text; the two never show at once, the affiliated caption wins when
-both exist. A missing/unloadable file paints a grey placeholder box
-naming the file. Still link text: image links mid-paragraph and
-inside table cells (v1 scope limit).
+Inline preview for a standalone-line =file:= image link (image extension png/jpg/jpeg/gif/webp/svg/bmp/ico/avif — the extension is the mimetype proxy; dimensions are sniffed from the bytes). A link description (= [[file:img.png][My workspace]]=) becomes the caption shown under the image. An affiliated =#+CAPTION:= stays visible on its own line above the image as a ` CAPTION ` chip plus the caption text; the two never show at once, the affiliated caption wins when both exist. A missing/unloadable file paints a grey placeholder box naming the file. Still link text: image links mid-paragraph and inside table cells (v1 scope limit).
 
 * Source-block highlighting
 
-Src, example and export block bodies and inline-src bodies are
-highlighted per language with the Sublime Text grammars bundled in
-=two-face= (driven by =syntect=, pure-Rust =fancy-regex= backend).
-A block body is highlighted as a whole, so stateful constructs —
-block comments, multi-line strings, regions — carry across lines; the
-result is split back into per-line segments. The grammar is resolved
-from the block's language token (=find_syntax_by_token=, which tries a
-file extension then a case-insensitive name), then a user-editable
-alias table, then it gives up.
+Src, example and export block bodies and inline-src bodies are highlighted per language with the Sublime Text grammars bundled in =two-face= (driven by =syntect=, pure-Rust =fancy-regex= backend). A block body is highlighted as a whole, so stateful constructs — block comments, multi-line strings, regions — carry across lines; the result is split back into per-line segments. The grammar is resolved from the block's language token (=find_syntax_by_token=, which tries a file extension then a case-insensitive name), then a user-editable alias table, then it gives up.
 
-Roles (comment, string, keyword, number, type, function, variable,
-constant, support) come from a fixed canonical theme: each role has a
-unique foreground colour, the resolved colour maps back to the role,
-and the editor paints the role with the active paper/graphite palette
-(=Theme::syntax=). Highlighting is therefore theme-independent —
-switching themes never re-highlights.
+Roles (comment, string, keyword, number, type, function, variable, constant, support) come from a fixed canonical theme: each role has a unique foreground colour, the resolved colour maps back to the role, and the editor paints the role with the active paper/graphite palette (=Theme::syntax=). Highlighting is therefore theme-independent — switching themes never re-highlights.
 
-Languages that resolve to no grammar (and have no working alias) fall
-back to the old language-agnostic naive highlighter (quoted strings,
-=#=//= comments, numbers, a generic keyword list), so an unknown
-language is never worse than before. =#+BEGIN_SRC= header lines are
-unaffected: marker muted, language token keyword-colored,
-switches/header args (=:exports=, =:results=, =:var …=) monospace
-muted at the 13.5 meta size.
+Languages that resolve to no grammar (and have no working alias) fall back to the old language-agnostic naive highlighter (quoted strings, =#= and =//= comments, numbers, a generic keyword list), so an unknown language is never worse than before. =#+BEGIN_SRC= header lines are unaffected: marker muted, language token keyword-colored, switches/header args (=:exports=, =:results=, =:var …=) monospace muted at the 13.5 meta size.
 
-The alias table lives in =init.org= under /Syntax highlighting/ as a
-=syntax_aliases= table (Org language name = grammar name, e.g.
-=emacs-lisp = "lisp"=); edit it and save to apply. Most short forms
-already resolve as grammar file extensions (=rs=, =py=, =js=, =ts=…)
-and need no entry. Unresolved highlights are memoized per
-(language, block text), so typing inside one code block re-highlights
-only that block, not every block in the buffer.
+The alias table lives in =init.org= under /Syntax highlighting/ as a =syntax_aliases= table (Org language name = grammar name, e.g. =emacs-lisp = "lisp"=); edit it and save to apply. Most short forms already resolve as grammar file extensions (=rs=, =py=, =js=, =ts= etc) and need no entry. Unresolved highlights are memoized per (language, block text), so typing inside one code block re-highlights only that block, not every block in the buffer.
 
 * Folding
 
-Subtree, drawer, src/example and greater-block folds (quote,
-center, special, verse, comment, export, dynamic) exist as
-=FoldRange=s and toggle at the caret (TAB = =org-cycle=); the
-begin line stays visible as the label/header chip. Footnote
-definitions do not fold.
+Subtree, drawer, src/example and greater-block folds (quote, center, special, verse, comment, export, dynamic) exist as =FoldRange=s and toggle at the caret (TAB = =org-cycle=); the begin line stays visible as the label/header chip. Footnote definitions do not fold.
 
 * Spelling
 
-Misspellings are underlined from the core tokenizer (exclusions:
-src/example/comment interiors, links, timestamps, clocks,
-=#+KEY:= lines, drawers, =verbatim= and ~code~ markup).
-A word is correct when any active dictionary accepts it; tokens
-are maximal letter runs in any script, so mixed-script words are
-checked whole. Suggestions and add-to-dictionary live in the
-right-click =Spelling= submenu. The modeline spell button shows
-the buffer's languages (left-click toggles, right-click manages).
+Misspellings are underlined from the core tokenizer (exclusions: src/example/comment interiors, links, timestamps, clocks, =#+KEY:= lines, drawers, =verbatim= and ~code~ markup). A word is correct when any active dictionary accepts it; tokens are maximal letter runs in any script, so mixed-script words are checked whole. Suggestions and add-to-dictionary live in the right-click =Spelling= submenu. The modeline spell button shows the buffer's languages (left-click toggles, right-click manages).
 
-Which languages a buffer uses, strongest first: a per-buffer
-choice (Change languages, modeline right-click), then file
-settings — =#+SPELL_LANGUAGES:=, =jinx-languages=,
-=ispell-local-dictionary= (Local Variables), =#+LANGUAGE:= —
-then =spell_languages= from init.org. Saving a file re-resolves
-its buffer from the saved header. Words added to a dictionary go
-to the Enchant personal file when it exists, else Org Paper's
-own per-language file; system dictionaries are never modified.
+Which languages a buffer uses, strongest first: a per-buffer choice (Change languages, modeline right-click), then file settings — =#+SPELL_LANGUAGES:=, =jinx-languages=, =ispell-local-dictionary= (Local Variables), =#+LANGUAGE:= — then =spell_languages= from init.org. Saving a file re-resolves its buffer from the saved header. Words added to a dictionary go to the Enchant personal file when it exists, else Org Paper's own per-language file; system dictionaries are never modified.

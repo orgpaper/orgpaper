@@ -31,12 +31,8 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =next-buffer=              | =C-x <right>=   | =Ctrl+Tab=         | =Ctrl+Tab=            |
 | =previous-buffer=          | =C-x <left>=    | =Ctrl+Shift+Tab=   | =Ctrl+Shift+Tab=      |
 
-=C-x <right>= / =C-x <left>= change the buffer of the focused window
-only. When the next buffer is already shown in another window, focus
-stays in the current window and that window shows the buffer too;
-they never move focus between windows first. =other-window= (=C-x o=)
-moves focus between panes, and =switch-to-buffer= (=C-x b=) jumps to
-the window already showing a buffer.
+=C-x <right>= / =C-x <left>= change the buffer of the focused window only. When the next buffer is already shown in another window, focus stays in the current window and that window shows the buffer too; they never move focus between windows first. =other-window= (=C-x o=) moves focus between panes, and =switch-to-buffer= (=C-x b=) jumps to the window already showing a buffer.
+
 | =delete-window=            | =C-x 0=         | =Cmd+W=            | =Ctrl+W=              |
 | =split-window-right=       | =C-x 3=         | =Cmd+Backslash=    | =Ctrl+Backslash=      |
 | =split-window-below=       | =C-x 2=         | =Cmd+Shift+Backslash= | =Ctrl+Shift+Backslash= |
@@ -153,17 +149,7 @@ There is no kill-line, kill-region, yank, mark, transpose, or fill-paragraph key
 
 * Agenda panel
 
-The panel is a focused widget with the Emacs =org-agenda-mode= key
-map, identical in both profiles. View selection lives in the
-dispatcher (a floating popup where one keypress runs the view:
-=M-x org-agenda=, the configured =agenda_key=, or a
-right-click on the modeline Agenda button; a left-click there
-shows or hides the panel exactly as it was left): pick =a= (week agenda), =t= (all TODOs),
-=T= (TODOs by keyword), =n= (agenda + all TODOs), =m=/=M= (tags
-view / TODO tags view), =s=/=S= (search / TODO search), =#= (stuck
-projects), or a custom =[[agenda_command]]= key. Inside the panel
-the same letters are commands (=t= changes the TODO state, =n= moves
-to the next line, =a= archives).
+The panel is a focused widget with the Emacs =org-agenda-mode= key map, identical in both profiles. View selection lives in the dispatcher (a floating popup where one keypress runs the view: =M-x org-agenda=, the configured =agenda_key=, or a right-click on the modeline Agenda button; a left-click there shows or hides the panel exactly as it was left): pick =a= (week agenda), =t= (all TODOs), =T= (TODOs by keyword), =n= (agenda + all TODOs), =m=/=M= (tags view / TODO tags view), =s=/=S= (search / TODO search), =#= (stuck projects), or a custom =[[agenda_command]]= key. Inside the panel the same letters are commands (=t= changes the TODO state, =n= moves to the next line, =a= archives).
 
 | Key(s)               | Action                                                       |
 |----------------------+--------------------------------------------------------------|
@@ -209,26 +195,13 @@ to the next line, =a= archives).
 | =q=, =x=             | Quit the panel                                               |
 | =C-g=, =Esc=         | Cancel pending prefix / menu (never closes the panel)        |
 
-Note on =z=: in GNU Emacs, =z= (=org-agenda-add-note=) opens a
-multiline temporary buffer (=*Org Note*=). Here =z= uses the
-single-line minibuffer prompt instead: one line of text is written
-as a LOGBOOK note, without the multiline editor. State-change notes
-(=WAIT= etc.) use the same prompt.
+Note on =z=: in GNU Emacs, =z= (=org-agenda-add-note=) opens a multiline temporary buffer (=*Org Note*=). Here =z= uses the single-line minibuffer prompt instead: one line of text is written as a LOGBOOK note, without the multiline editor. State-change notes (=WAIT= etc.) use the same prompt.
 
-Right-click a panel row for the same actions as a menu (rule:
-right-click first selects the row). =C-g= in the panel cancels a
-pending =v=/=B= prefix or the context menu; use =q= to leave.
+Right-click a panel row for the same actions as a menu (rule: right-click first selects the row). =C-g= in the panel cancels a pending =v=/=B= prefix or the context menu; use =q= to leave.
 
-Note on =Shift+Left/Right=: in the editor they cycle TODO state.
-In the focused panel they move the current entry's timestamp by one
-day, as in Emacs (=org-agenda-do-date-earlier/later=). The view date
-moves with =f=/=b= (one span) or =j= (a date).
+Note on =Shift+Left/Right=: in the editor they cycle TODO state. In the focused panel they move the current entry's timestamp by one day, as in Emacs (=org-agenda-do-date-earlier/later=). The view date moves with =f=/=b= (one span) or =j= (a date).
 
-The panel remakes itself at midnight (the today/overdue counters
-and the open week re-query without any file event) and when the
-watcher reports external changes. Hiding and showing the panel
-keeps its view, date, span, filter and selection; the first show
-of a session opens the week agenda.
+The panel remakes itself at midnight (the today/overdue counters and the open week re-query without any file event) and when the watcher reports external changes. Hiding and showing the panel keeps its view, date, span, filter and selection; the first show of a session opens the week agenda.
 
 * See also
 
