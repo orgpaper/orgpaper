@@ -93,6 +93,35 @@ impl WorkspaceView {
         Ok(self.editors.len() - 1)
     }
 
+    /// Open the path-less scratch buffer called `name`, creating it
+    /// when no buffer carries that display name yet (Emacs
+    /// `get-buffer-or-create` for `C-x b` on a fresh name). Saving
+    /// prompts for a file like any scratch buffer; nothing is ever
+    /// written under `org_dir` unless the user picks that path in
+    /// the write-file prompt.
+    pub(super) fn open_named_scratch(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = self
+            .editors
+            .iter()
+            .position(|e| e.read(cx).buffer.display_name() == name)
+        {
+            self.switch_to_buffer(idx, window, cx);
+            return;
+        }
+        let id = self.next_buffer_id;
+        self.next_buffer_id += 1;
+        let buffer = Buffer::new_named_scratch(id, name.to_string(), String::new());
+        let entity = self.make_editor(buffer, cx);
+        self.editors.push(entity);
+        let idx = self.editors.len() - 1;
+        self.switch_to_buffer(idx, window, cx);
+    }
+
     pub fn open_file(&mut self, path: &Path, search: Option<SearchOption>, cx: &mut Context<Self>) {
         let canon = canon_or(path.to_path_buf());
         if canon.is_dir() {

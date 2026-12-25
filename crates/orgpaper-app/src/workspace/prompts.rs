@@ -853,7 +853,17 @@ impl WorkspaceView {
             None => {
                 // Typed a path manually.
                 let typed = input.trim().to_string();
-                if !typed.is_empty() {
+                if mode == MiniMode::Buffers && !typed.is_empty() {
+                    // `C-x b` on a name with no matching buffer:
+                    // create a path-less scratch buffer under that
+                    // name (Emacs `get-buffer-or-create`). Saving
+                    // it later prompts for a file, exactly like
+                    // *scratch* — it must not silently land in
+                    // `org_dir` the way the typed-path fallback
+                    // below would put it.
+                    self.close_minibuffer(window, cx);
+                    self.open_named_scratch(&typed, window, cx);
+                } else if !typed.is_empty() {
                     let p = expand_home(&typed);
                     let p = if p.is_absolute() {
                         p

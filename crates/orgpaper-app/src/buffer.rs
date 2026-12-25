@@ -384,6 +384,18 @@ mod tests {
     }
 
     #[test]
+    fn named_scratch_is_pathless_and_prompted_on_save() {
+        // `C-x b` on a fresh buffer name creates a named scratch:
+        // path-less (so save prompts for a file, like *scratch*)
+        // but titled with the typed name.
+        let b = Buffer::new_named_scratch(7, "newnote".to_string(), String::new());
+        assert!(b.is_scratch());
+        assert!(b.path.is_none());
+        assert_eq!(b.display_name(), "newnote");
+        assert!(!b.is_dirty());
+    }
+
+    #[test]
     fn backspace_grapheme_utf8() {
         let mut b = Buffer::new_scratch(1);
         b.insert_at_cursor("привіт", Group::New);
