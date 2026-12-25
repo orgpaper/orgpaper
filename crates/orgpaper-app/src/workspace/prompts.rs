@@ -110,9 +110,6 @@ impl WorkspaceView {
         );
     }
 
-    /// Move a sidebar path to the trash, closing its buffer first when
-    /// one is open (dirty buffers are refused with a status hint).
-
     /// `M-x org-paper-show-init-example`: show a freshly rendered
     /// example settings document in a split to the right. The example
     /// is the default config, not the user's current values: the real
@@ -331,8 +328,6 @@ impl WorkspaceView {
             None => Ok(()),
         }
     }
-
-    /// Revert buffer `bid` from disk (confirm "r").
 
     /// Finish `C-x d` / `M-x dired`: resolve `path` to a directory
     /// (itself, or its containing directory for a file) and show

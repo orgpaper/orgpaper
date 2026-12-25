@@ -234,6 +234,9 @@ impl WorkspaceView {
         wrap
     }
 
+    /// Echo area (below the modeline): transient messages, the
+    /// pending key sequence, and I-search status. Priority:
+    /// I-search > pending prefix > status message.
     pub(super) fn render_echo_area(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         // The minibuffer IS the expanded echo area: when it is open
         // it replaces this one-line zone below the modeline.
@@ -382,6 +385,9 @@ impl WorkspaceView {
         row.child(div().flex_1()).child(right).into_any_element()
     }
 
+    /// Small status messages ("Saved", config paths, errors) as a
+    /// quiet centered pill floating above the modeline, so the bar
+    /// itself stays layout-stable (agenda counters are centered).
     pub(super) fn render_modeline(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
         let ed = self.focused_editor();

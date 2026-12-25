@@ -119,8 +119,6 @@ fn tilde_display(path: &Path) -> String {
     s
 }
 
-/// ISO week number (1-53) of the week containing `d`.
-
 /// Which Emacs repeat map is active in repeat-mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RepeatKind {
@@ -336,12 +334,6 @@ pub struct WorkspaceView {
     sb_seen_y: [f32; 2],
     _subscriptions: Vec<Subscription>,
 }
-
-/// Character budget for a duplicate-name parent label
-/// (`CHANGELOG.org | orgpaper-core`): what is left of the sidebar
-/// row after the file name and `reserve_px` of row chrome, at
-/// roughly 6.5px per 13px character, clamped so the label stays a
-/// hint rather than the row.
 
 impl WorkspaceView {
     /// `initial_file` is a path passed at launch (file association /

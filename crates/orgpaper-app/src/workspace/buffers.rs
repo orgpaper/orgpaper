@@ -93,8 +93,6 @@ impl WorkspaceView {
         Ok(self.editors.len() - 1)
     }
 
-    /// Set the buffer shown by window `win_id` (no-op if unknown).
-
     pub fn open_file(&mut self, path: &Path, search: Option<SearchOption>, cx: &mut Context<Self>) {
         let canon = canon_or(path.to_path_buf());
         if canon.is_dir() {
@@ -258,9 +256,6 @@ impl WorkspaceView {
         self.ensure_pane_editors(cx);
     }
 
-    /// Remove a window only; its buffer stays in the buffer list.
-    /// Focus moves to the next window in traversal order.
-
     pub(super) fn any_dirty_file_buffer(&self, cx: &Context<Self>) -> bool {
         self.editors
             .iter()
@@ -285,8 +280,6 @@ impl WorkspaceView {
     /// `index` of the split at `path`. Weights and the container's
     /// pixel length are snapshotted from the last paint so the drag
     /// math stays stable while the layout moves under the pointer.
-    #[allow(clippy::too_many_arguments)]
-
     pub(super) fn resize_focused(&mut self, vertical: bool, delta: i32, cx: &mut Context<Self>) {
         // Height resize adjusts stacked (non-horizontal) splits;
         // width resize adjusts side-by-side splits. One step is
@@ -449,6 +442,7 @@ impl WorkspaceView {
         }
     }
 
+    /// Revert buffer `bid` from disk (confirm "r").
     pub(super) fn revert_buffer(&mut self, bid: usize, cx: &mut Context<Self>) {
         let Some(ed) = self
             .editors

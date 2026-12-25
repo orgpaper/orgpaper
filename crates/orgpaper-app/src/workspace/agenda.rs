@@ -6,6 +6,8 @@ mod panel;
 mod render;
 mod search;
 
+/// Map a global `Cmd` (M-x / palette) to the panel command it
+/// names, so keys, context menu and M-x share one dispatch.
 pub(crate) fn cmd_to_agenda_command(cmd: Cmd) -> Option<AgendaCommand> {
     Some(match cmd {
         Cmd::AgendaQuit => AgendaCommand::Quit,
@@ -421,6 +423,7 @@ fn monday_of(d: Date) -> Date {
     d.add_days(-offset)
 }
 
+/// ISO week number (1-53) of the week containing `d`.
 fn iso_week_number(d: Date) -> u32 {
     let dow = match monday_of(d).weekday() {
         _ => 0,
@@ -431,6 +434,17 @@ fn iso_week_number(d: Date) -> u32 {
     let jan1 = Date::new(thursday.year, 1, 1).unwrap_or(thursday);
     let first_monday = monday_of(jan1);
     ((thursday.to_days() - first_monday.to_days()) / 7 + 1) as u32
+}
+
+/// Absolute minutes of a `Now` (the unit clock elapsed uses).
+pub(crate) fn now_minutes(now: &orgpaper_core::ops::Now) -> i64 {
+    now.date.to_days() * 1440 + now.time.0 as i64 * 60 + now.time.1 as i64
+}
+
+/// Running-clock elapsed time as Org writes durations: `H:MM`.
+pub(crate) fn format_clock_elapsed(minutes: i64) -> String {
+    let m = minutes.max(0);
+    format!("{}:{:02}", m / 60, m % 60)
 }
 
 #[cfg(test)]
@@ -608,15 +622,4 @@ mod agenda_key_tests {
             Some(AgendaCommand::Digit(0))
         );
     }
-}
-
-/// Absolute minutes of a `Now` (the unit clock elapsed uses).
-pub(crate) fn now_minutes(now: &orgpaper_core::ops::Now) -> i64 {
-    now.date.to_days() * 1440 + now.time.0 as i64 * 60 + now.time.1 as i64
-}
-
-/// Running-clock elapsed time as Org writes durations: `H:MM`.
-pub(crate) fn format_clock_elapsed(minutes: i64) -> String {
-    let m = minutes.max(0);
-    format!("{}:{:02}", m / 60, m % 60)
 }

@@ -32,6 +32,8 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// which-key popup: after a short idle delay while a key prefix
+    /// is pending, list the completions above the echo area.
     pub(super) fn render_which_key(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.minibuffer.read(cx).is_open() {
             return div().into_any_element();

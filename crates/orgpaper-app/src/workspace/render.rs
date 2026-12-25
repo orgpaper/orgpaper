@@ -1,4 +1,10 @@
 use super::*;
+
+/// Character budget for a duplicate-name parent label
+/// (`CHANGELOG.org | orgpaper-core`): what is left of the sidebar
+/// row after the file name and `reserve_px` of row chrome, at
+/// roughly 6.5px per 13px character, clamped so the label stays a
+/// hint rather than the row.
 pub(super) fn duplicate_parent_budget(sidebar_width: f32, name: &str, reserve_px: f32) -> usize {
     let total = ((sidebar_width - reserve_px) / 6.5).max(8.0) as i32;
     (total - name.chars().count() as i32).clamp(6, 32) as usize

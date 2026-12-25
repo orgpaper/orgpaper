@@ -55,10 +55,6 @@ pub(crate) fn contextual_c_c_completions(ctx: Option<TableContext>) -> Vec<(Vec<
 /// profile the Emacs-only chords (schedule/deadline/clock/refile,
 /// mark exchange, window resizing, ...) are unbound, so they are
 /// listed here too and drop out via `seen` whenever they are bound.
-
-/// Map a global `Cmd` (M-x / palette) to the panel command it
-/// names, so keys, context menu and M-x share one dispatch.
-
 pub(crate) fn palette_always_commands(seen: &[Cmd], profile: KeymapProfile) -> Vec<Cmd> {
     let mut always = vec![
         Cmd::LineNumberMode,
@@ -144,124 +140,6 @@ pub(crate) fn palette_always_commands(seen: &[Cmd], profile: KeymapProfile) -> V
         ]);
     }
     always.into_iter().filter(|c| !seen.contains(c)).collect()
-}
-
-#[cfg(test)]
-mod contextual_completions_tests {
-    use super::*;
-
-    pub(crate) fn second_displays(comps: &[(Vec<Chord>, Cmd)]) -> Vec<String> {
-        comps
-            .iter()
-            .map(|(seq, _)| crate::keymap::chord_display(&seq[1]))
-            .collect()
-    }
-
-    #[test]
-    pub(crate) fn contextual_c_c_by_context() {
-        // Plain line: only `*`, running org-toggle-heading.
-        let plain = contextual_c_c_completions(None);
-        assert_eq!(second_displays(&plain), ["*"]);
-        assert!(matches!(plain[0].1, Cmd::ToggleHeading));
-        assert_eq!(crate::keymap::cmd_info(plain[0].1).0, "org-toggle-heading");
-        // Inside a table: only `*`, running org-table-recalculate;
-        // C-c C-c there is the unimplemented branch, so it is not
-        // advertised.
-        let cell = contextual_c_c_completions(Some(TableContext::Cell {
-            table_start: 0,
-            addr_row: 2,
-            col: 1,
-        }));
-        assert_eq!(second_displays(&cell), ["*"]);
-        assert!(matches!(cell[0].1, Cmd::TableRecalculate));
-        assert_eq!(
-            crate::keymap::cmd_info(cell[0].1).0,
-            "org-table-recalculate"
-        );
-        // On a formula line: both `*` and `C-c`, each running
-        // org-table-calc-current-TBLFM.
-        let formula = contextual_c_c_completions(Some(TableContext::FormulaLine {
-            table_start: 0,
-            line_start: 10,
-        }));
-        assert_eq!(second_displays(&formula), ["*", "C-c"]);
-        assert!(
-            formula
-                .iter()
-                .all(|(_, c)| matches!(c, Cmd::CalcCurrentTblfm))
-        );
-        assert_eq!(
-            crate::keymap::cmd_info(formula[0].1).0,
-            "org-table-calc-current-TBLFM"
-        );
-    }
-
-    #[test]
-    pub(crate) fn palette_always_lists_unbound_toggles() {
-        // Nothing bound (no explicit *_key in init.org): all three
-        // toggles still listed in the palette, without a keybinding.
-        let cmds = palette_always_commands(&[], KeymapProfile::Emacs);
-        for cmd in [
-            Cmd::AgendaDispatch,
-            Cmd::SidebarToggle,
-            Cmd::InspectorToggle,
-        ] {
-            assert!(cmds.contains(&cmd), "{cmd:?} missing from palette");
-        }
-        // Archive has no chord in either profile: always listed.
-        assert!(cmds.contains(&Cmd::Archive), "archive missing from palette");
-        assert_eq!(
-            crate::keymap::cmd_info(Cmd::Archive).0,
-            "org-archive-subtree"
-        );
-        // One explicitly bound: it is already in the bindings list
-        // (seen) and must not be duplicated; the rest remain.
-        let cmds = palette_always_commands(&[Cmd::SidebarToggle], KeymapProfile::Emacs);
-        assert!(!cmds.contains(&Cmd::SidebarToggle));
-        assert!(cmds.contains(&Cmd::AgendaDispatch));
-        assert!(cmds.contains(&Cmd::InspectorToggle));
-        // All three toggles bound: none duplicated, line-numbers and
-        // the always-listed agenda *commands* (M-x parity) remain.
-        let cmds = palette_always_commands(
-            &[
-                Cmd::AgendaDispatch,
-                Cmd::SidebarToggle,
-                Cmd::InspectorToggle,
-            ],
-            KeymapProfile::Emacs,
-        );
-        assert!(!cmds.contains(&Cmd::AgendaDispatch));
-        assert!(!cmds.contains(&Cmd::SidebarToggle));
-        assert!(!cmds.contains(&Cmd::InspectorToggle));
-        assert!(cmds.contains(&Cmd::LineNumberMode));
-        assert!(cmds.contains(&Cmd::Archive));
-        assert!(cmds.contains(&Cmd::AgendaTodo));
-        assert!(cmds.contains(&Cmd::AgendaClockIn));
-        assert!(cmds.contains(&Cmd::TagsView));
-        assert!(cmds.contains(&Cmd::OrgIdNew));
-        // System profile: the Emacs-only chords are unbound, so
-        // their commands must still be listed; bound ones drop out.
-        let cmds = palette_always_commands(&[], KeymapProfile::SystemOther);
-        for cmd in [
-            Cmd::CycleTodo,
-            Cmd::InspectorScheduled,
-            Cmd::InspectorDeadline,
-            Cmd::ClockToggle,
-            Cmd::Refile,
-            Cmd::KillBuffer,
-            Cmd::ExchangeMark,
-            Cmd::DeleteOtherWindows,
-            Cmd::Abort,
-            Cmd::FocusToggle,
-        ] {
-            assert!(cmds.contains(&cmd), "{cmd:?} missing from system palette");
-        }
-        let cmds = palette_always_commands(&[Cmd::FocusToggle], KeymapProfile::SystemOther);
-        assert!(
-            !cmds.contains(&Cmd::FocusToggle),
-            "F11-bound focus toggle must not be duplicated"
-        );
-    }
 }
 
 pub fn bind_app_keys(cx: &mut App) {
@@ -937,5 +815,123 @@ impl WorkspaceView {
         if let Some(c) = cmd {
             self.exec_command(c, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod contextual_completions_tests {
+    use super::*;
+
+    pub(crate) fn second_displays(comps: &[(Vec<Chord>, Cmd)]) -> Vec<String> {
+        comps
+            .iter()
+            .map(|(seq, _)| crate::keymap::chord_display(&seq[1]))
+            .collect()
+    }
+
+    #[test]
+    pub(crate) fn contextual_c_c_by_context() {
+        // Plain line: only `*`, running org-toggle-heading.
+        let plain = contextual_c_c_completions(None);
+        assert_eq!(second_displays(&plain), ["*"]);
+        assert!(matches!(plain[0].1, Cmd::ToggleHeading));
+        assert_eq!(crate::keymap::cmd_info(plain[0].1).0, "org-toggle-heading");
+        // Inside a table: only `*`, running org-table-recalculate;
+        // C-c C-c there is the unimplemented branch, so it is not
+        // advertised.
+        let cell = contextual_c_c_completions(Some(TableContext::Cell {
+            table_start: 0,
+            addr_row: 2,
+            col: 1,
+        }));
+        assert_eq!(second_displays(&cell), ["*"]);
+        assert!(matches!(cell[0].1, Cmd::TableRecalculate));
+        assert_eq!(
+            crate::keymap::cmd_info(cell[0].1).0,
+            "org-table-recalculate"
+        );
+        // On a formula line: both `*` and `C-c`, each running
+        // org-table-calc-current-TBLFM.
+        let formula = contextual_c_c_completions(Some(TableContext::FormulaLine {
+            table_start: 0,
+            line_start: 10,
+        }));
+        assert_eq!(second_displays(&formula), ["*", "C-c"]);
+        assert!(
+            formula
+                .iter()
+                .all(|(_, c)| matches!(c, Cmd::CalcCurrentTblfm))
+        );
+        assert_eq!(
+            crate::keymap::cmd_info(formula[0].1).0,
+            "org-table-calc-current-TBLFM"
+        );
+    }
+
+    #[test]
+    pub(crate) fn palette_always_lists_unbound_toggles() {
+        // Nothing bound (no explicit *_key in init.org): all three
+        // toggles still listed in the palette, without a keybinding.
+        let cmds = palette_always_commands(&[], KeymapProfile::Emacs);
+        for cmd in [
+            Cmd::AgendaDispatch,
+            Cmd::SidebarToggle,
+            Cmd::InspectorToggle,
+        ] {
+            assert!(cmds.contains(&cmd), "{cmd:?} missing from palette");
+        }
+        // Archive has no chord in either profile: always listed.
+        assert!(cmds.contains(&Cmd::Archive), "archive missing from palette");
+        assert_eq!(
+            crate::keymap::cmd_info(Cmd::Archive).0,
+            "org-archive-subtree"
+        );
+        // One explicitly bound: it is already in the bindings list
+        // (seen) and must not be duplicated; the rest remain.
+        let cmds = palette_always_commands(&[Cmd::SidebarToggle], KeymapProfile::Emacs);
+        assert!(!cmds.contains(&Cmd::SidebarToggle));
+        assert!(cmds.contains(&Cmd::AgendaDispatch));
+        assert!(cmds.contains(&Cmd::InspectorToggle));
+        // All three toggles bound: none duplicated, line-numbers and
+        // the always-listed agenda *commands* (M-x parity) remain.
+        let cmds = palette_always_commands(
+            &[
+                Cmd::AgendaDispatch,
+                Cmd::SidebarToggle,
+                Cmd::InspectorToggle,
+            ],
+            KeymapProfile::Emacs,
+        );
+        assert!(!cmds.contains(&Cmd::AgendaDispatch));
+        assert!(!cmds.contains(&Cmd::SidebarToggle));
+        assert!(!cmds.contains(&Cmd::InspectorToggle));
+        assert!(cmds.contains(&Cmd::LineNumberMode));
+        assert!(cmds.contains(&Cmd::Archive));
+        assert!(cmds.contains(&Cmd::AgendaTodo));
+        assert!(cmds.contains(&Cmd::AgendaClockIn));
+        assert!(cmds.contains(&Cmd::TagsView));
+        assert!(cmds.contains(&Cmd::OrgIdNew));
+        // System profile: the Emacs-only chords are unbound, so
+        // their commands must still be listed; bound ones drop out.
+        let cmds = palette_always_commands(&[], KeymapProfile::SystemOther);
+        for cmd in [
+            Cmd::CycleTodo,
+            Cmd::InspectorScheduled,
+            Cmd::InspectorDeadline,
+            Cmd::ClockToggle,
+            Cmd::Refile,
+            Cmd::KillBuffer,
+            Cmd::ExchangeMark,
+            Cmd::DeleteOtherWindows,
+            Cmd::Abort,
+            Cmd::FocusToggle,
+        ] {
+            assert!(cmds.contains(&cmd), "{cmd:?} missing from system palette");
+        }
+        let cmds = palette_always_commands(&[Cmd::FocusToggle], KeymapProfile::SystemOther);
+        assert!(
+            !cmds.contains(&Cmd::FocusToggle),
+            "F11-bound focus toggle must not be duplicated"
+        );
     }
 }

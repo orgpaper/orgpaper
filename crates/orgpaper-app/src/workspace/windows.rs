@@ -166,21 +166,6 @@ pub(super) fn split_children_mut<'a>(
     }
 }
 
-#[cfg(test)]
-mod buffer_cycle_tests {
-    use super::*;
-
-    #[test]
-    pub(super) fn next_buffer_index_wraps_both_ways() {
-        assert_eq!(next_buffer_index(0, 3, 1), Some(1));
-        assert_eq!(next_buffer_index(2, 3, 1), Some(0));
-        assert_eq!(next_buffer_index(0, 3, -1), Some(2));
-        assert_eq!(next_buffer_index(1, 3, -1), Some(0));
-        assert_eq!(next_buffer_index(0, 1, 1), Some(0));
-        assert_eq!(next_buffer_index(0, 0, 1), None);
-    }
-}
-
 /// Buffer index `delta` steps from `cur` in a list of `count`
 /// buffers (wraps both ways); `None` when there are no buffers.
 pub(super) fn next_buffer_index(cur: usize, count: usize, delta: i32) -> Option<usize> {
@@ -279,6 +264,7 @@ impl WorkspaceView {
         }
     }
 
+    /// Set the buffer shown by window `win_id` (no-op if unknown).
     pub(super) fn set_leaf_buffer(&mut self, win_id: usize, buf_idx: usize) {
         if let Some(buf) = find_leaf_buf_mut(&mut self.win_tree, win_id) {
             *buf = buf_idx;
@@ -432,6 +418,8 @@ impl WorkspaceView {
         window.focus(&handle, cx);
     }
 
+    /// Remove a window only; its buffer stays in the buffer list.
+    /// Focus moves to the next window in traversal order.
     pub(super) fn close_pane(&mut self, win_id: usize, cx: &mut Context<Self>) {
         let leaves = self.leaves();
         if leaves.len() <= 1 {
@@ -635,5 +623,20 @@ impl WorkspaceView {
                 container.into_any_element()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod buffer_cycle_tests {
+    use super::*;
+
+    #[test]
+    pub(super) fn next_buffer_index_wraps_both_ways() {
+        assert_eq!(next_buffer_index(0, 3, 1), Some(1));
+        assert_eq!(next_buffer_index(2, 3, 1), Some(0));
+        assert_eq!(next_buffer_index(0, 3, -1), Some(2));
+        assert_eq!(next_buffer_index(1, 3, -1), Some(0));
+        assert_eq!(next_buffer_index(0, 1, 1), Some(0));
+        assert_eq!(next_buffer_index(0, 0, 1), None);
     }
 }

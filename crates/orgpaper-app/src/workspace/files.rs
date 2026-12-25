@@ -317,6 +317,8 @@ impl WorkspaceView {
         }
     }
 
+    /// Move a sidebar path to the trash, closing its buffer first when
+    /// one is open (dirty buffers are refused with a status hint).
     pub(super) fn trash_sidebar_path(
         &mut self,
         path: &Path,

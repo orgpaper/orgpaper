@@ -566,16 +566,6 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// Small status messages ("Saved", config paths, errors) as a
-    /// quiet centered pill floating above the modeline, so the bar
-    /// itself stays layout-stable (agenda counters are centered).
-    /// Echo area (below the modeline): transient messages, the
-    /// pending key sequence, and I-search status. Priority:
-    /// I-search > pending prefix > status message.
-
-    /// which-key popup: after a short idle delay while a key prefix
-    /// is pending, list the completions above the echo area.
-
     /// Floating agenda dispatcher popup: one row per view (built-in
     /// and custom), single-key dispatch via
     /// `handle_agenda_dispatcher_key`, click/hover via mouse.

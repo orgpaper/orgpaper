@@ -187,6 +187,7 @@ pub(super) fn resize_path(node: &mut WinNode, id: usize, horizontal: bool, delta
 }
 
 impl WorkspaceView {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_split_drag(
         &mut self,
         path: Vec<usize>,
