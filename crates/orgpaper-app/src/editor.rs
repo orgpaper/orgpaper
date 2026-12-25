@@ -799,6 +799,19 @@ mod tests {
     }
 
     #[test]
+    fn wrap_ranges_exclude_trailing_space_gap() {
+        // Regression: a typed trailing space in a narrow cell
+        // falls in no wrap range ("word " at cap 4 -> [(0,4)]);
+        // the caret after it belongs to that line (index 0) and
+        // paint_table advances it by the gap's shaped width
+        // instead of clamping it to the word's end.
+        let ranges = wrap_cell_ranges("word ", 4);
+        assert_eq!(ranges, vec![(0, 4)]);
+        assert_eq!(visual_line_index(&ranges, 5), 0);
+        assert_eq!(visual_line_index(&ranges, 4), 0);
+    }
+
+    #[test]
     fn cont_trim_caret_interpolates_across_indent() {
         // Regression: caret steps inside the trimmed leading
         // whitespace of a continuation line all painted at the
@@ -1038,4 +1051,3 @@ mod tests {
         );
     }
 }
-

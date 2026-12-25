@@ -223,14 +223,47 @@ pub(super) fn paint_table(
                                 None,
                             );
                             let ly = y + px(7.0 + li as f32 * 19.0);
+                            // Whitespace past this visual line's end
+                            // belongs to no range (wrap ranges end at
+                            // the last word): the caret/selection in
+                            // that gap still advances by the gap's own
+                            // shaped width, so a typed trailing space
+                            // visibly moves the caret instead of
+                            // leaving it glued to the word's end.
+                            let gap_end = ranges
+                                .get(li + 1)
+                                .map(|r| r.0)
+                                .unwrap_or(raw.len());
+                            let x_at = |off: usize, window: &mut Window| -> f32 {
+                                if off <= *le {
+                                    f32::from(seg_line.x_for_index(off.saturating_sub(*ls)))
+                                } else {
+                                    let gap = shape_safe(&raw[*le..off.min(raw.len())]);
+                                    let grun = TextRun {
+                                        len: gap.len(),
+                                        font: fnt.clone(),
+                                        color: theme.ink,
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    let gap_line = window.text_system().shape_line(
+                                        SharedString::from(gap),
+                                        px(14.5),
+                                        &[grun],
+                                        None,
+                                    );
+                                    f32::from(seg_line.width()) + f32::from(gap_line.width())
+                                }
+                            };
                             if selected {
                                 let ia = sa.max(rs + ls);
-                                let ib = sb.min(rs + le);
+                                let ib = sb.min(rs + gap_end);
                                 if ib > ia {
                                     let mut sel_color = theme.accent;
                                     sel_color.a = 0.45;
-                                    let x0 = f32::from(seg_line.x_for_index(ia - rs - ls));
-                                    let x1 = f32::from(seg_line.x_for_index(ib - rs - ls));
+                                    let x0 = x_at(ia - rs, window);
+                                    let x1 = x_at(ib - rs, window);
                                     window.paint_quad(fill(
                                         Bounds::new(
                                             point(origin.x + px(cx0 + 8.0 + x0), ly),
@@ -253,13 +286,12 @@ pub(super) fn paint_table(
                                 // whitespace gap just past) a visual
                                 // line's end belongs to that line:
                                 // paint it at the line's end width
-                                // instead of dropping it between
-                                // lines (invisible caret).
+                                // plus the gap advance instead of
+                                // dropping it between lines (invisible
+                                // caret) or clamping it to the word.
                                 let local = caret.saturating_sub(rs);
                                 if visual_line_index(&ranges, local) == li {
-                                    let cxpos = f32::from(
-                                        seg_line.x_for_index(local.min(*le).saturating_sub(*ls)),
-                                    );
+                                    let cxpos = x_at(local, window);
                                     caret_rect = Some(Bounds::new(
                                         point(origin.x + px(cx0 + 8.0 + cxpos), ly),
                                         size(px(2.0), px(16.0)),
