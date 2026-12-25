@@ -231,6 +231,11 @@ pub struct WorkspaceView {
     /// items + the hit it was built for.
     agenda_menu: Option<(Point<Pixels>, Vec<AgendaMenuItem>, AgendaHit)>,
     agenda_menu_submenu: Option<usize>,
+    /// Keyboard selection (arrow keys) in the fallback menus:
+    /// index into the flattened selectable rows of the current page.
+    agenda_menu_selected: usize,
+    editor_menu_selected: usize,
+    context_menu_selected: usize,
     today_count: usize,
     overdue_count: usize,
     /// Running clocks across the indexed files (indexed CLOCK
@@ -323,6 +328,7 @@ pub struct WorkspaceView {
     inspector_scroll: ScrollHandle,
     agenda_scroll: ScrollHandle,
     editor_menu_scroll: ScrollHandle,
+    agenda_menu_scroll: ScrollHandle,
     /// Overlay-scrollbar visibility state per `SbKind` surface.
     /// (Sidebar/inspector deliberately have no thumb.)
     agenda_sb: ScrollbarVis,
@@ -469,6 +475,9 @@ impl WorkspaceView {
             prefix_arg: None,
             agenda_menu: None,
             agenda_menu_submenu: None,
+            agenda_menu_selected: 0,
+            editor_menu_selected: 0,
+            context_menu_selected: 0,
             today_count: 0,
             overdue_count: 0,
             running_clocks: Vec::new(),
@@ -530,6 +539,7 @@ impl WorkspaceView {
             inspector_scroll: ScrollHandle::new(),
             agenda_scroll: ScrollHandle::new(),
             editor_menu_scroll: ScrollHandle::new(),
+            agenda_menu_scroll: ScrollHandle::new(),
             agenda_sb: ScrollbarVis::default(),
             editor_menu_sb: ScrollbarVis::default(),
             sb_drag: None,

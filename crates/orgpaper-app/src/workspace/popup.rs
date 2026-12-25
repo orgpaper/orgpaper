@@ -85,6 +85,14 @@ fn popup_model_width(model: &PopupModel) -> f32 {
     }
 }
 
+/// Outcome of one keystroke in the popup menu window.
+pub(super) enum PopupKeyOutcome {
+    Unhandled,
+    Handled,
+    Close,
+    Exec(FlatMenuAction),
+}
+
 /// Native popup-window context menu (AnchoredPopup, else PopUp,
 /// else the in-window fallback in WorkspaceView).
 pub(super) struct ContextPopupView {
@@ -94,6 +102,9 @@ pub(super) struct ContextPopupView {
     model: PopupModel,
     theme: Theme,
     open_submenu: Option<usize>,
+    /// Keyboard selection (arrow keys): index into the flattened
+    /// selectable rows of the current page.
+    selected: usize,
     /// Window height to apply on the next mouse-up after a
     /// drill-in/out page swap. Resizing on mouse-down dismissed
     /// the grabbed popup (page flashed, whole menu vanished);
@@ -119,6 +130,7 @@ impl ContextPopupView {
             model,
             theme,
             open_submenu: None,
+            selected: 0,
             pending_height: None,
             scroll: ScrollHandle::new(),
             sb_vis: ScrollbarVis::default(),
@@ -164,8 +176,68 @@ impl ContextPopupView {
     pub(super) fn set_model(&mut self, model: PopupModel, cx: &mut Context<Self>) {
         self.model = model;
         self.open_submenu = None;
+        self.selected = 0;
         self.pending_height = None;
         cx.notify();
+    }
+
+    /// Selectable rows of the current page, flattened for
+    /// arrow-key navigation.
+    fn flat_rows(&self) -> Vec<FlatMenuAction> {
+        match &self.model {
+            PopupModel::Editor(items) => flatten_editor_items(items, self.open_submenu),
+            PopupModel::Agenda(items, _) => flatten_agenda_items(items, self.open_submenu),
+            PopupModel::Files(items, path) => flatten_files_items(items, path),
+        }
+    }
+
+    /// Arrow-key handling: Up/Down move (wrapping), Enter/Space
+    /// activates, Right drills into a submenu, Left goes back a
+    /// page, Esc closes. Leaf activation is reported back so the
+    /// caller can run it against the workspace; drill/back need
+    /// no window resize because the popup opens tall enough for
+    /// every page.
+    pub(super) fn handle_menu_key(&mut self, ks: &gpui::Keystroke) -> PopupKeyOutcome {
+        let flat = self.flat_rows();
+        match ks.key.as_str() {
+            "escape" => PopupKeyOutcome::Close,
+            "up" | "down" => {
+                if !flat.is_empty() {
+                    self.selected = menu_move_selected(
+                        self.selected.min(flat.len() - 1),
+                        if ks.key == "down" { 1 } else { -1 },
+                        flat.len(),
+                    );
+                }
+                PopupKeyOutcome::Handled
+            }
+            "left" => {
+                if let Some(idx) = self.open_submenu.take() {
+                    let base = self.flat_rows();
+                    self.selected = base
+                        .iter()
+                        .position(|a| *a == FlatMenuAction::Submenu(idx))
+                        .unwrap_or(0);
+                }
+                PopupKeyOutcome::Handled
+            }
+            "enter" | "space" | "right" => {
+                if flat.is_empty() {
+                    return PopupKeyOutcome::Handled;
+                }
+                let sel = self.selected.min(flat.len() - 1);
+                self.selected = sel;
+                match &flat[sel] {
+                    FlatMenuAction::Submenu(idx) => {
+                        self.open_submenu = Some(*idx);
+                        self.selected = 0;
+                        PopupKeyOutcome::Handled
+                    }
+                    action => PopupKeyOutcome::Exec(action.clone()),
+                }
+            }
+            _ => PopupKeyOutcome::Unhandled,
+        }
     }
 
     pub(super) fn exec(
@@ -245,10 +317,44 @@ impl Render for ContextPopupView {
             .track_focus(&self.focus_handle)
             .on_key_down({
                 let ws_k = self.ws.clone();
+                let this_k = this.clone();
                 move |ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App| {
-                    if ev.keystroke.key == "escape" {
-                        ContextPopupView::close(ws_k.clone(), window, cx);
-                        cx.stop_propagation();
+                    let outcome = this_k.update(cx, |v, cx| {
+                        let outcome = v.handle_menu_key(&ev.keystroke);
+                        cx.notify();
+                        outcome
+                    });
+                    match outcome {
+                        PopupKeyOutcome::Unhandled => {}
+                        PopupKeyOutcome::Handled => cx.stop_propagation(),
+                        PopupKeyOutcome::Close => {
+                            ContextPopupView::close(ws_k.clone(), window, cx);
+                            cx.stop_propagation();
+                        }
+                        PopupKeyOutcome::Exec(flat) => {
+                            cx.stop_propagation();
+                            match flat {
+                                FlatMenuAction::Editor(a) => ContextPopupView::exec(
+                                    ws_k.clone(),
+                                    window,
+                                    cx,
+                                    move |w, win, c| w.exec_editor_menu_action(a, win, c),
+                                ),
+                                FlatMenuAction::Agenda(a) => ContextPopupView::exec(
+                                    ws_k.clone(),
+                                    window,
+                                    cx,
+                                    move |w, win, c| w.exec_agenda_menu_action(a, win, c),
+                                ),
+                                FlatMenuAction::Files(a, p) => ContextPopupView::exec(
+                                    ws_k.clone(),
+                                    window,
+                                    cx,
+                                    move |w, win, c| w.exec_files_menu_action(&a, &p, win, c),
+                                ),
+                                FlatMenuAction::Submenu(_) => {}
+                            }
+                        }
                     }
                 }
             })
@@ -275,6 +381,7 @@ impl Render for ContextPopupView {
             .overflow_y_scroll();
         let row = |label: String,
                    enabled: bool,
+                   highlighted: bool,
                    ws: WeakEntity<WorkspaceView>,
                    exec: std::sync::Arc<
             dyn Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>) + Send + Sync,
@@ -286,6 +393,9 @@ impl Render for ContextPopupView {
                 .py(px(space(1.5)))
                 .text_size(px(13.0))
                 .text_color(if enabled { t.ink } else { t.faint });
+            if highlighted {
+                d = d.bg(t.selection);
+            }
             if enabled {
                 d = d
                     .cursor_pointer()
@@ -302,6 +412,20 @@ impl Render for ContextPopupView {
             }
             d.child(label)
         };
+        // Keyboard-selection counter in flattened-row order;
+        // `popup_row!` highlights the selected enabled row.
+        let mut sel_ix = 0usize;
+        let selected_ix = self.selected;
+        macro_rules! popup_row {
+            ($label:expr, $enabled:expr, $exec:expr) => {{
+                let en: bool = $enabled;
+                let hl = en && sel_ix == selected_ix;
+                if en {
+                    sel_ix += 1;
+                }
+                row($label, en, hl, ws.clone(), $exec)
+            }};
+        }
         match model {
             PopupModel::Editor(items) => {
                 // Drilled-in submenu page (GNOME/Nautilus style):
@@ -353,6 +477,7 @@ impl Render for ContextPopupView {
                                             let ent2 = ent.clone();
                                             ent2.update(cx, |v, cx| {
                                                 v.open_submenu = None;
+                                                v.selected = 0;
                                                 v.pending_height =
                                                     Some(popup_base_height(&v.model));
                                                 cx.notify();
@@ -371,13 +496,12 @@ impl Render for ContextPopupView {
                     );
                     for (slabel, sact) in sub_items {
                         let sact2 = sact.clone();
-                        root = root.child(row(
+                        root = root.child(popup_row!(
                             slabel,
                             true,
-                            ws.clone(),
                             std::sync::Arc::new(move |w, win, c| {
                                 w.exec_editor_menu_action(sact2.clone(), win, c)
-                            }),
+                            })
                         ));
                     }
                 } else {
@@ -399,31 +523,46 @@ impl Render for ContextPopupView {
                                 let seg =
                                     |label: &'static str,
                                      enabled: bool,
+                                     highlighted: bool,
                                      action: EditorMenuAction| {
                                         let action2 = action.clone();
                                         row(
                                             label.to_string(),
                                             enabled,
+                                            highlighted,
                                             ws.clone(),
                                             std::sync::Arc::new(move |w, win, c| {
                                                 w.exec_editor_menu_action(action2.clone(), win, c)
                                             }),
                                         )
                                     };
+                                macro_rules! seg_hl {
+                                    ($enabled:expr) => {{
+                                        let hl = $enabled && sel_ix == selected_ix;
+                                        if $enabled {
+                                            sel_ix += 1;
+                                        }
+                                        hl
+                                    }};
+                                }
                                 root = root
-                                    .child(seg("Cut", cut, EditorMenuAction::Cut))
-                                    .child(seg("Copy", copy, EditorMenuAction::Copy))
-                                    .child(seg("Paste", paste, EditorMenuAction::Paste));
+                                    .child(seg("Cut", cut, seg_hl!(cut), EditorMenuAction::Cut))
+                                    .child(seg("Copy", copy, seg_hl!(copy), EditorMenuAction::Copy))
+                                    .child(seg(
+                                        "Paste",
+                                        paste,
+                                        seg_hl!(paste),
+                                        EditorMenuAction::Paste,
+                                    ));
                             }
                             EditorMenuItem::Action { label, action } => {
                                 let action2 = action.clone();
-                                root = root.child(row(
+                                root = root.child(popup_row!(
                                     label,
                                     true,
-                                    ws.clone(),
                                     std::sync::Arc::new(move |w, win, c| {
                                         w.exec_editor_menu_action(action2.clone(), win, c)
-                                    }),
+                                    })
                                 ));
                             }
                             EditorMenuItem::Submenu {
@@ -432,46 +571,51 @@ impl Render for ContextPopupView {
                             } => {
                                 // Click drills in: the submenu replaces the
                                 // menu content (see the drilled branch above).
+                                let hl = sel_ix == selected_ix;
+                                sel_ix += 1;
                                 let ent = this.clone();
                                 let n = sub_items.len();
-                                root = root.child(
-                                    div()
-                                        .id(format!("popup-submenu-row-{idx}"))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .px(px(space(3.0)))
-                                        .py(px(space(1.5)))
-                                        .rounded_sm()
-                                        .text_size(px(13.0))
-                                        .text_color(t.ink)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(t.selection))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_ev: &MouseDownEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                // Resize deferred to
-                                                // mouse-up (pending_height):
-                                                // resizing on mouse-down
-                                                // dismissed the grabbed
-                                                // popup (page flashed,
-                                                // then the menu vanished).
-                                                let ent2 = ent.clone();
-                                                ent2.update(cx, |v, cx| {
-                                                    v.open_submenu = Some(idx);
-                                                    v.pending_height =
-                                                        Some(popup_submenu_height(n));
-                                                    cx.notify();
-                                                });
-                                                cx.stop_propagation();
-                                            },
-                                        )
-                                        .child(label)
-                                        .child(div().text_color(t.faint).child("›")),
-                                );
+                                let mut sub_row = div()
+                                    .id(format!("popup-submenu-row-{idx}"))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(space(3.0)))
+                                    .py(px(space(1.5)))
+                                    .rounded_sm()
+                                    .text_size(px(13.0))
+                                    .text_color(t.ink)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.selection))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_ev: &MouseDownEvent,
+                                              _window: &mut Window,
+                                              cx: &mut App| {
+                                            // Resize deferred to
+                                            // mouse-up (pending_height):
+                                            // resizing on mouse-down
+                                            // dismissed the grabbed
+                                            // popup (page flashed,
+                                            // then the menu vanished).
+                                            let ent2 = ent.clone();
+                                            ent2.update(cx, |v, cx| {
+                                                v.open_submenu = Some(idx);
+                                                v.selected = 0;
+                                                v.pending_height =
+                                                    Some(popup_submenu_height(n));
+                                                cx.notify();
+                                            });
+                                            cx.stop_propagation();
+                                        },
+                                    )
+                                    .child(label)
+                                    .child(div().text_color(t.faint).child("›"));
+                                if hl {
+                                    sub_row = sub_row.bg(t.selection);
+                                }
+                                root = root.child(sub_row);
                             }
                         }
                     }
@@ -519,6 +663,7 @@ impl Render for ContextPopupView {
                                             let ent2 = ent.clone();
                                             ent2.update(cx, |v, cx| {
                                                 v.open_submenu = None;
+                                                v.selected = 0;
                                                 let model = v.model.clone();
                                                 v.pending_height =
                                                     Some(popup_base_height(&model));
@@ -532,13 +677,12 @@ impl Render for ContextPopupView {
                             .child(div().text_size(px(13.0)).text_color(t.ink).child(sub_label)),
                     );
                     for (slabel, sact) in sub_items {
-                        root = root.child(row(
+                        root = root.child(popup_row!(
                             slabel,
                             true,
-                            ws.clone(),
                             std::sync::Arc::new(move |w, win, c| {
                                 w.exec_agenda_menu_action(sact.clone(), win, c)
-                            }),
+                            })
                         ));
                     }
                 } else {
@@ -555,47 +699,51 @@ impl Render for ContextPopupView {
                                 );
                             }
                             AgendaMenuItem::Action { label, action } => {
-                                root = root.child(row(
+                                root = root.child(popup_row!(
                                     label,
                                     true,
-                                    ws.clone(),
                                     std::sync::Arc::new(move |w, win, c| {
                                         w.exec_agenda_menu_action(action.clone(), win, c)
-                                    }),
+                                    })
                                 ));
                             }
                             AgendaMenuItem::Submenu { label, items: sub } => {
+                                let hl = sel_ix == selected_ix;
+                                sel_ix += 1;
                                 let n = sub.len() as f32 * 33.0 + 36.0;
                                 let ent3 = this.clone();
-                                root = root.child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .px(px(space(3.0)))
-                                        .py(px(space(1.5)))
-                                        .rounded_sm()
-                                        .text_size(px(13.0))
-                                        .text_color(t.ink)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(t.selection))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_ev: &MouseDownEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                ent3.update(cx, |v, cx| {
-                                                    v.open_submenu = Some(idx);
-                                                    v.pending_height = Some(n + 10.0);
-                                                    cx.notify();
-                                                });
-                                                cx.stop_propagation();
-                                            },
-                                        )
-                                        .child(label)
-                                        .child(div().text_color(t.faint).child("›")),
-                                );
+                                let mut sub_row = div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(space(3.0)))
+                                    .py(px(space(1.5)))
+                                    .rounded_sm()
+                                    .text_size(px(13.0))
+                                    .text_color(t.ink)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.selection))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_ev: &MouseDownEvent,
+                                              _window: &mut Window,
+                                              cx: &mut App| {
+                                            ent3.update(cx, |v, cx| {
+                                                v.open_submenu = Some(idx);
+                                                v.selected = 0;
+                                                v.pending_height = Some(n + 10.0);
+                                                cx.notify();
+                                            });
+                                            cx.stop_propagation();
+                                        },
+                                    )
+                                    .child(label)
+                                    .child(div().text_color(t.faint).child("›"));
+                                if hl {
+                                    sub_row = sub_row.bg(t.selection);
+                                }
+                                root = root.child(sub_row);
                             }
                         }
                     }
@@ -610,13 +758,12 @@ impl Render for ContextPopupView {
                             enabled,
                         } => {
                             let p2 = path.clone();
-                            root = root.child(row(
+                            root = root.child(popup_row!(
                                 label,
                                 enabled,
-                                ws.clone(),
                                 std::sync::Arc::new(move |w, win, c| {
                                     w.exec_files_menu_action(&action, &p2, win, c)
-                                }),
+                                })
                             ));
                         }
                         FilesMenuItem::ClipRow {
@@ -627,31 +774,28 @@ impl Render for ContextPopupView {
                             let p_cut = path.clone();
                             let p_mid = path.clone();
                             root = root
-                                .child(row(
+                                .child(popup_row!(
                                     "Cut".into(),
                                     true,
-                                    ws.clone(),
-                                    std::sync::Arc::new(move |w, _win, c| w.files_cut(&p_cut, c)),
+                                    std::sync::Arc::new(move |w, _win, c| w.files_cut(&p_cut, c))
                                 ))
-                                .child(row(
+                                .child(popup_row!(
                                     if duplicate { "Duplicate" } else { "Copy" }.into(),
                                     true,
-                                    ws.clone(),
                                     std::sync::Arc::new(move |w, _win, c| {
                                         if duplicate {
                                             w.files_duplicate(&p_mid, c)
                                         } else {
                                             w.files_copy(&p_mid, c)
                                         }
-                                    }),
+                                    })
                                 ))
-                                .child(row(
+                                .child(popup_row!(
                                     "Paste".into(),
                                     paste_enabled,
-                                    ws.clone(),
                                     std::sync::Arc::new(move |w, _win, c| {
                                         w.file_clipboard_paste(&paste_dest, c)
-                                    }),
+                                    })
                                 ));
                         }
                     }
@@ -727,17 +871,20 @@ impl WorkspaceView {
             PopupModel::Editor(items) => {
                 if let Some((pos, _)) = self.editor_menu_ctx {
                     self.editor_menu_submenu = None;
+                    self.editor_menu_selected = 0;
                     self.editor_menu = Some((pos, items));
                 }
             }
             PopupModel::Files(_, path) => {
                 if let Some((_, pos)) = self.files_menu_ctx.clone() {
+                    self.context_menu_selected = 0;
                     self.context_menu = Some((path, pos));
                 }
             }
             PopupModel::Agenda(items, hit) => {
                 if let Some((pos, _)) = &self.agenda_menu_ctx {
                     self.agenda_menu_submenu = None;
+                    self.agenda_menu_selected = 0;
                     self.agenda_menu = Some((*pos, items, hit));
                 }
             }
@@ -999,6 +1146,7 @@ impl WorkspaceView {
         let item =
             |label: String,
              enabled: bool,
+             highlighted: bool,
              this: Entity<WorkspaceView>,
              f: fn(&mut WorkspaceView, &PathBuf, &mut Window, &mut Context<Self>)| {
                 let this2 = this.clone();
@@ -1008,6 +1156,9 @@ impl WorkspaceView {
                     .py(px(space(1.5)))
                     .text_size(px(13.0))
                     .text_color(if enabled { t.ink } else { t.faint });
+                if highlighted {
+                    d = d.bg(t.chip_bg);
+                }
                 if enabled {
                     d = d.cursor_pointer().hover(|s| s.bg(t.chip_bg)).on_mouse_down(
                         MouseButton::Left,
@@ -1025,10 +1176,22 @@ impl WorkspaceView {
         // Cut / Copy / Paste as three full rows. With Shift held,
         // Copy becomes Duplicate. Paste is inert without a clipboard
         // entry; its destination is `paste_dest`.
-        let clip_row = |paste_dest: PathBuf, this: Entity<WorkspaceView>| {
+        let clip_row = |paste_dest: PathBuf,
+                        this: Entity<WorkspaceView>,
+                        sel_start: usize,
+                        selected_ix: usize| {
+            let mut ix = sel_start;
+            let mut next_hl = |enabled: bool| {
+                let hl = enabled && ix == selected_ix;
+                if enabled {
+                    ix += 1;
+                }
+                hl
+            };
             let seg =
                 |label: &'static str,
                  enabled: bool,
+                 highlighted: bool,
                  this: Entity<WorkspaceView>,
                  f: Box<dyn Fn(&mut WorkspaceView, &mut Context<Self>)>| {
                     let mut d = div()
@@ -1037,6 +1200,9 @@ impl WorkspaceView {
                         .rounded_sm()
                         .text_size(px(13.0))
                         .text_color(if enabled { t.ink } else { t.faint });
+                    if highlighted {
+                        d = d.bg(t.chip_bg);
+                    }
                     if enabled {
                         d = d.cursor_pointer().hover(|s| s.bg(t.chip_bg)).on_mouse_down(
                             MouseButton::Left,
@@ -1058,6 +1224,7 @@ impl WorkspaceView {
                 seg(
                     "Cut",
                     true,
+                    next_hl(true),
                     this.clone(),
                     Box::new({
                         let pc = path_c.clone();
@@ -1068,6 +1235,7 @@ impl WorkspaceView {
                     seg(
                         "Duplicate",
                         true,
+                        next_hl(true),
                         this.clone(),
                         Box::new({
                             let pc = path_c.clone();
@@ -1080,6 +1248,7 @@ impl WorkspaceView {
                     seg(
                         "Copy",
                         true,
+                        next_hl(true),
                         this.clone(),
                         Box::new({
                             let pc = path_c.clone();
@@ -1092,6 +1261,7 @@ impl WorkspaceView {
                 seg(
                     "Paste",
                     paste_enabled,
+                    next_hl(paste_enabled),
                     this,
                     Box::new({
                         move |ws: &mut WorkspaceView, cx: &mut Context<Self>| {
@@ -1101,6 +1271,19 @@ impl WorkspaceView {
                 ),
             ]
         };
+        // Keyboard-selection counter in flattened-row order.
+        let mut sel_ix = 0usize;
+        let selected_ix = self.context_menu_selected;
+        macro_rules! menu_item {
+            ($label:expr, $enabled:expr, $f:expr) => {{
+                let en: bool = $enabled;
+                let hl = en && sel_ix == selected_ix;
+                if en {
+                    sel_ix += 1;
+                }
+                item($label, en, hl, this.clone(), $f)
+            }};
+        }
         let parent_of = |p: &Path| {
             p.parent()
                 .map(|d| d.to_path_buf())
@@ -1120,144 +1303,110 @@ impl WorkspaceView {
             .p(px(space(1.0)));
         if is_dir {
             if shift {
-                menu = menu.child(item(
+                menu = menu.child(menu_item!(
                     "Open in File Manager".into(),
                     true,
-                    this.clone(),
                     |ws, p, _w, cx| {
                         if let Err(e) = ws.service.open_external(p) {
                             ws.set_status(e, cx);
                         }
-                    },
+                    }
                 ));
             } else {
-                menu = menu.child(item(
-                    "Open in Files".into(),
-                    true,
-                    this.clone(),
-                    |ws, p, _w, cx| ws.show_dir_in_files(p, cx),
-                ));
+                menu = menu.child(menu_item!("Open in Files".into(), true, |ws, p, _w, cx| ws
+                    .show_dir_in_files(p, cx)));
             }
             menu = menu
-                .child(item(
+                .child(menu_item!(
                     "New file or directory…".into(),
                     true,
-                    this.clone(),
-                    |ws, p, window, cx| ws.prompt_create_in(p.clone(), window, cx),
+                    |ws, p, window, cx| ws.prompt_create_in(p.clone(), window, cx)
                 ))
-                .child(item(
-                    "Rename…".into(),
-                    true,
-                    this.clone(),
-                    |ws, p, window, cx| ws.prompt_rename(p, window, cx),
-                ))
-                .children(clip_row(path.clone(), this.clone()))
-                .child(item(
-                    "Copy path".into(),
-                    true,
-                    this.clone(),
-                    |ws, p, _w, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                            p.display().to_string(),
-                        ));
-                        ws.set_status("Path copied", cx);
-                    },
-                ))
-                .child(item(
+                .child(menu_item!("Rename…".into(), true, |ws, p, window, cx| ws
+                    .prompt_rename(p, window, cx)));
+            menu = menu.children(clip_row(path.clone(), this.clone(), sel_ix, selected_ix));
+            sel_ix += 2 + usize::from(self.file_clipboard.is_some());
+            menu = menu
+                .child(menu_item!("Copy path".into(), true, |ws, p, _w, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.display().to_string()));
+                    ws.set_status("Path copied", cx);
+                }))
+                .child(menu_item!(
                     "Move to Trash".into(),
                     true,
-                    this.clone(),
-                    |ws, p, window, cx| ws.trash_sidebar_path(p, window, cx),
+                    |ws, p, window, cx| ws.trash_sidebar_path(p, window, cx)
                 ));
         } else {
             if shift {
-                menu = menu.child(item(
+                menu = menu.child(menu_item!(
                     "Open externally".into(),
                     true,
-                    this.clone(),
                     |ws, p, _w, cx| {
                         if let Err(e) = ws.service.open_external(p) {
                             ws.set_status(e, cx);
                         }
-                    },
+                    }
                 ));
             } else {
-                menu = menu.child(item(
-                    "Open".into(),
-                    true,
-                    this.clone(),
-                    |ws, p, window, cx| {
-                        ws.open_file_replace(p, None, cx);
-                        ws.focus_editor_view(window, cx);
-                    },
-                ));
+                menu = menu.child(menu_item!("Open".into(), true, |ws, p, window, cx| {
+                    ws.open_file_replace(p, None, cx);
+                    ws.focus_editor_view(window, cx);
+                }));
             }
             menu = menu
-                .child(item(
+                .child(menu_item!(
                     "Open in split below".into(),
                     true,
-                    this.clone(),
-                    |ws, p, _w, cx| ws.open_in_split(p, false, cx),
+                    |ws, p, _w, cx| ws.open_in_split(p, false, cx)
                 ))
-                .child(item(
+                .child(menu_item!(
                     "Open in split right".into(),
                     true,
-                    this.clone(),
-                    |ws, p, _w, cx| ws.open_in_split(p, true, cx),
+                    |ws, p, _w, cx| ws.open_in_split(p, true, cx)
                 ));
             // Buffers only (see build_files_menu_items).
             if self.files_menu_origin == FilesMenuOrigin::Buffers {
-                menu = menu.child(item(
-                    "Open in Files".into(),
-                    true,
-                    this.clone(),
-                    |ws, p, _w, cx| {
-                        let parent = p
-                            .parent()
-                            .map(|d| d.to_path_buf())
-                            .unwrap_or_else(|| p.to_path_buf());
-                        ws.show_dir_in_files(&parent, cx);
-                    },
-                ));
+                menu = menu.child(menu_item!("Open in Files".into(), true, |ws, p, _w, cx| {
+                    let parent = p
+                        .parent()
+                        .map(|d| d.to_path_buf())
+                        .unwrap_or_else(|| p.to_path_buf());
+                    ws.show_dir_in_files(&parent, cx);
+                }));
             }
             menu = menu
-                .child(item(
+                .child(menu_item!(
                     "New file or directory…".into(),
                     true,
-                    this.clone(),
                     |ws, p, window, cx| {
                         let parent = p
                             .parent()
                             .map(|d| d.to_path_buf())
                             .unwrap_or_else(|| p.to_path_buf());
                         ws.prompt_create_in(parent, window, cx);
-                    },
+                    }
                 ))
-                .child(item(
-                    "Rename…".into(),
-                    true,
-                    this.clone(),
-                    |ws, p, window, cx| ws.prompt_rename(p, window, cx),
-                ))
-                .children(clip_row(parent_of(&path), this.clone()))
-                .child(item(
-                    "Copy path".into(),
-                    true,
-                    this.clone(),
-                    |ws, p, _w, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                            p.display().to_string(),
-                        ));
-                        ws.set_status("Path copied", cx);
-                    },
-                ))
-                .child(item(
+                .child(menu_item!("Rename…".into(), true, |ws, p, window, cx| ws
+                    .prompt_rename(p, window, cx)));
+            menu = menu.children(clip_row(
+                parent_of(&path),
+                this.clone(),
+                sel_ix,
+                selected_ix,
+            ));
+            sel_ix += 2 + usize::from(self.file_clipboard.is_some());
+            menu = menu
+                .child(menu_item!("Copy path".into(), true, |ws, p, _w, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.display().to_string()));
+                    ws.set_status("Path copied", cx);
+                }))
+                .child(menu_item!(
                     "Move to Trash".into(),
                     true,
-                    this.clone(),
-                    |ws, p, window, cx| ws.trash_sidebar_path(p, window, cx),
+                    |ws, p, window, cx| ws.trash_sidebar_path(p, window, cx)
                 ));
         }
+        let _ = sel_ix;
         menu.into_any_element()
     }
 }

@@ -18,6 +18,11 @@ impl WorkspaceView {
         if self.handle_agenda_dispatcher_key(ks, window, cx) {
             return;
         }
+        // In-window fallback context menus capture the arrow keys
+        // (the native popup window handles its own keys).
+        if self.handle_context_menu_key(ks, window, cx) {
+            return;
+        }
         // Minibuffer keys first.
         if self.minibuffer.read(cx).is_open() {
             // Confirm prompts answer on a single keypress (y/n/r/s/d/c);

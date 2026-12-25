@@ -150,10 +150,430 @@ pub(super) enum FilesMenuItem {
     },
 }
 
+/// One selectable row of a context menu, flattened for keyboard
+/// navigation (arrow keys): separators and disabled rows are
+/// skipped. `Submenu(idx)` refers to the item index in the base
+/// item list whose submenu page to drill into.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum FlatMenuAction {
+    Editor(EditorMenuAction),
+    Agenda(AgendaMenuAction),
+    Files(FilesMenuAction, PathBuf),
+    Submenu(usize),
+}
+
+/// Wrap-around selection move over `len` selectable rows.
+pub(super) fn menu_move_selected(sel: usize, delta: i32, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let len = len as i32;
+    (sel as i32 + delta).rem_euclid(len) as usize
+}
+
+/// Selectable rows of an editor menu page: the drilled submenu's
+/// actions when `drilled` is set, else the base items (clipboard
+/// rows expand to their enabled segments).
+pub(super) fn flatten_editor_items(
+    items: &[EditorMenuItem],
+    drilled: Option<usize>,
+) -> Vec<FlatMenuAction> {
+    if let Some(idx) = drilled {
+        if let Some(EditorMenuItem::Submenu { items: sub, .. }) = items.get(idx) {
+            return sub
+                .iter()
+                .map(|(_, a)| FlatMenuAction::Editor(a.clone()))
+                .collect();
+        }
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            EditorMenuItem::Separator => {}
+            EditorMenuItem::Action { action, .. } => {
+                out.push(FlatMenuAction::Editor(action.clone()))
+            }
+            EditorMenuItem::Submenu { .. } => out.push(FlatMenuAction::Submenu(idx)),
+            EditorMenuItem::ClipRow { cut, copy, paste } => {
+                if *cut {
+                    out.push(FlatMenuAction::Editor(EditorMenuAction::Cut));
+                }
+                if *copy {
+                    out.push(FlatMenuAction::Editor(EditorMenuAction::Copy));
+                }
+                if *paste {
+                    out.push(FlatMenuAction::Editor(EditorMenuAction::Paste));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Selectable rows of an agenda menu page (see
+/// [`flatten_editor_items`]).
+pub(super) fn flatten_agenda_items(
+    items: &[AgendaMenuItem],
+    drilled: Option<usize>,
+) -> Vec<FlatMenuAction> {
+    if let Some(idx) = drilled {
+        if let Some(AgendaMenuItem::Submenu { items: sub, .. }) = items.get(idx) {
+            return sub
+                .iter()
+                .map(|(_, a)| FlatMenuAction::Agenda(a.clone()))
+                .collect();
+        }
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            AgendaMenuItem::Separator => {}
+            AgendaMenuItem::Action { action, .. } => {
+                out.push(FlatMenuAction::Agenda(action.clone()))
+            }
+            AgendaMenuItem::Submenu { .. } => out.push(FlatMenuAction::Submenu(idx)),
+        }
+    }
+    out
+}
+
+/// Selectable rows of a Files menu (clipboard row expands to its
+/// enabled Cut / Copy-or-Duplicate / Paste segments).
+pub(super) fn flatten_files_items(items: &[FilesMenuItem], path: &Path) -> Vec<FlatMenuAction> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            FilesMenuItem::Action {
+                action, enabled, ..
+            } => {
+                if *enabled {
+                    out.push(FlatMenuAction::Files(action.clone(), path.to_path_buf()));
+                }
+            }
+            FilesMenuItem::ClipRow {
+                paste_dest,
+                paste_enabled,
+                duplicate,
+            } => {
+                out.push(FlatMenuAction::Files(
+                    FilesMenuAction::Cut,
+                    path.to_path_buf(),
+                ));
+                out.push(FlatMenuAction::Files(
+                    if *duplicate {
+                        FilesMenuAction::Duplicate
+                    } else {
+                        FilesMenuAction::Copy
+                    },
+                    path.to_path_buf(),
+                ));
+                if *paste_enabled {
+                    out.push(FlatMenuAction::Files(
+                        FilesMenuAction::Paste(paste_dest.clone()),
+                        path.to_path_buf(),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Child index of selectable row `sel` in the rendered editor
+/// fallback menu (for scroll-to-item): the drilled page is
+/// header + rows; the base page counts every rendered child
+/// (separators and disabled clipboard segments included).
+fn editor_menu_child_ix(items: &[EditorMenuItem], drilled: Option<usize>, sel: usize) -> usize {
+    if drilled.is_some() {
+        return sel + 1;
+    }
+    let mut child = 0usize;
+    let mut flat = 0usize;
+    for item in items {
+        match item {
+            EditorMenuItem::Separator => child += 1,
+            EditorMenuItem::ClipRow { cut, copy, paste } => {
+                for enabled in [cut, copy, paste] {
+                    if *enabled {
+                        if flat == sel {
+                            return child;
+                        }
+                        flat += 1;
+                    }
+                    child += 1;
+                }
+            }
+            EditorMenuItem::Action { .. } | EditorMenuItem::Submenu { .. } => {
+                if flat == sel {
+                    return child;
+                }
+                flat += 1;
+                child += 1;
+            }
+        }
+    }
+    child
+}
+
+/// Same child-index mirror for the agenda fallback menu.
+fn agenda_menu_child_ix(items: &[AgendaMenuItem], drilled: Option<usize>, sel: usize) -> usize {
+    if drilled.is_some() {
+        return sel + 1;
+    }
+    let mut child = 0usize;
+    let mut flat = 0usize;
+    for item in items {
+        match item {
+            AgendaMenuItem::Separator => child += 1,
+            AgendaMenuItem::Action { .. } | AgendaMenuItem::Submenu { .. } => {
+                if flat == sel {
+                    return child;
+                }
+                flat += 1;
+                child += 1;
+            }
+        }
+    }
+    child
+}
+
 impl WorkspaceView {
     pub(super) fn close_agenda_menu(&mut self) {
         self.agenda_menu = None;
         self.agenda_menu_submenu = None;
+        self.agenda_menu_selected = 0;
+    }
+
+    /// Arrow-key navigation for the in-window fallback context
+    /// menus (editor / agenda / Files): Up/Down move (wrapping),
+    /// Enter/Space activates, Right drills into a submenu, Left
+    /// goes back a page, Esc closes. Returns true when the key
+    /// was consumed. The native popup window handles its own keys.
+    pub(super) fn handle_context_menu_key(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.context_popup.is_some() {
+            return false;
+        }
+        if self.editor_menu.is_some() {
+            return self.editor_menu_key(ks, window, cx);
+        }
+        if self.agenda_menu.is_some() {
+            return self.agenda_menu_key(ks, window, cx);
+        }
+        if self.context_menu.is_some() {
+            return self.files_menu_key(ks, window, cx);
+        }
+        false
+    }
+
+    fn editor_menu_key(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, items)) = self.editor_menu.clone() else {
+            return false;
+        };
+        let flat = flatten_editor_items(&items, self.editor_menu_submenu);
+        match ks.key.as_str() {
+            "escape" => {
+                self.editor_menu = None;
+                self.editor_menu_submenu = None;
+                self.editor_menu_selected = 0;
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            "up" | "down" => {
+                if !flat.is_empty() {
+                    self.editor_menu_selected = menu_move_selected(
+                        self.editor_menu_selected.min(flat.len() - 1),
+                        if ks.key == "down" { 1 } else { -1 },
+                        flat.len(),
+                    );
+                    let ix = editor_menu_child_ix(
+                        &items,
+                        self.editor_menu_submenu,
+                        self.editor_menu_selected,
+                    );
+                    self.editor_menu_scroll.scroll_to_item(ix);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            "left" => {
+                if let Some(idx) = self.editor_menu_submenu.take() {
+                    let base = flatten_editor_items(&items, None);
+                    self.editor_menu_selected = base
+                        .iter()
+                        .position(|a| *a == FlatMenuAction::Submenu(idx))
+                        .unwrap_or(0);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            "enter" | "space" | "right" => {
+                if flat.is_empty() {
+                    cx.stop_propagation();
+                    return true;
+                }
+                let sel = self.editor_menu_selected.min(flat.len() - 1);
+                self.editor_menu_selected = sel;
+                match flat[sel].clone() {
+                    FlatMenuAction::Editor(action) => {
+                        self.editor_menu_selected = 0;
+                        self.exec_editor_menu_action(action, window, cx);
+                    }
+                    FlatMenuAction::Submenu(idx) => {
+                        self.editor_menu_submenu = Some(idx);
+                        self.editor_menu_selected = 0;
+                    }
+                    _ => {}
+                }
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn agenda_menu_key(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, items, _)) = self.agenda_menu.clone() else {
+            return false;
+        };
+        let flat = flatten_agenda_items(&items, self.agenda_menu_submenu);
+        match ks.key.as_str() {
+            "escape" => {
+                self.close_agenda_menu();
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            "up" | "down" => {
+                if !flat.is_empty() {
+                    self.agenda_menu_selected = menu_move_selected(
+                        self.agenda_menu_selected.min(flat.len() - 1),
+                        if ks.key == "down" { 1 } else { -1 },
+                        flat.len(),
+                    );
+                    let ix = agenda_menu_child_ix(
+                        &items,
+                        self.agenda_menu_submenu,
+                        self.agenda_menu_selected,
+                    );
+                    self.agenda_menu_scroll.scroll_to_item(ix);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            "left" => {
+                if let Some(idx) = self.agenda_menu_submenu.take() {
+                    let base = flatten_agenda_items(&items, None);
+                    self.agenda_menu_selected = base
+                        .iter()
+                        .position(|a| *a == FlatMenuAction::Submenu(idx))
+                        .unwrap_or(0);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            "enter" | "space" | "right" => {
+                if flat.is_empty() {
+                    cx.stop_propagation();
+                    return true;
+                }
+                let sel = self.agenda_menu_selected.min(flat.len() - 1);
+                self.agenda_menu_selected = sel;
+                match flat[sel].clone() {
+                    FlatMenuAction::Agenda(action) => {
+                        self.exec_agenda_menu_action(action, window, cx);
+                    }
+                    FlatMenuAction::Submenu(idx) => {
+                        self.agenda_menu_submenu = Some(idx);
+                        self.agenda_menu_selected = 0;
+                    }
+                    _ => {}
+                }
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn files_menu_key(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((path, _)) = self.context_menu.clone() else {
+            return false;
+        };
+        let items =
+            self.build_files_menu_items(&path, self.context_menu_shift, self.files_menu_origin);
+        let flat = flatten_files_items(&items, &path);
+        match ks.key.as_str() {
+            "escape" => {
+                self.context_menu = None;
+                self.context_menu_selected = 0;
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            "up" | "down" => {
+                if !flat.is_empty() {
+                    self.context_menu_selected = menu_move_selected(
+                        self.context_menu_selected.min(flat.len() - 1),
+                        if ks.key == "down" { 1 } else { -1 },
+                        flat.len(),
+                    );
+                }
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            "enter" | "space" => {
+                if flat.is_empty() {
+                    cx.stop_propagation();
+                    return true;
+                }
+                let sel = self.context_menu_selected.min(flat.len() - 1);
+                self.context_menu_selected = 0;
+                if let FlatMenuAction::Files(action, p) = &flat[sel] {
+                    self.context_menu = None;
+                    self.exec_files_menu_action(action, p, window, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            // Files menus have no submenus; Left/Right are consumed
+            // so they cannot move the editor caret behind the menu.
+            "left" | "right" => {
+                cx.stop_propagation();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Build the agenda row menu for `hit`. Unavailable items are
@@ -777,6 +1197,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.context_popup_custom = false;
+        self.context_menu_selected = 0;
         self.files_selected = Some(path.clone());
         self.files_menu_ctx = Some((path.clone(), pos));
         self.context_menu = Some((path.clone(), pos));
@@ -1019,6 +1440,7 @@ impl WorkspaceView {
             label: String,
             action: AgendaMenuAction,
             ws: Entity<WorkspaceView>,
+            highlighted: bool,
         ) -> gpui::Div {
             div()
                 .px(px(space(3.0)))
@@ -1026,6 +1448,7 @@ impl WorkspaceView {
                 .rounded_sm()
                 .text_size(px(13.0))
                 .text_color(t.ink)
+                .bg(if highlighted { t.selection } else { t.panel_bg })
                 .cursor_pointer()
                 .hover(|s| s.bg(t.selection))
                 .on_mouse_down(
@@ -1049,7 +1472,12 @@ impl WorkspaceView {
             .border_1()
             .border_color(t.border)
             .rounded_md()
-            .p(px(space(1.0)));
+            .p(px(space(1.0)))
+            .id("agenda-menu")
+            .track_scroll(&self.agenda_menu_scroll)
+            .overflow_y_scroll();
+        // Keyboard selection counter, in flattened-row order.
+        let mut sel_ix = 0usize;
         if let Some((sub_label, sub_items)) = drilled {
             let ent = this.clone();
             menu = menu.child(
@@ -1089,7 +1517,9 @@ impl WorkspaceView {
                     .child(div().text_size(px(13.0)).text_color(t.ink).child(sub_label)),
             );
             for (slabel, sact) in sub_items {
-                menu = menu.child(act_row(t, slabel, sact, this.clone()));
+                let hl = sel_ix == self.agenda_menu_selected;
+                sel_ix += 1;
+                menu = menu.child(act_row(t, slabel, sact, this.clone(), hl));
             }
         } else {
             for (idx, item) in items.into_iter().enumerate() {
@@ -1105,9 +1535,13 @@ impl WorkspaceView {
                         );
                     }
                     AgendaMenuItem::Action { label, action } => {
-                        menu = menu.child(act_row(t, label, action, this.clone()));
+                        let hl = sel_ix == self.agenda_menu_selected;
+                        sel_ix += 1;
+                        menu = menu.child(act_row(t, label, action, this.clone(), hl));
                     }
                     AgendaMenuItem::Submenu { label, .. } => {
+                        let hl = sel_ix == self.agenda_menu_selected;
+                        sel_ix += 1;
                         let ent = this.clone();
                         menu = menu.child(
                             div()
@@ -1120,6 +1554,7 @@ impl WorkspaceView {
                                 .rounded_sm()
                                 .text_size(px(13.0))
                                 .text_color(t.ink)
+                                .bg(if hl { t.selection } else { t.panel_bg })
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.selection))
                                 .on_mouse_down(
@@ -1129,6 +1564,7 @@ impl WorkspaceView {
                                           cx: &mut App| {
                                         ent.update(cx, |ws, cx| {
                                             ws.agenda_menu_submenu = Some(idx);
+                                            ws.agenda_menu_selected = 0;
                                             cx.notify();
                                         });
                                         cx.stop_propagation();
@@ -1188,6 +1624,7 @@ impl WorkspaceView {
             label: String,
             action: EditorMenuAction,
             ws: Entity<WorkspaceView>,
+            highlighted: bool,
         ) -> gpui::Div {
             div()
                 .px(px(space(3.0)))
@@ -1195,6 +1632,7 @@ impl WorkspaceView {
                 .rounded_sm()
                 .text_size(px(13.0))
                 .text_color(t.ink)
+                .bg(if highlighted { t.selection } else { t.panel_bg })
                 .cursor_pointer()
                 .hover(|s| s.bg(t.selection))
                 .on_mouse_down(
@@ -1228,6 +1666,8 @@ impl WorkspaceView {
                     this_p.update(cx, |ws, cx| ws.poke_sb(SbKind::EditorMenu, cx));
                 }
             });
+        // Keyboard selection counter, in flattened-row order.
+        let mut sel_ix = 0usize;
         if let Some((sub_label, sub_items)) = drilled {
             let ent = this.clone();
             menu = menu.child(
@@ -1267,7 +1707,9 @@ impl WorkspaceView {
                     .child(div().text_size(px(13.0)).text_color(t.ink).child(sub_label)),
             );
             for (slabel, sact) in sub_items {
-                menu = menu.child(action_row(t, slabel, sact, this.clone()));
+                let hl = sel_ix == self.editor_menu_selected;
+                sel_ix += 1;
+                menu = menu.child(action_row(t, slabel, sact, this.clone(), hl));
             }
             let wrap = div()
                 .absolute()
@@ -1293,6 +1735,7 @@ impl WorkspaceView {
                 EditorMenuItem::ClipRow { cut, copy, paste } => {
                     let seg = |label: &'static str,
                                enabled: bool,
+                               highlighted: bool,
                                action: EditorMenuAction,
                                ws: Entity<WorkspaceView>| {
                         let mut d = div()
@@ -1300,6 +1743,7 @@ impl WorkspaceView {
                             .py(px(space(1.0)))
                             .rounded_sm()
                             .text_size(px(13.0))
+                            .bg(if highlighted { t.selection } else { t.panel_bg })
                             .text_color(if enabled { t.ink } else { t.faint });
                         if enabled {
                             d = d.cursor_pointer().hover(|s| s.bg(t.chip_bg)).on_mouse_down(
@@ -1315,15 +1759,46 @@ impl WorkspaceView {
                         }
                         d.child(label)
                     };
+                    macro_rules! seg_hl {
+                        ($enabled:expr) => {{
+                            let hl = $enabled && sel_ix == self.editor_menu_selected;
+                            if $enabled {
+                                sel_ix += 1;
+                            }
+                            hl
+                        }};
+                    }
                     menu = menu
-                        .child(seg("Cut", cut, EditorMenuAction::Cut, this.clone()))
-                        .child(seg("Copy", copy, EditorMenuAction::Copy, this.clone()))
-                        .child(seg("Paste", paste, EditorMenuAction::Paste, this.clone()));
+                        .child(seg(
+                            "Cut",
+                            cut,
+                            seg_hl!(cut),
+                            EditorMenuAction::Cut,
+                            this.clone(),
+                        ))
+                        .child(seg(
+                            "Copy",
+                            copy,
+                            seg_hl!(copy),
+                            EditorMenuAction::Copy,
+                            this.clone(),
+                        ))
+                        .child(seg(
+                            "Paste",
+                            paste,
+                            seg_hl!(paste),
+                            EditorMenuAction::Paste,
+                            this.clone(),
+                        ));
                 }
                 EditorMenuItem::Action { label, action } => {
-                    menu = menu.child(action_row(t, label, action, this.clone()));
+                    let hl = sel_ix == self.editor_menu_selected;
+                    sel_ix += 1;
+                    menu = menu.child(action_row(t, label, action, this.clone(), hl));
                 }
                 EditorMenuItem::Submenu { label, items: _sub } => {
+                    let hl = sel_ix == self.editor_menu_selected;
+                    sel_ix += 1;
                     let ent = this.clone();
                     menu = menu.child(
                         div()
@@ -1336,6 +1811,7 @@ impl WorkspaceView {
                             .rounded_sm()
                             .text_size(px(13.0))
                             .text_color(t.ink)
+                            .bg(if hl { t.selection } else { t.panel_bg })
                             .cursor_pointer()
                             .hover(|s| s.bg(t.selection))
                             .on_mouse_down(
@@ -1343,6 +1819,7 @@ impl WorkspaceView {
                                 move |_ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
                                     ent.update(cx, |ws, cx| {
                                         ws.editor_menu_submenu = Some(idx);
+                                        ws.editor_menu_selected = 0;
                                         cx.notify();
                                     });
                                     cx.stop_propagation();
@@ -1361,5 +1838,83 @@ impl WorkspaceView {
             .child(menu);
         self.wrap_scroll(SbKind::EditorMenu, wrap, cx)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod menu_flatten_tests {
+    use super::*;
+
+    #[test]
+    fn flatten_skips_separators_and_disabled() {
+        let items = vec![
+            EditorMenuItem::ClipRow {
+                cut: true,
+                copy: false,
+                paste: true,
+            },
+            EditorMenuItem::Separator,
+            EditorMenuItem::Action {
+                label: "Heading".into(),
+                action: EditorMenuAction::InsertHeading,
+            },
+            EditorMenuItem::Submenu {
+                label: "Insert".into(),
+                items: vec![("Comment".into(), EditorMenuAction::InsertComment)],
+            },
+        ];
+        assert_eq!(
+            flatten_editor_items(&items, None),
+            vec![
+                FlatMenuAction::Editor(EditorMenuAction::Cut),
+                FlatMenuAction::Editor(EditorMenuAction::Paste),
+                FlatMenuAction::Editor(EditorMenuAction::InsertHeading),
+                FlatMenuAction::Submenu(3),
+            ]
+        );
+        // Drilled page: only the submenu's actions.
+        assert_eq!(
+            flatten_editor_items(&items, Some(3)),
+            vec![FlatMenuAction::Editor(EditorMenuAction::InsertComment)]
+        );
+        assert!(flatten_editor_items(&items, Some(0)).is_empty());
+    }
+
+    #[test]
+    fn flatten_files_clip_row() {
+        let path = PathBuf::from("/d/a.org");
+        let items = vec![
+            FilesMenuItem::Action {
+                label: "Open".into(),
+                action: FilesMenuAction::Open,
+                enabled: true,
+            },
+            FilesMenuItem::Action {
+                label: "Off".into(),
+                action: FilesMenuAction::Trash,
+                enabled: false,
+            },
+            FilesMenuItem::ClipRow {
+                paste_dest: PathBuf::from("/d"),
+                paste_enabled: false,
+                duplicate: true,
+            },
+        ];
+        assert_eq!(
+            flatten_files_items(&items, &path),
+            vec![
+                FlatMenuAction::Files(FilesMenuAction::Open, path.clone()),
+                FlatMenuAction::Files(FilesMenuAction::Cut, path.clone()),
+                FlatMenuAction::Files(FilesMenuAction::Duplicate, path),
+            ]
+        );
+    }
+
+    #[test]
+    fn move_wraps_around() {
+        assert_eq!(menu_move_selected(0, -1, 3), 2);
+        assert_eq!(menu_move_selected(2, 1, 3), 0);
+        assert_eq!(menu_move_selected(1, 1, 3), 2);
+        assert_eq!(menu_move_selected(5, 1, 0), 0);
     }
 }
