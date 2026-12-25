@@ -171,7 +171,35 @@ impl EditorView {
         let top = cache.y_tops.get(target_entry).copied().unwrap_or(0.0);
         let mut entered_nav: Option<TableNav> = None;
         let new_offset = match cache.entries.get(target_entry) {
-            Some(LayoutEntry::Text(t)) => t.src_for_position(x, (target_y - top).max(0.0)),
+            Some(LayoutEntry::Text(t)) => {
+                let mut off = t.src_for_position(x, (target_y - top).max(0.0));
+                if off == caret {
+                    // Safety net: the inverse mapping landed back
+                    // on the caret (float row boundary, or a
+                    // display plateau over hidden markers/chips).
+                    // Walk grapheme by grapheme until the visual
+                    // row actually changes, so Down/C-n always
+                    // makes progress inside the buffer.
+                    let cur_row = t.position_for_src(caret).0;
+                    let mut o = caret;
+                    loop {
+                        let next = if dir > 0 {
+                            next_grapheme_boundary(&self.buffer.text, o)
+                        } else {
+                            prev_grapheme_boundary(&self.buffer.text, o)
+                        };
+                        if next == o || next < t.src_start || next > t.src_end {
+                            break;
+                        }
+                        o = next;
+                        if t.position_for_src(o).0 != cur_row {
+                            off = o;
+                            break;
+                        }
+                    }
+                }
+                off
+            }
             Some(LayoutEntry::Table(tv)) => {
                 // Land in the cell nearest the goal point (entering the
                 // widget from the line above/below), preserving the

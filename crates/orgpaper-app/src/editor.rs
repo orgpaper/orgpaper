@@ -799,6 +799,27 @@ mod tests {
     }
 
     #[test]
+    fn row_for_y_local_survives_float_boundary() {
+        // Regression: Down/C-n stuck at certain lines of wrapped
+        // paragraphs. move_vertical adds one line_height and
+        // converts back with `/lh`; for fractional lh that is
+        // often `i+1 - epsilon`, and a bare floor stayed behind.
+        for lh in [20.3f32, 21.264, 22.425, 20.71] {
+            for i in 0..40usize {
+                // Exactly on the boundary (modulo f32 error).
+                let y = (i as f32 + 1.0) * lh - 1e-4;
+                assert_eq!(row_for_y_local(y, lh, 100), i + 1, "lh={lh} i={i}");
+                // Genuinely in the previous row (5% above it).
+                let y = (i as f32 + 1.0) * lh - lh * 0.05;
+                assert_eq!(row_for_y_local(y, lh, 100), i, "lh={lh} i={i}");
+            }
+        }
+        assert_eq!(row_for_y_local(-5.0, 20.3, 10), 0);
+        assert_eq!(row_for_y_local(1_000.0, 20.3, 4), 3);
+        assert_eq!(row_for_y_local(10.0, 20.3, 0), 0);
+    }
+
+    #[test]
     fn wrap_ranges_exclude_trailing_space_gap() {
         // Regression: a typed trailing space in a narrow cell
         // falls in no wrap range ("word " at cap 4 -> [(0,4)]);

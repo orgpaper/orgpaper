@@ -220,10 +220,7 @@ pub(super)     fn src_for_position(&self, x: f32, y_local: f32) -> usize {
                 let on_first_row = if self.rows.is_empty() {
                     true
                 } else {
-                    let row_idx = ((y_local / self.line_height).floor() as i64)
-                        .clamp(0, self.rows.len() as i64 - 1)
-                        as usize;
-                    row_idx == 0
+                    row_for_y_local(y_local, self.line_height, self.rows.len()) == 0
                 };
                 if on_first_row {
                     let text_x = self
@@ -249,14 +246,28 @@ pub(super)     fn disp_for_position(&self, x: f32, y_local: f32) -> usize {
         if self.rows.is_empty() {
             return 0;
         }
-        let row_idx = ((y_local / self.line_height).floor() as i64)
-            .clamp(0, self.rows.len() as i64 - 1) as usize;
+        let row_idx = row_for_y_local(y_local, self.line_height, self.rows.len());
         let row = &self.rows[row_idx];
         let local = row
             .line
             .closest_index_for_x(px((x - row.x_offset).max(0.0)));
         row.disp_start + local.min(row.disp_end - row.disp_start)
     }
+}
+
+/// Visual row containing `y_local` (line-local coordinates).
+/// The epsilon matters: vertical motion computes the target as
+/// `current_y + line_height` and converts back by dividing,
+/// which for fractional line heights lands a hair below the next
+/// integer (`15 * lh / lh == 14.999999` in f32) — a bare floor
+/// then resolves to the *same* row and Down/C-n sticks forever
+/// at that line. 1e-3 of a row (~0.02px) is far above the float
+/// error and far below any real click offset.
+pub(super) fn row_for_y_local(y_local: f32, line_height: f32, n_rows: usize) -> usize {
+    if n_rows == 0 || line_height <= 0.0 {
+        return 0;
+    }
+    ((y_local / line_height + 0.001).floor() as i64).clamp(0, n_rows as i64 - 1) as usize
 }
 
 /// A shaped line template plus its last instantiation at concrete
