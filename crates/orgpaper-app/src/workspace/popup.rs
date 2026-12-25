@@ -103,8 +103,9 @@ pub(super) struct ContextPopupView {
     theme: Theme,
     open_submenu: Option<usize>,
     /// Keyboard selection (arrow keys): index into the flattened
-    /// selectable rows of the current page.
-    selected: usize,
+    /// selectable rows of the current page, or `None` before the
+    /// first arrow key (no row is active when the menu opens).
+    selected: Option<usize>,
     /// Window height to apply on the next mouse-up after a
     /// drill-in/out page swap. Resizing on mouse-down dismissed
     /// the grabbed popup (page flashed, whole menu vanished);
@@ -130,7 +131,7 @@ impl ContextPopupView {
             model,
             theme,
             open_submenu: None,
-            selected: 0,
+            selected: None,
             pending_height: None,
             scroll: ScrollHandle::new(),
             sb_vis: ScrollbarVis::default(),
@@ -176,7 +177,7 @@ impl ContextPopupView {
     pub(super) fn set_model(&mut self, model: PopupModel, cx: &mut Context<Self>) {
         self.model = model;
         self.open_submenu = None;
-        self.selected = 0;
+        self.selected = None;
         self.pending_height = None;
         cx.notify();
     }
@@ -202,35 +203,33 @@ impl ContextPopupView {
         match ks.key.as_str() {
             "escape" => PopupKeyOutcome::Close,
             "up" | "down" => {
-                if !flat.is_empty() {
-                    self.selected = menu_move_selected(
-                        self.selected.min(flat.len() - 1),
-                        if ks.key == "down" { 1 } else { -1 },
-                        flat.len(),
-                    );
-                }
+                self.selected = menu_move_from(
+                    self.selected,
+                    if ks.key == "down" { 1 } else { -1 },
+                    flat.len(),
+                );
                 PopupKeyOutcome::Handled
             }
             "left" => {
-                if let Some(idx) = self.open_submenu.take() {
-                    let base = self.flat_rows();
-                    self.selected = base
-                        .iter()
-                        .position(|a| *a == FlatMenuAction::Submenu(idx))
-                        .unwrap_or(0);
+                if self.open_submenu.take().is_some() {
+                    self.selected = None;
                 }
                 PopupKeyOutcome::Handled
             }
             "enter" | "space" | "right" => {
+                let Some(sel0) = self.selected else {
+                    // Nothing active yet (no arrow pressed).
+                    return PopupKeyOutcome::Handled;
+                };
                 if flat.is_empty() {
                     return PopupKeyOutcome::Handled;
                 }
-                let sel = self.selected.min(flat.len() - 1);
-                self.selected = sel;
+                let sel = sel0.min(flat.len() - 1);
+                self.selected = Some(sel);
                 match &flat[sel] {
                     FlatMenuAction::Submenu(idx) => {
                         self.open_submenu = Some(*idx);
-                        self.selected = 0;
+                        self.selected = None;
                         PopupKeyOutcome::Handled
                     }
                     action => PopupKeyOutcome::Exec(action.clone()),
@@ -419,7 +418,7 @@ impl Render for ContextPopupView {
         macro_rules! popup_row {
             ($label:expr, $enabled:expr, $exec:expr) => {{
                 let en: bool = $enabled;
-                let hl = en && sel_ix == selected_ix;
+                let hl = en && Some(sel_ix) == selected_ix;
                 if en {
                     sel_ix += 1;
                 }
@@ -477,7 +476,7 @@ impl Render for ContextPopupView {
                                             let ent2 = ent.clone();
                                             ent2.update(cx, |v, cx| {
                                                 v.open_submenu = None;
-                                                v.selected = 0;
+                                                v.selected = None;
                                                 v.pending_height =
                                                     Some(popup_base_height(&v.model));
                                                 cx.notify();
@@ -538,7 +537,7 @@ impl Render for ContextPopupView {
                                     };
                                 macro_rules! seg_hl {
                                     ($enabled:expr) => {{
-                                        let hl = $enabled && sel_ix == selected_ix;
+                                        let hl = $enabled && Some(sel_ix) == selected_ix;
                                         if $enabled {
                                             sel_ix += 1;
                                         }
@@ -571,7 +570,7 @@ impl Render for ContextPopupView {
                             } => {
                                 // Click drills in: the submenu replaces the
                                 // menu content (see the drilled branch above).
-                                let hl = sel_ix == selected_ix;
+                                let hl = Some(sel_ix) == selected_ix;
                                 sel_ix += 1;
                                 let ent = this.clone();
                                 let n = sub_items.len();
@@ -602,7 +601,7 @@ impl Render for ContextPopupView {
                                             let ent2 = ent.clone();
                                             ent2.update(cx, |v, cx| {
                                                 v.open_submenu = Some(idx);
-                                                v.selected = 0;
+                                                v.selected = None;
                                                 v.pending_height =
                                                     Some(popup_submenu_height(n));
                                                 cx.notify();
@@ -663,7 +662,7 @@ impl Render for ContextPopupView {
                                             let ent2 = ent.clone();
                                             ent2.update(cx, |v, cx| {
                                                 v.open_submenu = None;
-                                                v.selected = 0;
+                                                v.selected = None;
                                                 let model = v.model.clone();
                                                 v.pending_height =
                                                     Some(popup_base_height(&model));
@@ -708,7 +707,7 @@ impl Render for ContextPopupView {
                                 ));
                             }
                             AgendaMenuItem::Submenu { label, items: sub } => {
-                                let hl = sel_ix == selected_ix;
+                                let hl = Some(sel_ix) == selected_ix;
                                 sel_ix += 1;
                                 let n = sub.len() as f32 * 33.0 + 36.0;
                                 let ent3 = this.clone();
@@ -731,7 +730,7 @@ impl Render for ContextPopupView {
                                               cx: &mut App| {
                                             ent3.update(cx, |v, cx| {
                                                 v.open_submenu = Some(idx);
-                                                v.selected = 0;
+                                                v.selected = None;
                                                 v.pending_height = Some(n + 10.0);
                                                 cx.notify();
                                             });
@@ -871,20 +870,20 @@ impl WorkspaceView {
             PopupModel::Editor(items) => {
                 if let Some((pos, _)) = self.editor_menu_ctx {
                     self.editor_menu_submenu = None;
-                    self.editor_menu_selected = 0;
+                    self.editor_menu_selected = None;
                     self.editor_menu = Some((pos, items));
                 }
             }
             PopupModel::Files(_, path) => {
                 if let Some((_, pos)) = self.files_menu_ctx.clone() {
-                    self.context_menu_selected = 0;
+                    self.context_menu_selected = None;
                     self.context_menu = Some((path, pos));
                 }
             }
             PopupModel::Agenda(items, hit) => {
                 if let Some((pos, _)) = &self.agenda_menu_ctx {
                     self.agenda_menu_submenu = None;
-                    self.agenda_menu_selected = 0;
+                    self.agenda_menu_selected = None;
                     self.agenda_menu = Some((*pos, items, hit));
                 }
             }
@@ -1179,10 +1178,10 @@ impl WorkspaceView {
         let clip_row = |paste_dest: PathBuf,
                         this: Entity<WorkspaceView>,
                         sel_start: usize,
-                        selected_ix: usize| {
+                        selected_ix: Option<usize>| {
             let mut ix = sel_start;
             let mut next_hl = |enabled: bool| {
-                let hl = enabled && ix == selected_ix;
+                let hl = enabled && Some(ix) == selected_ix;
                 if enabled {
                     ix += 1;
                 }
@@ -1277,7 +1276,7 @@ impl WorkspaceView {
         macro_rules! menu_item {
             ($label:expr, $enabled:expr, $f:expr) => {{
                 let en: bool = $enabled;
-                let hl = en && sel_ix == selected_ix;
+                let hl = en && Some(sel_ix) == selected_ix;
                 if en {
                     sel_ix += 1;
                 }

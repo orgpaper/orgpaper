@@ -171,6 +171,25 @@ pub(super) fn menu_move_selected(sel: usize, delta: i32, len: usize) -> usize {
     (sel as i32 + delta).rem_euclid(len) as usize
 }
 
+/// Selection move from a possibly-unselected state: menus open
+/// with nothing active — the first Down selects the first row,
+/// the first Up the last row. Once selected, moves wrap around.
+pub(super) fn menu_move_from(sel: Option<usize>, delta: i32, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match sel {
+        Some(s) => menu_move_selected(s.min(len - 1), delta, len),
+        None => {
+            if delta > 0 {
+                0
+            } else {
+                len - 1
+            }
+        }
+    })
+}
+
 /// Selectable rows of an editor menu page: the drilled submenu's
 /// actions when `drilled` is set, else the base items (clipboard
 /// rows expand to their enabled segments).
@@ -343,7 +362,7 @@ impl WorkspaceView {
     pub(super) fn close_agenda_menu(&mut self) {
         self.agenda_menu = None;
         self.agenda_menu_submenu = None;
-        self.agenda_menu_selected = 0;
+        self.agenda_menu_selected = None;
     }
 
     /// Arrow-key navigation for the in-window fallback context
@@ -386,23 +405,19 @@ impl WorkspaceView {
             "escape" => {
                 self.editor_menu = None;
                 self.editor_menu_submenu = None;
-                self.editor_menu_selected = 0;
+                self.editor_menu_selected = None;
                 cx.stop_propagation();
                 cx.notify();
                 true
             }
             "up" | "down" => {
-                if !flat.is_empty() {
-                    self.editor_menu_selected = menu_move_selected(
-                        self.editor_menu_selected.min(flat.len() - 1),
-                        if ks.key == "down" { 1 } else { -1 },
-                        flat.len(),
-                    );
-                    let ix = editor_menu_child_ix(
-                        &items,
-                        self.editor_menu_submenu,
-                        self.editor_menu_selected,
-                    );
+                self.editor_menu_selected = menu_move_from(
+                    self.editor_menu_selected,
+                    if ks.key == "down" { 1 } else { -1 },
+                    flat.len(),
+                );
+                if let Some(sel) = self.editor_menu_selected {
+                    let ix = editor_menu_child_ix(&items, self.editor_menu_submenu, sel);
                     self.editor_menu_scroll.scroll_to_item(ix);
                 }
                 cx.stop_propagation();
@@ -410,32 +425,34 @@ impl WorkspaceView {
                 true
             }
             "left" => {
-                if let Some(idx) = self.editor_menu_submenu.take() {
-                    let base = flatten_editor_items(&items, None);
-                    self.editor_menu_selected = base
-                        .iter()
-                        .position(|a| *a == FlatMenuAction::Submenu(idx))
-                        .unwrap_or(0);
+                if self.editor_menu_submenu.take().is_some() {
+                    self.editor_menu_selected = None;
                 }
                 cx.stop_propagation();
                 cx.notify();
                 true
             }
             "enter" | "space" | "right" => {
+                let Some(sel0) = self.editor_menu_selected else {
+                    // Nothing active yet (no arrow pressed): Enter
+                    // does not pick a row for the user.
+                    cx.stop_propagation();
+                    return true;
+                };
                 if flat.is_empty() {
                     cx.stop_propagation();
                     return true;
                 }
-                let sel = self.editor_menu_selected.min(flat.len() - 1);
-                self.editor_menu_selected = sel;
+                let sel = sel0.min(flat.len() - 1);
+                self.editor_menu_selected = Some(sel);
                 match flat[sel].clone() {
                     FlatMenuAction::Editor(action) => {
-                        self.editor_menu_selected = 0;
+                        self.editor_menu_selected = None;
                         self.exec_editor_menu_action(action, window, cx);
                     }
                     FlatMenuAction::Submenu(idx) => {
                         self.editor_menu_submenu = Some(idx);
-                        self.editor_menu_selected = 0;
+                        self.editor_menu_selected = None;
                     }
                     _ => {}
                 }
@@ -465,17 +482,13 @@ impl WorkspaceView {
                 true
             }
             "up" | "down" => {
-                if !flat.is_empty() {
-                    self.agenda_menu_selected = menu_move_selected(
-                        self.agenda_menu_selected.min(flat.len() - 1),
-                        if ks.key == "down" { 1 } else { -1 },
-                        flat.len(),
-                    );
-                    let ix = agenda_menu_child_ix(
-                        &items,
-                        self.agenda_menu_submenu,
-                        self.agenda_menu_selected,
-                    );
+                self.agenda_menu_selected = menu_move_from(
+                    self.agenda_menu_selected,
+                    if ks.key == "down" { 1 } else { -1 },
+                    flat.len(),
+                );
+                if let Some(sel) = self.agenda_menu_selected {
+                    let ix = agenda_menu_child_ix(&items, self.agenda_menu_submenu, sel);
                     self.agenda_menu_scroll.scroll_to_item(ix);
                 }
                 cx.stop_propagation();
@@ -483,31 +496,31 @@ impl WorkspaceView {
                 true
             }
             "left" => {
-                if let Some(idx) = self.agenda_menu_submenu.take() {
-                    let base = flatten_agenda_items(&items, None);
-                    self.agenda_menu_selected = base
-                        .iter()
-                        .position(|a| *a == FlatMenuAction::Submenu(idx))
-                        .unwrap_or(0);
+                if self.agenda_menu_submenu.take().is_some() {
+                    self.agenda_menu_selected = None;
                 }
                 cx.stop_propagation();
                 cx.notify();
                 true
             }
             "enter" | "space" | "right" => {
+                let Some(sel0) = self.agenda_menu_selected else {
+                    cx.stop_propagation();
+                    return true;
+                };
                 if flat.is_empty() {
                     cx.stop_propagation();
                     return true;
                 }
-                let sel = self.agenda_menu_selected.min(flat.len() - 1);
-                self.agenda_menu_selected = sel;
+                let sel = sel0.min(flat.len() - 1);
+                self.agenda_menu_selected = Some(sel);
                 match flat[sel].clone() {
                     FlatMenuAction::Agenda(action) => {
                         self.exec_agenda_menu_action(action, window, cx);
                     }
                     FlatMenuAction::Submenu(idx) => {
                         self.agenda_menu_submenu = Some(idx);
-                        self.agenda_menu_selected = 0;
+                        self.agenda_menu_selected = None;
                     }
                     _ => {}
                 }
@@ -534,30 +547,32 @@ impl WorkspaceView {
         match ks.key.as_str() {
             "escape" => {
                 self.context_menu = None;
-                self.context_menu_selected = 0;
+                self.context_menu_selected = None;
                 cx.stop_propagation();
                 cx.notify();
                 true
             }
             "up" | "down" => {
-                if !flat.is_empty() {
-                    self.context_menu_selected = menu_move_selected(
-                        self.context_menu_selected.min(flat.len() - 1),
-                        if ks.key == "down" { 1 } else { -1 },
-                        flat.len(),
-                    );
-                }
+                self.context_menu_selected = menu_move_from(
+                    self.context_menu_selected,
+                    if ks.key == "down" { 1 } else { -1 },
+                    flat.len(),
+                );
                 cx.stop_propagation();
                 cx.notify();
                 true
             }
             "enter" | "space" => {
+                let Some(sel0) = self.context_menu_selected else {
+                    cx.stop_propagation();
+                    return true;
+                };
                 if flat.is_empty() {
                     cx.stop_propagation();
                     return true;
                 }
-                let sel = self.context_menu_selected.min(flat.len() - 1);
-                self.context_menu_selected = 0;
+                let sel = sel0.min(flat.len() - 1);
+                self.context_menu_selected = None;
                 if let FlatMenuAction::Files(action, p) = &flat[sel] {
                     self.context_menu = None;
                     self.exec_files_menu_action(action, p, window, cx);
@@ -1197,7 +1212,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.context_popup_custom = false;
-        self.context_menu_selected = 0;
+        self.context_menu_selected = None;
         self.files_selected = Some(path.clone());
         self.files_menu_ctx = Some((path.clone(), pos));
         self.context_menu = Some((path.clone(), pos));
@@ -1507,6 +1522,7 @@ impl WorkspaceView {
                                 move |_ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
                                     ent.update(cx, |ws, cx| {
                                         ws.agenda_menu_submenu = None;
+                                        ws.agenda_menu_selected = None;
                                         cx.notify();
                                     });
                                     cx.stop_propagation();
@@ -1517,7 +1533,7 @@ impl WorkspaceView {
                     .child(div().text_size(px(13.0)).text_color(t.ink).child(sub_label)),
             );
             for (slabel, sact) in sub_items {
-                let hl = sel_ix == self.agenda_menu_selected;
+                let hl = Some(sel_ix) == self.agenda_menu_selected;
                 sel_ix += 1;
                 menu = menu.child(act_row(t, slabel, sact, this.clone(), hl));
             }
@@ -1535,12 +1551,12 @@ impl WorkspaceView {
                         );
                     }
                     AgendaMenuItem::Action { label, action } => {
-                        let hl = sel_ix == self.agenda_menu_selected;
+                        let hl = Some(sel_ix) == self.agenda_menu_selected;
                         sel_ix += 1;
                         menu = menu.child(act_row(t, label, action, this.clone(), hl));
                     }
                     AgendaMenuItem::Submenu { label, .. } => {
-                        let hl = sel_ix == self.agenda_menu_selected;
+                        let hl = Some(sel_ix) == self.agenda_menu_selected;
                         sel_ix += 1;
                         let ent = this.clone();
                         menu = menu.child(
@@ -1564,7 +1580,7 @@ impl WorkspaceView {
                                           cx: &mut App| {
                                         ent.update(cx, |ws, cx| {
                                             ws.agenda_menu_submenu = Some(idx);
-                                            ws.agenda_menu_selected = 0;
+                                            ws.agenda_menu_selected = None;
                                             cx.notify();
                                         });
                                         cx.stop_propagation();
@@ -1697,6 +1713,7 @@ impl WorkspaceView {
                                 move |_ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
                                     ent.update(cx, |ws, cx| {
                                         ws.editor_menu_submenu = None;
+                                        ws.editor_menu_selected = None;
                                         cx.notify();
                                     });
                                     cx.stop_propagation();
@@ -1707,7 +1724,7 @@ impl WorkspaceView {
                     .child(div().text_size(px(13.0)).text_color(t.ink).child(sub_label)),
             );
             for (slabel, sact) in sub_items {
-                let hl = sel_ix == self.editor_menu_selected;
+                let hl = Some(sel_ix) == self.editor_menu_selected;
                 sel_ix += 1;
                 menu = menu.child(action_row(t, slabel, sact, this.clone(), hl));
             }
@@ -1761,7 +1778,7 @@ impl WorkspaceView {
                     };
                     macro_rules! seg_hl {
                         ($enabled:expr) => {{
-                            let hl = $enabled && sel_ix == self.editor_menu_selected;
+                            let hl = $enabled && Some(sel_ix) == self.editor_menu_selected;
                             if $enabled {
                                 sel_ix += 1;
                             }
@@ -1792,12 +1809,12 @@ impl WorkspaceView {
                         ));
                 }
                 EditorMenuItem::Action { label, action } => {
-                    let hl = sel_ix == self.editor_menu_selected;
+                    let hl = Some(sel_ix) == self.editor_menu_selected;
                     sel_ix += 1;
                     menu = menu.child(action_row(t, label, action, this.clone(), hl));
                 }
                 EditorMenuItem::Submenu { label, items: _sub } => {
-                    let hl = sel_ix == self.editor_menu_selected;
+                    let hl = Some(sel_ix) == self.editor_menu_selected;
                     sel_ix += 1;
                     let ent = this.clone();
                     menu = menu.child(
@@ -1819,7 +1836,7 @@ impl WorkspaceView {
                                 move |_ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
                                     ent.update(cx, |ws, cx| {
                                         ws.editor_menu_submenu = Some(idx);
-                                        ws.editor_menu_selected = 0;
+                                        ws.editor_menu_selected = None;
                                         cx.notify();
                                     });
                                     cx.stop_propagation();
@@ -1916,5 +1933,16 @@ mod menu_flatten_tests {
         assert_eq!(menu_move_selected(2, 1, 3), 0);
         assert_eq!(menu_move_selected(1, 1, 3), 2);
         assert_eq!(menu_move_selected(5, 1, 0), 0);
+    }
+
+    #[test]
+    fn move_from_none_selects_first_or_last() {
+        // Menus open with no active row: first Down -> first,
+        // first Up -> last; empty menus stay unselected.
+        assert_eq!(menu_move_from(None, 1, 3), Some(0));
+        assert_eq!(menu_move_from(None, -1, 3), Some(2));
+        assert_eq!(menu_move_from(None, 1, 0), None);
+        assert_eq!(menu_move_from(Some(0), -1, 3), Some(2));
+        assert_eq!(menu_move_from(Some(9), 1, 3), Some(0));
     }
 }

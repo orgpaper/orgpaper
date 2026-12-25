@@ -232,10 +232,12 @@ pub struct WorkspaceView {
     agenda_menu: Option<(Point<Pixels>, Vec<AgendaMenuItem>, AgendaHit)>,
     agenda_menu_submenu: Option<usize>,
     /// Keyboard selection (arrow keys) in the fallback menus:
-    /// index into the flattened selectable rows of the current page.
-    agenda_menu_selected: usize,
-    editor_menu_selected: usize,
-    context_menu_selected: usize,
+    /// index into the flattened selectable rows of the current
+    /// page, or `None` before the first arrow key (no row is
+    /// active when the menu opens).
+    agenda_menu_selected: Option<usize>,
+    editor_menu_selected: Option<usize>,
+    context_menu_selected: Option<usize>,
     today_count: usize,
     overdue_count: usize,
     /// Running clocks across the indexed files (indexed CLOCK
@@ -475,9 +477,9 @@ impl WorkspaceView {
             prefix_arg: None,
             agenda_menu: None,
             agenda_menu_submenu: None,
-            agenda_menu_selected: 0,
-            editor_menu_selected: 0,
-            context_menu_selected: 0,
+            agenda_menu_selected: None,
+            editor_menu_selected: None,
+            context_menu_selected: None,
             today_count: 0,
             overdue_count: 0,
             running_clocks: Vec::new(),
