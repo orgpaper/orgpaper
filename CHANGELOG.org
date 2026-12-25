@@ -9,7 +9,13 @@ All notable changes to this project are documented in this file. The format foll
 
 The file is written in Org syntax, like the rest of the project documentation (=README.org=, =DEFERRED.org=). Each release is a second-level heading of the form =** [[compare:v<x.y.z>...v<x.y.z>][<x.y.z>]] -- date=, with the version wrapped in a =compare:= link, and =Added=, =Changed= and =Fixed= subsections. Newest releases come first; unreleased changes sit under the =Unreleased= heading.
 
-** [[compare:v0.9.1...HEAD][Unreleased]]
+** [[compare:v0.9.2...HEAD][Unreleased]]
+
+** [[compare:v0.9.1...v0.9.2][0.9.2]] -- 2026-12-25
+
+*** Changed
+
+- Internal restructuring only: no user-visible changes. The workspace shell, the editor view (previously a single file of ~11,000 lines), decorations, minibuffer, keymap and the backend service were split into domain submodules behind unchanged public APIs.
 
 ** [[compare:v0.9.0...v0.9.1][0.9.1]] -- 2026-12-25
 
