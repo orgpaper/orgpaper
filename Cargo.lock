@@ -3707,7 +3707,7 @@ dependencies = [
 
 [[package]]
 name = "orgpaper-app"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "dirs 7.0.0",
  "gpui",
@@ -3726,6 +3726,7 @@ dependencies = [
 [[package]]
 name = "orgpaper-core"
 version = "0.5.0"
+source = "git+https://github.com/orgpaper/orgpaper-core?tag=v0.5.0#84244b64a4d444503c9df6d49a40cd796f76f5d8"
 dependencies = [
  "orgcst",
  "regex",
@@ -3736,7 +3737,7 @@ dependencies = [
 
 [[package]]
 name = "orgpaper-platform"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "libc",
  "objc2 0.6.5",
@@ -3746,7 +3747,7 @@ dependencies = [
 
 [[package]]
 name = "orgpaper-service"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "dirs 7.0.0",
  "encoding_rs",
