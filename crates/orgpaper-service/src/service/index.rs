@@ -18,9 +18,16 @@ impl OrgService {
         let entries = extract_entries(&doc, &path, &core);
         let bodies: Vec<String> = entries.iter().map(|e| entry_body(text, e)).collect();
         let category = doc.category().map(|s| s.trim().to_string());
+        let doc_title = crate::config::doc_title_from_text(text);
         let n = entries.len();
-        self.index
-            .upsert_file(&path, hash, &entries, &bodies, category.as_deref())?;
+        self.index.upsert_file(
+            &path,
+            hash,
+            &entries,
+            &bodies,
+            category.as_deref(),
+            doc_title.as_deref(),
+        )?;
         Ok(n)
     }
 

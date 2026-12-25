@@ -17,7 +17,7 @@ Supported keywords:
 - =#+TAGS:= and =#+FILETAGS:= -- tag inheritance.
 - =#+CATEGORY:=
 - =#+ARCHIVE:=
-- =#+TITLE:= -- parsed and readable through the service, but no UI consumes it today (file candidates and fuzzy search match file names, not titles).
+- =#+TITLE:= -- used in the titlebar, and matched by find-file, the buffer switcher and entry search as a secondary title (filename matches rank first). File candidates show it in the title column.
 
 ** Agenda
 

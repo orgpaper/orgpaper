@@ -187,6 +187,10 @@ pub struct OrgService {
     /// Minibuffer frecency stats (prescient-style): key (`cmd:<name>`,
     /// `file:<path>`, `dir:<path>`) -> (decayed count, last use unix).
     frecency: Mutex<HashMap<String, (f64, i64)>>,
+    /// `#+TITLE:` cache for files outside the index (find-file
+    /// browsing any directory): path -> ((mtime secs, mtime
+    /// nanos, len), title). Invalidated by stamp mismatch.
+    doc_title_cache: Mutex<HashMap<PathBuf, ((u64, u64, u64), Option<String>)>>,
     /// Set only when this launch created `init.org` (first run):
     /// the welcome document written next to it, to open at startup.
     first_run_welcome: Option<PathBuf>,
@@ -227,6 +231,7 @@ impl OrgService {
             _protocol_thread: Mutex::new(None),
             known_dirty: Mutex::new(HashSet::new()),
             frecency: Mutex::new(frecency),
+            doc_title_cache: Mutex::new(HashMap::new()),
             first_run_welcome,
         })
     }

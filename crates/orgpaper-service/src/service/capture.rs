@@ -82,23 +82,57 @@ impl OrgService {
         Ok((file, inserted.cursor))
     }
 
-    /// The file's `#+TITLE:` keyword (before the first heading), if any.
+    /// The file's `#+TITLE:` keyword (before the first heading),
+    /// if any. Indexed files answer from the index; other files
+    /// are read head-only (up to the first heading) through a
+    /// small mtime-keyed cache, so a directory listing in
+    /// find-file stays cheap on every keystroke.
     pub fn file_title(&self, path: &Path) -> Option<String> {
-        let (text, _) = self.read_file(path).ok()?;
-        let mut found = None;
-        for line in text.lines() {
-            let t = line.trim_start();
-            if t.starts_with('*') {
-                break;
-            }
-            if t.get(..7)
-                .map(|p| p.eq_ignore_ascii_case("#+title"))
-                .unwrap_or(false)
+        if let Some(t) = self.index.file_title(path) {
+            return Some(t);
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return None;
+        };
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos() as u64))
+            .unwrap_or((0, 0));
+        let stamp = (secs, nanos, meta.len());
+        {
+            let cache = self
+                .doc_title_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((cstamp, title)) = cache.get(path)
+                && *cstamp == stamp
             {
-                found = Some(t[7..].trim().trim_matches('"').to_string());
+                return title.clone();
             }
         }
-        found.filter(|s| !s.is_empty())
+        let title = read_head_title(path);
+        let mut cache = self
+            .doc_title_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cache.insert(path.to_path_buf(), (stamp, title.clone()));
+        title
+    }
+
+    /// Titles for a batch of paths (aligned with the input):
+    /// indexed titles from one map lookup, the rest through
+    /// [`Self::file_title`]'s cache/head-read.
+    pub fn file_titles(&self, paths: &[PathBuf]) -> Vec<Option<String>> {
+        let indexed = self.index.file_titles();
+        paths
+            .iter()
+            .map(|p| match indexed.get(p) {
+                Some(t) => Some(t.clone()),
+                None => self.file_title(p),
+            })
+            .collect()
     }
 
     /// Expand a named capture template without inserting: returns
@@ -349,4 +383,21 @@ impl OrgService {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// Read only the head of `path` (through the first heading) and
+/// extract its `#+TITLE:` — see [`crate::config::doc_title_from_text`].
+fn read_head_title(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).ok()?;
+    let mut head = String::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let is_heading = line.trim_start().starts_with('*');
+        head.push_str(&line);
+        head.push('\n');
+        if is_heading {
+            break;
+        }
+    }
+    crate::config::doc_title_from_text(&head)
 }

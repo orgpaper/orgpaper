@@ -276,6 +276,10 @@ impl WorkspaceView {
                     if b.is_dirty() { "modified" } else { "" },
                     Payload::BufferId(b.id),
                 )
+                .with_aux(
+                    orgpaper_service::config::doc_title_from_text(&b.text)
+                        .unwrap_or_default(),
+                )
             })
             .collect();
         let _ = cands.len();

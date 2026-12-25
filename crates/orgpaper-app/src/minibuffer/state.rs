@@ -115,9 +115,19 @@ impl MiniState {
 
     pub fn refilter(&mut self) {
         let query = self.filter_query().to_string();
+        // Whitespace separates query tokens: every token must
+        // fuzzy-match somewhere, so `W ` still matches WELCOME.org
+        // and `w come`, `w come or` narrow by successive tokens.
+        // A trailing space therefore never empties the list.
+        let tokens: Vec<String> = query.split_whitespace().map(str::to_string).collect();
         let committed = self.spell_committed();
         let is_spell = self.mode == MiniMode::SpellLanguages;
-        let mut scored: Vec<(usize, i32)> = self
+        // Scored as (candidate index, score, tier): tier 0 when
+        // every token matches a primary field (title, plus the
+        // palette description), tier 1 when some token matches
+        // only the aux text (a file's #+TITLE:). Filename matches
+        // always outrank aux-only matches.
+        let mut scored: Vec<(usize, i32, u8)> = self
             .candidates
             .iter()
             .enumerate()
@@ -144,27 +154,47 @@ impl MiniState {
                 // (annotation) as well as the command name, like
                 // Emacs `M-x`; annotation-only hits rank slightly
                 // below name hits. Other modes filter on titles
-                // only (file annotations must not match filenames).
-                let title_score = fuzzy_score(&query, &c.title);
-                let ann_score = if self.mode == MiniMode::Palette {
-                    fuzzy_score(&query, &c.annotation)
-                } else {
-                    None
-                };
-                let best = match (title_score, ann_score) {
-                    (Some(t), Some(a)) => Some(t.max(a.saturating_sub(2))),
-                    (Some(t), None) => Some(t),
-                    (None, Some(a)) => Some(a.saturating_sub(2)),
-                    (None, None) => None,
-                };
-                best.map(|s| (i, s))
+                // and aux only (file annotations must not match
+                // filenames).
+                let mut score = 0i32;
+                let mut tier = 0u8;
+                for tok in &tokens {
+                    let title_score = fuzzy_score(tok, &c.title);
+                    let ann_score = if self.mode == MiniMode::Palette {
+                        fuzzy_score(tok, &c.annotation)
+                    } else {
+                        None
+                    };
+                    let primary = match (title_score, ann_score) {
+                        (Some(t), Some(a)) => Some(t.max(a.saturating_sub(2))),
+                        (Some(t), None) => Some(t),
+                        (None, Some(a)) => Some(a.saturating_sub(2)),
+                        (None, None) => None,
+                    };
+                    let aux_score = if c.aux.is_empty() {
+                        None
+                    } else {
+                        fuzzy_score(tok, &c.aux)
+                    };
+                    match (primary, aux_score) {
+                        (Some(p), Some(a)) => score += p.max(a),
+                        (Some(p), None) => score += p,
+                        (None, Some(a)) => {
+                            tier = 1;
+                            score += a;
+                        }
+                        (None, None) => return None,
+                    }
+                }
+                Some((i, score, tier))
             })
             .collect();
-        // Prescient-style order among fuzzy matches: most-decayed-
-        // count first, then most recently used, then fuzzy score,
-        // then construction order. File modes keep directories
-        // before files (the service listing groups them that way
-        // and navigation expects it), frecency within each group.
+        // Order: match tier first (filename hits above aux-only
+        // hits), then prescient-style frecency (most-decayed
+        // count, then most recently used), then fuzzy score, then
+        // construction order. File modes keep directories before
+        // files (the service listing groups them that way and
+        // navigation expects it), frecency within each group.
         let hist: Vec<(f64, i64)> = self
             .candidates
             .iter()
@@ -174,29 +204,33 @@ impl MiniState {
                     .unwrap_or((0.0, 0))
             })
             .collect();
-        let by_frecency = |a: &(usize, i32), b: &(usize, i32), hist: &Vec<(f64, i64)>| {
-            hist[b.0]
-                .0
-                .partial_cmp(&hist[a.0].0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| hist[b.0].1.cmp(&hist[a.0].1))
-        };
+        let by_frecency =
+            |a: &(usize, i32, u8), b: &(usize, i32, u8), hist: &Vec<(f64, i64)>| {
+                hist[b.0]
+                    .0
+                    .partial_cmp(&hist[a.0].0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| hist[b.0].1.cmp(&hist[a.0].1))
+            };
         if self.is_file_mode() {
             let is_dir = |i: usize| matches!(self.candidates[i].payload, Payload::DirPath(_));
             scored.sort_by(|a, b| {
                 is_dir(b.0)
                     .cmp(&is_dir(a.0))
+                    .then_with(|| a.2.cmp(&b.2))
                     .then_with(|| by_frecency(a, b, &hist))
+                    .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| a.0.cmp(&b.0))
             });
         } else {
             scored.sort_by(|a, b| {
-                by_frecency(a, b, &hist)
+                a.2.cmp(&b.2)
+                    .then_with(|| by_frecency(a, b, &hist))
                     .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| a.0.cmp(&b.0))
             });
         }
-        self.filtered = scored.into_iter().map(|(i, _)| i).collect();
+        self.filtered = scored.into_iter().map(|(i, _, _)| i).collect();
         if self.selected >= self.filtered.len() {
             self.selected = 0;
         }

@@ -489,6 +489,28 @@ pub fn protocol_socket_path() -> PathBuf {
     runtime_dir().join("org-protocol.sock")
 }
 
+/// The document's `#+TITLE:` value: the last `#+TITLE:` line
+/// before the first heading, trimmed (surrounding quotes
+/// stripped). `None` when there is no such line or it is empty.
+/// One definition shared by the index, find-file candidates and
+/// the titlebar, so all three agree on what a file's title is.
+pub fn doc_title_from_text(text: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with('*') {
+            break;
+        }
+        if t.get(..8).map(|p| p.eq_ignore_ascii_case("#+title:")).unwrap_or(false) {
+            let v = t[8..].trim().trim_matches('"').trim().to_string();
+            if !v.is_empty() {
+                found = Some(v);
+            }
+        }
+    }
+    found
+}
+
 #[derive(Debug, Clone)]
 pub struct Locations {
     pub config_file: PathBuf,
@@ -1195,6 +1217,28 @@ mod tests {
             runtime_dir_with(None, None, PathBuf::from("/tmp")),
             PathBuf::from("/tmp/orgpaper")
         );
+    }
+
+    #[test]
+    fn doc_title_extraction() {
+        assert_eq!(
+            doc_title_from_text("#+TITLE: My Notes\n\n* Head\n").as_deref(),
+            Some("My Notes")
+        );
+        // Case-insensitive key, no space after the colon, quotes stripped.
+        assert_eq!(
+            doc_title_from_text("#+title:\"Quoted\"\n* H\n").as_deref(),
+            Some("Quoted")
+        );
+        // After the first heading it does not count.
+        assert_eq!(doc_title_from_text("* H\n#+TITLE: Late\n"), None);
+        // Last one before the heading wins; empty does not.
+        assert_eq!(
+            doc_title_from_text("#+TITLE: First\n#+TITLE: Second\n* H\n").as_deref(),
+            Some("Second")
+        );
+        assert_eq!(doc_title_from_text("#+TITLE:\n* H\n"), None);
+        assert_eq!(doc_title_from_text("plain text\n"), None);
     }
 
     #[test]

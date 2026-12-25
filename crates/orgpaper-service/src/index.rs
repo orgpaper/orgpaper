@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use orgpaper_core::model::{Entry, Priority, TimestampData};
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const SEP: char = '\u{1f}';
 
 pub struct Index {
@@ -182,7 +182,7 @@ impl Index {
                  DROP TABLE IF EXISTS files;
                  DROP TABLE IF EXISTS entry_tags;
                  DROP TABLE IF EXISTS entries_fts;
-                 CREATE TABLE files (path TEXT PRIMARY KEY, hash INTEGER NOT NULL, mtime INTEGER NOT NULL DEFAULT 0, category TEXT);
+                 CREATE TABLE files (path TEXT PRIMARY KEY, hash INTEGER NOT NULL, mtime INTEGER NOT NULL DEFAULT 0, category TEXT, doc_title TEXT);
                  CREATE TABLE entries (
                    file TEXT NOT NULL, start INTEGER NOT NULL, heading_end INTEGER NOT NULL,
                    subtree_end INTEGER NOT NULL, level INTEGER NOT NULL, todo TEXT,
@@ -217,7 +217,8 @@ impl Index {
 
     /// Replace all entries for `file`. `bodies` aligns with
     /// `entries` (own-section text for FTS; missing entries index
-    /// as empty). `category` is the file's `#+CATEGORY:`.
+    /// as empty). `category` is the file's `#+CATEGORY:` and
+    /// `doc_title` its `#+TITLE:`.
     pub fn upsert_file(
         &self,
         file: &Path,
@@ -225,14 +226,15 @@ impl Index {
         entries: &[Entry],
         bodies: &[String],
         category: Option<&str>,
+        doc_title: Option<&str>,
     ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "index lock poisoned")?;
         let file_str = file.display().to_string();
         conn.execute("BEGIN", []).map_err(|e| e.to_string())?;
         let res = (|| -> Result<(), String> {
             conn.execute(
-                "INSERT OR REPLACE INTO files(path, hash, category) VALUES(?1, ?2, ?3)",
-                params![file_str, hash as i64, category],
+                "INSERT OR REPLACE INTO files(path, hash, category, doc_title) VALUES(?1, ?2, ?3, ?4)",
+                params![file_str, hash as i64, category, doc_title],
             )
             .map_err(|e| e.to_string())?;
             conn.execute("DELETE FROM entries WHERE file=?1", params![file_str])
@@ -327,6 +329,40 @@ impl Index {
         .flatten()
     }
 
+    /// The file's `#+TITLE:` recorded at index time.
+    pub fn file_title(&self, file: &Path) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT doc_title FROM files WHERE path=?1",
+            params![file.display().to_string()],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// Every indexed file's `#+TITLE:`, keyed by path (batch
+    /// lookup for candidate lists and search matching).
+    pub fn file_titles(&self) -> std::collections::HashMap<PathBuf, String> {
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return std::collections::HashMap::new(),
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT path, doc_title FROM files WHERE doc_title IS NOT NULL") else {
+            return std::collections::HashMap::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        });
+        match rows {
+            Ok(rows) => rows
+                .filter_map(|r| r.ok())
+                .map(|(p, t)| (PathBuf::from(p), t))
+                .collect(),
+            Err(_) => std::collections::HashMap::new(),
+        }
+    }
+
     pub fn file_hash(&self, file: &Path) -> Option<u64> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
@@ -373,31 +409,46 @@ impl Index {
         }
     }
 
-    /// Entries matching a free-text query: every space-separated term must
-    /// appear (case-insensitively) in the title or any tag.
+    /// Entries matching a free-text query: every space-separated
+    /// term must appear (case-insensitively) in the heading title,
+    /// a tag, the file path, or the file's `#+TITLE:`. Entries
+    /// matching without needing the file title come first (stable
+    /// within each tier), so heading hits outrank file-title hits.
     pub fn search_entries(&self, query: &str) -> Vec<Entry> {
         let terms: Vec<String> = query
             .to_lowercase()
             .split_whitespace()
             .map(|s| s.to_string())
             .collect();
-        self.all_entries()
-            .into_iter()
-            .filter(|e| {
-                let title = e.title.to_lowercase();
-                terms.iter().all(|t| {
-                    title.contains(t.as_str())
-                        || e.tags_all
-                            .iter()
-                            .any(|tag| tag.to_lowercase().contains(t.as_str()))
-                        || e.file
-                            .display()
-                            .to_string()
-                            .to_lowercase()
-                            .contains(t.as_str())
-                })
-            })
-            .collect()
+        let doc_titles = self.file_titles();
+        let mut tiered: Vec<(u8, Entry)> = Vec::new();
+        for e in self.all_entries() {
+            let title = e.title.to_lowercase();
+            let doc_title = doc_titles
+                .get(&e.file)
+                .map(|t| t.to_lowercase())
+                .unwrap_or_default();
+            let file_path = e.file.display().to_string().to_lowercase();
+            let in_heading = |t: &str| {
+                title.contains(t)
+                    || e.tags_all
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(t))
+                    || file_path.contains(t)
+            };
+            let matched = terms.iter().all(|t| in_heading(t) || doc_title.contains(t.as_str()));
+            if matched {
+                let tier = if terms.iter().all(|t| in_heading(t)) {
+                    0
+                } else {
+                    1
+                };
+                tiered.push((tier, e));
+            }
+        }
+        // Stable sort: (file, start) order preserved within tiers.
+        tiered.sort_by_key(|(tier, _)| *tier);
+        tiered.into_iter().map(|(_, e)| e).collect()
     }
 
     /// Full-text search over entry bodies (FTS5). Every whitespace
@@ -507,7 +558,7 @@ mod tests {
             .map(|e| src[e.heading_end..e.subtree_end].to_string())
             .collect();
         let idx = Index::open(&db).unwrap();
-        idx.upsert_file(&file, 42, &entries, &bodies, Some("work"))
+        idx.upsert_file(&file, 42, &entries, &bodies, Some("work"), None)
             .unwrap();
         assert_eq!(idx.file_category(&file).as_deref(), Some("work"));
         assert_eq!(idx.file_hash(&file), Some(42));
@@ -534,6 +585,33 @@ mod tests {
         assert_eq!(idx.search_entries("shi").len(), 1);
         idx.delete_file(&file).unwrap();
         assert!(idx.all_entries().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_matches_file_title_below_heading_hits() {
+        let dir = std::env::temp_dir().join(format!("orgpaper-idx-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.sqlite");
+        let idx = Index::open(&db).unwrap();
+        // a.org carries the word only in its #+TITLE:; b.org in a heading.
+        let a = dir.join("a.org");
+        let src_a = "#+TITLE: Trip Notes\n\n* Pack\n";
+        let entries_a = parse_entries(src_a, &a, &CoreConfig::default());
+        idx.upsert_file(&a, 1, &entries_a, &[], None, Some("Trip Notes"))
+            .unwrap();
+        let b = dir.join("b.org");
+        let src_b = "* Trip packing list\n";
+        let entries_b = parse_entries(src_b, &b, &CoreConfig::default());
+        idx.upsert_file(&b, 2, &entries_b, &[], None, None).unwrap();
+        assert_eq!(idx.file_title(&a).as_deref(), Some("Trip Notes"));
+        let hits = idx.search_entries("trip");
+        assert_eq!(hits.len(), 2);
+        // Heading hit (b.org) outranks the file-title-only hit (a.org),
+        // even though file order alone would put a.org first.
+        assert_eq!(hits[0].file, b);
+        assert_eq!(hits[1].file, a);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

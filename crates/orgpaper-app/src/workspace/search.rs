@@ -1,12 +1,25 @@
 use super::*;
 /// Build find-file candidates for one directory (dirs first,
 /// hidden only when `partial` starts with a dot). Paths stay
-/// lexical as listed (symlink spellings preserved).
+/// lexical as listed (symlink spellings preserved). Org files
+/// carry their `#+TITLE:` as aux text (shown in the title column
+/// and matched below filename hits).
 pub fn build_find_candidates(service: &OrgService, dir: &Path, partial: &str) -> Vec<Candidate> {
     let include_hidden = partial.starts_with('.');
     let Ok(entries) = service.list_dir_entries(dir) else {
         return Vec::new();
     };
+    let org_paths: Vec<PathBuf> = entries
+        .iter()
+        .filter(|e| !e.is_dir && e.is_org)
+        .map(|e| e.path.clone())
+        .collect();
+    let titles = service.file_titles(&org_paths);
+    let title_of: std::collections::HashMap<&Path, &str> = org_paths
+        .iter()
+        .zip(titles.iter())
+        .filter_map(|(p, t)| t.as_ref().map(|t| (p.as_path(), t.as_str())))
+        .collect();
     let mut out = Vec::new();
     for e in entries {
         let name = e
@@ -25,11 +38,16 @@ pub fn build_find_candidates(service: &OrgService, dir: &Path, partial: &str) ->
                 Payload::DirPath(path),
             ));
         } else {
-            out.push(Candidate::new(
+            let cand = Candidate::new(
                 name,
                 if e.is_org { "Org file" } else { "file" },
-                Payload::FilePath(path),
-            ));
+                Payload::FilePath(path.clone()),
+            );
+            let cand = match title_of.get(path.as_path()) {
+                Some(t) => cand.with_aux(t.to_string()),
+                None => cand,
+            };
+            out.push(cand);
         }
     }
     out
@@ -434,12 +452,14 @@ impl WorkspaceView {
     pub(super) fn open_search_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Candidates are driven live by the search provider (title
         // search, or FTS body search for `b:` queries).
-        let cands: Vec<Candidate> = self
-            .service
-            .search_entries("")
+        let hits = self.service.search_entries("");
+        let files: Vec<PathBuf> = hits.iter().map(|e| e.file.clone()).collect();
+        let titles = self.service.file_titles(&files);
+        let cands: Vec<Candidate> = hits
             .iter()
             .take(500)
-            .map(|e| {
+            .zip(titles.iter())
+            .map(|(e, t)| {
                 Candidate::new(
                     e.title.clone(),
                     e.file
@@ -448,6 +468,7 @@ impl WorkspaceView {
                         .unwrap_or_default(),
                     Payload::SearchEntry(e.file.clone(), e.start),
                 )
+                .with_aux(t.clone().unwrap_or_default())
             })
             .collect();
         self.open_minibuffer(

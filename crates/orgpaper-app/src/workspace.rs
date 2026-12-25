@@ -554,22 +554,30 @@ impl WorkspaceView {
                         if q.is_empty() {
                             return Vec::new();
                         }
-                        return svc2
-                            .search_body(q)
-                            .into_iter()
-                            .map(|h| {
+                        let hits = svc2.search_body(q);
+                        let files: Vec<PathBuf> =
+                            hits.iter().map(|h| h.entry.file.clone()).collect();
+                        let titles = svc2.file_titles(&files);
+                        return hits
+                            .iter()
+                            .zip(titles.iter())
+                            .map(|(h, t)| {
                                 Candidate::new(
                                     h.entry.title.clone(),
                                     h.snippet.clone(),
                                     Payload::SearchEntry(h.entry.file.clone(), h.offset),
                                 )
+                                .with_aux(t.clone().unwrap_or_default())
                             })
                             .collect();
                     }
-                    svc2.search_entries(input)
-                        .iter()
+                    let hits = svc2.search_entries(input);
+                    let files: Vec<PathBuf> = hits.iter().map(|e| e.file.clone()).collect();
+                    let titles = svc2.file_titles(&files);
+                    hits.iter()
                         .take(500)
-                        .map(|e| {
+                        .zip(titles.iter())
+                        .map(|(e, t)| {
                             Candidate::new(
                                 e.title.clone(),
                                 e.file
@@ -578,6 +586,7 @@ impl WorkspaceView {
                                     .unwrap_or_default(),
                                 Payload::SearchEntry(e.file.clone(), e.start),
                             )
+                            .with_aux(t.clone().unwrap_or_default())
                         })
                         .collect()
                 }));

@@ -235,9 +235,13 @@ impl Render for MinibufferView {
                     pos,
                     is_cmd,
                     kind,
+                    cand.aux.clone(),
                 )
             })
             .collect();
+        // Third (aux) column appears when any visible row carries
+        // one (a file's #+TITLE:), keeping columns aligned.
+        let any_aux = candidates.iter().any(|c| !c.6.is_empty());
         // Position counter only makes sense for list modes
         // (find-file, palette, buffers...); confirm/text prompts
         // have no candidate position to show. It precedes the prompt
@@ -397,7 +401,7 @@ impl Render for MinibufferView {
             .children(
                 candidates
                     .into_iter()
-                    .map(|(title, ann, is_sel, _wi, is_cmd, kind)| {
+                    .map(|(title, ann, is_sel, _wi, is_cmd, kind, aux)| {
                         let entity2 = entity.clone();
                         let mut row = div()
                             .flex()
@@ -480,14 +484,34 @@ impl Render for MinibufferView {
                                         ),
                                 ),
                         );
-                        row.child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_color(t.muted)
-                                .child(ann),
-                        )
+                        if any_aux {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(110.0))
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_color(t.muted)
+                                    .child(ann),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_color(t.muted)
+                                    .child(aux),
+                            )
+                        } else {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_color(t.muted)
+                                    .child(ann),
+                            )
+                        }
                     }),
             );
         // Overlay thumb over the candidate rows (absolute within the

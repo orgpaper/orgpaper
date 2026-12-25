@@ -111,6 +111,10 @@ pub enum Payload {
 pub struct Candidate {
     pub title: String,
     pub annotation: String,
+    /// Secondary text matched and shown as a third column when
+    /// present (a file's `#+TITLE:` in find-file/buffers/search).
+    /// Filename (title) matches rank above aux-only matches.
+    pub aux: String,
     pub payload: Payload,
 }
 
@@ -123,8 +127,14 @@ impl Candidate {
         Candidate {
             title: title.into(),
             annotation: annotation.into(),
+            aux: String::new(),
             payload,
         }
+    }
+
+    pub fn with_aux(mut self, aux: impl Into<String>) -> Candidate {
+        self.aux = aux.into();
+        self
     }
 }
 
@@ -554,6 +564,56 @@ mod tests {
             .map(|&i| st.candidates[i].title.as_str())
             .collect();
         assert_eq!(titles, ["sub/", "zed/", "b.org", "a.org"]);
+    }
+
+    #[test]
+    fn tokenized_query_and_aux_tier() {
+        // Space separates tokens instead of demanding a literal
+        // space in the name: "W " and "w come" both reach
+        // WELCOME.org; a filename hit outranks an aux
+        // (# +TITLE:) hit even against frecency.
+        let mut st = MiniState::hidden();
+        st.frecency = HashMap::from([("file:/d/a.org".to_string(), (9.0, 10))]);
+        st.open(
+            MiniMode::FindFile,
+            "Find file: ",
+            vec![
+                Candidate::new(
+                    "a.org",
+                    "Org file",
+                    Payload::FilePath(PathBuf::from("/d/a.org")),
+                )
+                .with_aux("Zebra trips"),
+                Candidate::new(
+                    "WELCOME.org",
+                    "Org file",
+                    Payload::FilePath(PathBuf::from("/d/WELCOME.org")),
+                )
+                .with_aux("Welcome home"),
+                Candidate::new(
+                    "zebra.org",
+                    "Org file",
+                    Payload::FilePath(PathBuf::from("/d/zebra.org")),
+                ),
+            ],
+        );
+        let titles = |st: &MiniState| -> Vec<String> {
+            st.filtered
+                .iter()
+                .map(|&i| st.candidates[i].title.clone())
+                .collect()
+        };
+        st.input = "~/org/W ".into();
+        st.refilter();
+        assert!(titles(&st).contains(&"WELCOME.org".to_string()), "{:?}", titles(&st));
+        st.input = "~/org/w come".into();
+        st.refilter();
+        assert_eq!(titles(&st), ["WELCOME.org"]);
+        st.input = "~/org/zeb".into();
+        st.refilter();
+        // Filename match (zebra.org) before aux match (a.org),
+        // despite a.org's higher frecency.
+        assert_eq!(titles(&st), ["zebra.org", "a.org"]);
     }
 
     #[test]

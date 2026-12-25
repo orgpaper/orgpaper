@@ -713,9 +713,13 @@ impl Render for WorkspaceView {
         let t = self.theme;
         // Title bar text: "<buffer name> — Org Paper" (middle-truncated
         // to the available width; the OS window title stays full).
+        // The buffer's #+TITLE: wins when it has one; the file or
+        // buffer name is the fallback.
         let buffer_name = {
             let ed = self.focused_editor();
-            ed.read(cx).buffer.display_name()
+            let b = &ed.read(cx).buffer;
+            orgpaper_service::config::doc_title_from_text(&b.text)
+                .unwrap_or_else(|| b.display_name())
         };
         let window_title = format!("{buffer_name} — Org Paper");
         if window_title != self.last_window_title {
