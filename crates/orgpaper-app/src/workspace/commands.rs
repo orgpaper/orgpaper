@@ -411,6 +411,11 @@ impl WorkspaceView {
             }
             _ => {}
         }
+        // The prefix argument applies to this one command (Emacs
+        // semantics): handlers that consume it take it above, and
+        // anything left over is dropped here so a stale `C-u`
+        // cannot swallow later digits as an argument.
+        self.prefix_arg = None;
     }
 
     pub(crate) fn command_by_name(

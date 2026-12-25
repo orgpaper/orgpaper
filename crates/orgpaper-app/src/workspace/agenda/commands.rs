@@ -20,7 +20,9 @@ impl WorkspaceView {
                 let n = self.agenda.selectable_count();
                 if n > 0 {
                     let cur = self.agenda.selected as i64;
-                    let next = (cur + (*d as i64) * rep).clamp(0, n as i64 - 1) as usize;
+                    let next = cur
+                        .saturating_add((*d as i64).saturating_mul(rep))
+                        .clamp(0, n as i64 - 1) as usize;
                     if next != self.agenda.selected {
                         self.agenda.selected = next;
                         self.agenda.ensure_frames = 2;
@@ -38,15 +40,14 @@ impl WorkspaceView {
             }
             AgendaCommand::Digit(d) => {
                 let cur = self.agenda.digit_arg.unwrap_or(0);
-                self.agenda.digit_arg = Some(cur * 10 + d);
+                self.agenda.digit_arg = Some(cur.saturating_mul(10).saturating_add(*d));
                 self.prefix_arg = Some(PrefixArg::Numeric(self.agenda.digit_arg.unwrap()));
                 cx.notify();
                 return;
             }
             AgendaCommand::UniversalArg => {
                 let next = match self.prefix_arg {
-                    Some(PrefixArg::Universal(n)) => PrefixArg::Universal(n * 4),
-                    Some(PrefixArg::Numeric(n)) => PrefixArg::Numeric(n * 4),
+                    Some(p) => p.times_four(),
                     None => PrefixArg::Universal(4),
                 };
                 self.prefix_arg = Some(next);

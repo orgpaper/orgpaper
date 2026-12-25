@@ -274,6 +274,27 @@ pub(crate) enum PrefixArg {
     Numeric(i64),
 }
 
+impl PrefixArg {
+    /// One more `C-u`: the argument quadruples, saturating instead
+    /// of overflowing (a long `C-u C-u …` run, or many digits,
+    /// used to panic with a multiply overflow).
+    pub(crate) fn times_four(self) -> PrefixArg {
+        match self {
+            PrefixArg::Universal(n) => PrefixArg::Universal(n.saturating_mul(4)),
+            PrefixArg::Numeric(n) => PrefixArg::Numeric(n.saturating_mul(4)),
+        }
+    }
+
+    /// Append one digit to a numeric argument (an active universal
+    /// argument is replaced by the digit, as in Emacs), saturating.
+    pub(crate) fn push_digit(self, d: i64) -> PrefixArg {
+        match self {
+            PrefixArg::Numeric(n) => PrefixArg::Numeric(n.saturating_mul(10).saturating_add(d)),
+            PrefixArg::Universal(_) => PrefixArg::Numeric(d),
+        }
+    }
+}
+
 /// A minibuffer prompt in flight for an agenda action; the accept
 /// handler branches on this before the generic paths.
 pub(crate) enum PendingAgendaPrompt {
@@ -620,6 +641,31 @@ mod agenda_key_tests {
         assert_eq!(
             WorkspaceView::agenda_key_command_for(None, Some(3), false, &ks("0")),
             Some(AgendaCommand::Digit(0))
+        );
+    }
+
+    #[test]
+    fn prefix_arg_saturates_instead_of_overflowing() {
+        // Regression (crash-2026-12-25_19-46-23.log): many digits
+        // or many C-u repeats multiplied past i64/u32 and panicked.
+        let mut arg = PrefixArg::Universal(4);
+        for _ in 0..40 {
+            arg = arg.times_four();
+        }
+        assert_eq!(arg, PrefixArg::Universal(u32::MAX));
+        let mut arg = PrefixArg::Numeric(4);
+        for _ in 0..30 {
+            arg = arg.push_digit(9);
+        }
+        assert_eq!(arg, PrefixArg::Numeric(i64::MAX));
+        // Digit after a universal argument starts the numeric one.
+        assert_eq!(
+            PrefixArg::Universal(16).push_digit(3),
+            PrefixArg::Numeric(3)
+        );
+        assert_eq!(
+            PrefixArg::Numeric(i64::MAX).times_four(),
+            PrefixArg::Numeric(i64::MAX)
         );
     }
 }

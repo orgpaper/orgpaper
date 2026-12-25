@@ -1044,8 +1044,7 @@ impl WorkspaceView {
             && self.keymap.pending_len() == 0
         {
             self.prefix_arg = Some(match self.prefix_arg {
-                Some(PrefixArg::Universal(n)) => PrefixArg::Universal(n * 4),
-                Some(PrefixArg::Numeric(n)) => PrefixArg::Numeric(n * 4),
+                Some(p) => p.times_four(),
                 None => PrefixArg::Universal(4),
             });
             cx.stop_propagation();
@@ -1064,11 +1063,10 @@ impl WorkspaceView {
             // Digit argument: the editor's own insert is swallowed
             // (Emacs semantics); the next command consumes it.
             if let Ok(d) = ks.key.parse::<i64>() {
-                let cur = match self.prefix_arg {
-                    Some(PrefixArg::Numeric(n)) => n,
-                    _ => 0,
-                };
-                self.prefix_arg = Some(PrefixArg::Numeric(cur * 10 + d));
+                self.prefix_arg = Some(match self.prefix_arg {
+                    Some(p) => p.push_digit(d),
+                    None => PrefixArg::Numeric(d),
+                });
             }
             cx.stop_propagation();
             cx.notify();
