@@ -11,6 +11,10 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.10.0...HEAD][Unreleased]]
 
+*** Added
+
+- The main window reopens at the size it had when last closed, maximized included. The size is kept in =data_dir/orgpaper/window-state.toml= alongside the other machine-local runtime state, so =init.org= is not rewritten on resize. The position is not remembered: the window stays centered on the primary display, and a size saved for a larger display is clamped to the current one. The first launch (and any launch with a missing or unreadable state file) opens the default centered 1440x900 window, as before.
+
 ** [[compare:v0.9.2...v0.10.0][0.10.0]] -- 2026-12-25
 
 *** Changed

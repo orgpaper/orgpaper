@@ -559,6 +559,18 @@ impl Locations {
             .unwrap_or_else(|| PathBuf::from("frecency.tsv"))
     }
 
+    /// Main-window size state (`data_dir/orgpaper/window-state.toml`):
+    /// machine-local runtime state rewritten as the window is resized,
+    /// so it lives in the data dir like `frecency.tsv`, not in the
+    /// user-edited `init.org` (rewriting that file on every resize
+    /// would clobber the user's own edits).
+    pub fn window_state_file(&self) -> PathBuf {
+        self.index_db
+            .parent()
+            .map(|p| p.join("window-state.toml"))
+            .unwrap_or_else(|| PathBuf::from("window-state.toml"))
+    }
+
     pub fn ensure_dirs(&self) -> Result<(), String> {
         for p in [
             &self.config_file,
@@ -618,6 +630,66 @@ pub fn save_frecency(
         text.push_str(&format!("{count:.4}\t{last}\t{key}\n"));
     }
     std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Remembered main-window geometry: the windowed size in logical
+/// pixels plus whether the window was maximized when last observed.
+/// Position is deliberately not stored: the window stays centered on
+/// the primary display, so a size saved on one monitor cannot strand
+/// the window off-screen on another.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub width: f32,
+    pub height: f32,
+    /// `maximized` defaults to false so a file written without the
+    /// key still parses.
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowState {
+    /// A restorable size is finite and positive on both axes. A
+    /// zero-sized report (some compositors send one for a minimized
+    /// window) must never overwrite the last real size.
+    pub fn is_valid(&self) -> bool {
+        self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+}
+
+/// Parse `window-state.toml` content. Missing/unreadable/invalid
+/// content (including implausible sizes) yields `None`, and the
+/// caller falls back to the default window size.
+pub fn parse_window_state(text: &str) -> Option<WindowState> {
+    let state: WindowState = toml::from_str(text).ok()?;
+    state.is_valid().then_some(state)
+}
+
+/// Load the remembered window state (missing/unreadable/invalid =
+/// `None`).
+pub fn load_window_state(path: &Path) -> Option<WindowState> {
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_window_state(&text)
+}
+
+/// Persist the remembered window state. An invalid state is refused
+/// rather than written, so a zero-sized report can never clobber a
+/// previously saved real size.
+pub fn save_window_state(path: &Path, state: &WindowState) -> Result<(), String> {
+    if !state.is_valid() {
+        return Err(format!(
+            "refusing to save invalid window size {}x{}",
+            state.width, state.height
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let body = toml::to_string(state).map_err(|e| format!("cannot serialize window state: {e}"))?;
+    std::fs::write(path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Merge every `#+begin_src toml` block in an Org file into a single
@@ -1680,5 +1752,55 @@ mod tests {
     fn tilde_expansion() {
         assert!(expand_tilde_str("~/org").ends_with("org"));
         assert_eq!(expand_tilde_str("/abs/path"), PathBuf::from("/abs/path"));
+    }
+
+    #[test]
+    fn window_state_roundtrips_and_rejects_invalid_sizes() {
+        let state = WindowState {
+            width: 1600.0,
+            height: 1000.0,
+            maximized: true,
+        };
+        let text = toml::to_string(&state).unwrap();
+        assert_eq!(parse_window_state(&text), Some(state));
+        // A file without the maximized key parses as not maximized.
+        assert_eq!(
+            parse_window_state("width = 800.0\nheight = 600.0\n"),
+            Some(WindowState {
+                width: 800.0,
+                height: 600.0,
+                maximized: false,
+            })
+        );
+        // Zero, negative and non-finite sizes are not restorable.
+        assert_eq!(parse_window_state("width = 0.0\nheight = 600.0\n"), None);
+        assert_eq!(parse_window_state("width = -10.0\nheight = 600.0\n"), None);
+        assert_eq!(parse_window_state("width = inf\nheight = 600.0\n"), None);
+        assert_eq!(parse_window_state("not toml at all = ="), None);
+        // Saving refuses an invalid state instead of clobbering the
+        // last real size on disk.
+        let dir = std::env::temp_dir().join(format!("orgpaper-winstate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("window-state.toml");
+        save_window_state(&path, &state).unwrap();
+        assert_eq!(load_window_state(&path), Some(state));
+        assert!(
+            save_window_state(
+                &path,
+                &WindowState {
+                    width: 0.0,
+                    height: 0.0,
+                    maximized: false,
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(load_window_state(&path), Some(state));
+        assert_eq!(
+            load_window_state(&dir.join("missing.toml")),
+            None,
+            "a missing file yields no remembered size"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

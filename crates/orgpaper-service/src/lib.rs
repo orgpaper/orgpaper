@@ -9,6 +9,7 @@ pub mod watcher;
 
 pub use config::{
     AgendaCommandCfg, AgendaSettingsCfg, AppConfig, Locations, SpellSaveLanguages, ThemeChoice,
+    WindowState,
 };
 pub use index::BodyHit;
 pub use service::{

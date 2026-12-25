@@ -93,7 +93,21 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        // Restore the previous launch's window size (centered, as
+        // before; only the size is remembered, never the position).
+        // A size saved for a larger display is clamped to this one
+        // by `Bounds::centered`. No saved state: the default size.
+        let window_bounds = match service.window_state() {
+            Some(state) => {
+                let bounds = Bounds::centered(None, size(px(state.width), px(state.height)), cx);
+                if state.maximized {
+                    WindowBounds::Maximized(bounds)
+                } else {
+                    WindowBounds::Windowed(bounds)
+                }
+            }
+            None => WindowBounds::Windowed(Bounds::centered(None, size(px(1440.0), px(900.0)), cx)),
+        };
         let service2 = service.clone();
         // macOS: transparent titlebar, app-drawn traffic lights.
         // Linux: no titlebar option and client-side decorations forced —
@@ -141,7 +155,7 @@ fn main() {
         let window_background = gpui::WindowBackgroundAppearance::Opaque;
         let opening = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 titlebar,
                 window_decorations,
                 window_background,
@@ -172,6 +186,8 @@ fn main() {
             Ok(window_handle) => {
                 eprintln!("orgpaper: window opened");
                 let _ = window_handle.update(cx, |view: &mut WorkspaceView, window, cx| {
+                    // Remember resizes/maximizes for the next launch.
+                    view.install_window_bounds_observer(window, cx);
                     view.focus_focused_editor(window, cx);
                     cx.activate(true);
                 });

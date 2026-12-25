@@ -60,7 +60,7 @@ use orgpaper_core::model::{EntryRef, Priority, TimestampData};
 use orgpaper_core::spell::{LanguageId, LanguageSource, ResolvedLanguages, resolve_requested};
 use orgpaper_service::SpellSaveLanguages;
 use orgpaper_service::service::{AgendaHit, AgendaQuery, FileEntry, ServiceEvent};
-use orgpaper_service::{AppConfig, OrgService, ThemeChoice};
+use orgpaper_service::{AppConfig, OrgService, ThemeChoice, WindowState};
 
 use crate::buffer::Buffer;
 use crate::datefmt::{DateInput, DateLocale, parse_date_input, timestamp_chip, weekday_abbr};
@@ -344,6 +344,15 @@ pub struct WorkspaceView {
     /// Last-seen scroll offset y per `SbKind`, to wake the thumb when the
     /// offset changes without any mouse movement (wheel, keyboard).
     sb_seen_y: [f32; 2],
+    /// Latest main-window size observed via the bounds observer,
+    /// not yet persisted. Resize events arrive per configure tick
+    /// during a drag, so writes are deferred to the poll loop (and
+    /// app quit) instead of hitting disk on every tick.
+    pending_window_state: Option<WindowState>,
+    /// Last window state known to be persisted, so the poll loop
+    /// does not rewrite the same size every tick. Seeded from the
+    /// state this launch restored its window from.
+    saved_window_state: Option<WindowState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -551,6 +560,8 @@ impl WorkspaceView {
             editor_menu_sb: ScrollbarVis::default(),
             sb_drag: None,
             sb_seen_y: [0.0; 2],
+            pending_window_state: None,
+            saved_window_state: service.window_state(),
             _subscriptions: Vec::new(),
         };
         {
@@ -635,6 +646,10 @@ impl WorkspaceView {
                     let today = svc.today();
                     let protocol_urls = svc.poll_protocol();
                     let _ = this.update(cx, |ws, cx| {
+                        // Persist a resize observed since the last
+                        // tick (at most once per poll, not per drag
+                        // tick).
+                        ws.flush_pending_window_state();
                         for url in &protocol_urls {
                             ws.handle_protocol_url(url, cx);
                         }
@@ -669,7 +684,62 @@ impl WorkspaceView {
             },
         )
         .detach();
+        // Flush a resize that happened within the last poll tick
+        // before quitting, so the next launch restores it even when
+        // the quit follows the drag immediately.
+        let quit_sub = cx.on_app_quit(|ws, _cx| {
+            ws.flush_pending_window_state();
+            async {}
+        });
+        ws._subscriptions.push(quit_sub);
         ws
+    }
+
+    /// Observe main-window resizes (registered from `main` once the
+    /// window exists): each new size becomes the pending state the
+    /// poll loop and app quit persist. The subscription lives in
+    /// `_subscriptions` for the view's lifetime.
+    pub fn install_window_bounds_observer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.observe_window_bounds(window, |ws, window, _cx| {
+            ws.note_window_bounds(window);
+        });
+        self._subscriptions.push(sub);
+    }
+
+    /// Record the window's current size as pending. Uses
+    /// `window_bounds()` (the bounds a reopen should use): while
+    /// maximized/fullscreen it reports the restore size with the
+    /// mode as the variant, so a maximized window round-trips as
+    /// maximized instead of as a screen-sized windowed one, and a
+    /// fullscreen window reopens windowed at its restore size.
+    /// Implausible sizes (zero/non-finite, e.g. a minimized report)
+    /// are ignored so they cannot replace the last real size.
+    fn note_window_bounds(&mut self, window: &Window) {
+        let bounds = window.window_bounds();
+        let size = bounds.get_bounds().size;
+        let state = WindowState {
+            width: f32::from(size.width),
+            height: f32::from(size.height),
+            maximized: matches!(bounds, gpui::WindowBounds::Maximized(_)),
+        };
+        if state.is_valid() {
+            self.pending_window_state = Some(state);
+        }
+    }
+
+    /// Write the pending window size if it differs from the last
+    /// persisted one.
+    fn flush_pending_window_state(&mut self) {
+        if let Some(state) = self.pending_window_state.take()
+            && self.saved_window_state.as_ref() != Some(&state)
+        {
+            self.service.save_window_state(&state);
+            self.saved_window_state = Some(state);
+        }
     }
 
     pub fn apply_system_appearance(&mut self, dark: bool, cx: &mut Context<Self>) {

@@ -388,6 +388,20 @@ impl OrgService {
         let _ = crate::config::save_frecency(&path, &map);
     }
 
+    /// Remembered main-window size from the previous launch
+    /// (`window-state.toml` in the data dir), or `None` when there
+    /// is none yet or the file does not parse.
+    pub fn window_state(&self) -> Option<crate::config::WindowState> {
+        crate::config::load_window_state(&self.locations.window_state_file())
+    }
+
+    /// Persist the main-window size for the next launch (best
+    /// effort, like frecency: the size is remembered state, not
+    /// user data). Invalid sizes are refused by the saver.
+    pub fn save_window_state(&self, state: &crate::config::WindowState) {
+        let _ = crate::config::save_window_state(&self.locations.window_state_file(), state);
+    }
+
     /// Session-only counterpart of [`Self::record_frecency`]:
     /// same decay/prune, but never persisted — used for buffer
     /// switching (`C-x b`), which should boost a buffer for the
@@ -548,6 +562,32 @@ mod tests {
         let loaded = crate::config::load_frecency(&svc.locations().frecency_file());
         assert!(!loaded.contains_key("file:/d/b.org"), "{loaded:?}");
         assert!(loaded["file:/d/a.org"].0 < snap["file:/d/a.org"].0);
+    }
+
+    #[test]
+    fn window_state_persists_and_rejects_invalid() {
+        let dir = tempdir("window-state");
+        let svc = test_service(&dir);
+        // No file yet: no remembered size.
+        assert_eq!(svc.window_state(), None);
+        let state = crate::config::WindowState {
+            width: 1280.0,
+            height: 800.0,
+            maximized: false,
+        };
+        svc.save_window_state(&state);
+        assert_eq!(svc.window_state(), Some(state));
+        // An invalid size is refused and leaves the saved file alone.
+        svc.save_window_state(&crate::config::WindowState {
+            width: 0.0,
+            height: 0.0,
+            maximized: true,
+        });
+        assert_eq!(svc.window_state(), Some(state));
+        // A corrupt file reads back as "nothing remembered".
+        std::fs::write(svc.locations().window_state_file(), "garbage = =\n").unwrap();
+        assert_eq!(svc.window_state(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn tempdir(tag: &str) -> PathBuf {
