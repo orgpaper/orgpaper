@@ -311,6 +311,7 @@ impl WorkspaceView {
     /// input row is the selection again.
     pub(super) fn enter_find_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
         let dir = lex_abs(dir);
+        self.record_dir_use(&dir);
         self.set_find_base(dir.clone());
         let input = Self::find_input_for_dir(&dir);
         let cands = self.find_candidates_in(&dir, "");

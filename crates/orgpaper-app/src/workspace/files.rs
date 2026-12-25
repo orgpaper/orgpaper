@@ -162,6 +162,7 @@ impl WorkspaceView {
     /// expanding it in the tree. Used by find-file-on-a-directory,
     /// the Files context menu and the path-line navigation.
     pub(super) fn show_dir_in_files(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.record_dir_use(&lex_abs(dir));
         let dir = self.tree_display_path(dir);
         self.navigate_files_to(&dir);
         self.expanded_dirs.insert(dir);
@@ -173,6 +174,7 @@ impl WorkspaceView {
     /// dired`). The configured org root is left untouched, so
     /// switching the Files mode back to Org restores it.
     pub(super) fn show_dir_in_files_external(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.record_dir_use(&lex_abs(dir));
         let dir = self.tree_display_path(dir);
         self.files_mode = FilesMode::External;
         self.current_dir = dir.clone();

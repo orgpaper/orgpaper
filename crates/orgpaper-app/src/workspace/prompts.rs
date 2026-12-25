@@ -352,10 +352,29 @@ impl WorkspaceView {
         self.show_dir_in_files_external(&dir, cx);
     }
 
+    /// Record a file opening in the frecency stats (prescient-
+    /// style). Centralized here so every open path (find-file,
+    /// sidebar, agenda, links, search entries, buffer switch)
+    /// counts exactly once; keys match `payload_frecency_key`.
+    pub(crate) fn record_file_use(&self, path: &Path) {
+        self.service
+            .record_frecency(&format!("file:{}", path.display()));
+    }
+
+    /// Directory counterpart of [`Self::record_file_use`]:
+    /// find-file TAB/RET navigation and showing a directory in
+    /// Files both land here, so intermediate directories of a
+    /// deep path count too.
+    pub(crate) fn record_dir_use(&self, path: &Path) {
+        self.service
+            .record_frecency(&format!("dir:{}", path.display()));
+    }
+
     /// Record one completed minibuffer choice in the frecency
-    /// stats (prescient-style): the selected command/file/dir or
-    /// buffer, or the typed path for find-file/dired accepts with
-    /// the input row selected. Keys match `payload_frecency_key`.
+    /// stats: commands, and save-as targets (a write counts as
+    /// use). File opens and directory shows are recorded
+    /// centrally by `record_file_use`/`record_dir_use` at the
+    /// open/show call sites, so they are not repeated here.
     pub(crate) fn record_minibuffer_use(
         &mut self,
         mode: MiniMode,
@@ -366,48 +385,26 @@ impl WorkspaceView {
             let mb = self.minibuffer.read(cx);
             (mb.state.accept(), mb.state.input_selected)
         };
-        let dir_key = |p: &Path| {
-            let dir = if p.is_dir() {
-                Some(p.to_path_buf())
-            } else {
-                p.parent().map(|d| d.to_path_buf())
-            };
-            dir.map(|d| format!("dir:{}", d.display()))
-        };
+        // Save-as directory targets fall through to
+        // `enter_find_dir`/`show_dir_in_files`, which record the
+        // directory centrally; only actual file targets are
+        // recorded here.
         let key = match &payload {
             Some(Payload::Command(name)) => Some(format!("cmd:{name}")),
-            Some(Payload::FilePath(p)) if mode == MiniMode::FindDir => dir_key(p),
-            Some(Payload::FilePath(p)) => Some(format!("file:{}", p.display())),
-            Some(Payload::DirPath(p)) => Some(format!("dir:{}", p.display())),
-            Some(Payload::BufferId(id)) => {
-                let id = *id;
-                self.editors
-                    .iter()
-                    .find(|e| e.read(cx).buffer.id == id)
-                    .and_then(|e| e.read(cx).buffer.path.clone())
-                    .map(|p| format!("file:{}", p.display()))
+            Some(Payload::FilePath(p)) if mode == MiniMode::SaveAs && !p.is_dir() => {
+                Some(format!("file:{}", p.display()))
             }
-            _ if mode == MiniMode::FindDir => {
+            _ if mode == MiniMode::SaveAs && (input_selected || payload.is_none()) => {
                 let p = crate::nav::resolve_typed_path(
                     input,
                     &self.find_base_dir.clone(),
                     &dirs_home(),
                 );
-                dir_key(&p)
-            }
-            _ if matches!(mode, MiniMode::FindFile | MiniMode::SaveAs)
-                && (input_selected || payload.is_none()) =>
-            {
-                let p = crate::nav::resolve_typed_path(
-                    input,
-                    &self.find_base_dir.clone(),
-                    &dirs_home(),
-                );
-                Some(if p.is_dir() {
-                    format!("dir:{}", p.display())
+                if p.is_dir() {
+                    None
                 } else {
-                    format!("file:{}", p.display())
-                })
+                    Some(format!("file:{}", p.display()))
+                }
             }
             _ => None,
         };

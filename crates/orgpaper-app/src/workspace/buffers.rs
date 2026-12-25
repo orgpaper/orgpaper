@@ -106,6 +106,7 @@ impl WorkspaceView {
                 return;
             }
         };
+        self.record_file_use(&canon);
         self.display_buffer(buf_idx, cx);
         self.jump_to_search(&search, cx);
         self.expand_dirs_to(&canon);
@@ -137,6 +138,7 @@ impl WorkspaceView {
                 return;
             }
         };
+        self.record_file_use(&canon);
         if let Some(w) = self.window_of_buffer(buf_idx) {
             self.win_focus = w;
             self.ensure_pane_editors(cx);
@@ -176,6 +178,7 @@ impl WorkspaceView {
                 return;
             }
         };
+        self.record_file_use(&canon);
         if self.focused_editor().read(cx).buffer.is_scratch() {
             let win = self.focused_leaf();
             self.set_leaf_buffer(win, buf_idx);

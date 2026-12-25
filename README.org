@@ -81,7 +81,7 @@ The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces, rena
 | =config_dir/orgpaper/init.org=   | first launch, if missing         | settings; the rendered default documents every configuration key      |
 | =config_dir/orgpaper/welcome.org= | first launch, if missing        | welcome document; pinned in the sidebar, never rewritten afterwards   |
 | =config_dir/orgpaper/pinned.txt= | sidebar pin changes in the UI    | pinned files, merged after the =pinned_docs= setting                  |
-| =data_dir/orgpaper/frecency.tsv= | file opens                       | frecency ranking used to sort =C-x C-f=, =M-x= and etc candidates                    |
+| =data_dir/orgpaper/frecency.tsv= | file opens and directory navigation | frecency ranking used to sort =C-x C-f=, =M-x= and other candidates (commands, files, directories) |
 | =data_dir/orgpaper/index.sqlite= | indexing                         | search and query cache; never a source of truth                       |
 
 On Linux, the desktop entry registers an =org-protocol= URL handler. Browsers and scripts can open ~org-protocol://capture?template=<key>&url=...&title=...&body=...~ URLs, which are forwarded to the running instance over a local Unix socket and processed by the capture pipeline.

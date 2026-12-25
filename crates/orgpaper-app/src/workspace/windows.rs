@@ -401,6 +401,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(p) = self
+            .editors
+            .get(buf_idx)
+            .and_then(|e| e.read(cx).buffer.path.clone())
+        {
+            self.record_file_use(&p);
+        }
         if let Some(w) = self.window_of_buffer(buf_idx) {
             self.focus_pane(w, window, cx);
             return;
