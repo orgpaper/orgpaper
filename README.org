@@ -6,6 +6,20 @@ Org Paper is a WYSIWYG editor for plain =.org= files with an integrated agenda f
 
 Files on disk are always the source of truth. The SQLite index only speeds up searches and queries. Org Paper never regenerates files from an AST, so existing text and formatting are preserved. Emacs can work with the same files at the same time: a file watcher picks up external changes, writes are checked against file hashes, and Emacs =.#= lock files are respected.
 
+[[https://github.com/user-attachments/assets/c7a25cd9-296d-4a5e-b53f-a90b4ac49aed?.png]]
+
+*Hearders and lists*:
+
+[[https://github.com/user-attachments/assets/3fa459a3-a5d8-49f0-90bd-b3ecb569560f?.png]]
+
+*Tables*:
+
+[[https://github.com/user-attachments/assets/fae20ec8-c966-44bf-8b2e-3249cd0d0f67?.png]]
+
+*Source blocks and inline*:
+
+[[https://github.com/user-attachments/assets/3cce5651-93b3-41d3-96d0-3cc7bccb1319?.png]]
+
 * Repositories
 
 | Repository      | Description                                                                                                                                                        |
@@ -82,6 +96,7 @@ The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces, rena
 | =config_dir/orgpaper/welcome.org= | first launch, if missing        | welcome document; pinned in the sidebar, never rewritten afterwards   |
 | =config_dir/orgpaper/pinned.txt= | sidebar pin changes in the UI    | pinned files, merged after the =pinned_docs= setting                  |
 | =data_dir/orgpaper/frecency.tsv= | file opens and directory navigation | frecency ranking used to sort =C-x C-f=, =M-x= and other candidates (commands, files, directories) |
+| =data_dir/orgpaper/window-state.toml= | window resizes and maximizes | main window size (and maximized state) restored on the next launch |
 | =data_dir/orgpaper/index.sqlite= | indexing                         | search and query cache; never a source of truth                       |
 
 On Linux, the desktop entry registers an =org-protocol= URL handler. Browsers and scripts can open ~org-protocol://capture?template=<key>&url=...&title=...&body=...~ URLs, which are forwarded to the running instance over a local Unix socket and processed by the capture pipeline.
