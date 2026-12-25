@@ -288,6 +288,7 @@ pub(super) fn block_rel_key(block: BlockClass, line_start: usize) -> (u8, u8, i6
         BlockClass::Planning { entry_start } => (1, 0, entry_start as i64 - line_start as i64),
         BlockClass::Table { table_start } => (2, 0, table_start as i64 - line_start as i64),
         BlockClass::Keyword => (3, 0, 0),
+        BlockClass::TitleKeyword => (21, 0, 0),
         BlockClass::SrcHeader => (4, 0, 0),
         BlockClass::SrcBody => (5, 0, 0),
         BlockClass::DrawerHeader => (6, 0, 0),

@@ -26,7 +26,8 @@ Markers are hidden Typora-style and revealed when the caret or selection touches
 | =DrawerHeader= / =DrawerBody= | =:NAME:= / =:END:= lines muted; body muted mono                        | Full (fold); CLOCK lines get clock chips    |
 | =Table=                     | table lines handed to the table widget                             | Full (widget, below)                        |
 | =HorizontalRule=            | 5+ dashes only (text test, not CST)                                | faint empty line (hidden unless reveal-all) |
-| =Keyword=                   | every =#+KEY:= line                                                  | key muted, value mono muted; `#+RESULTS:` gets a chip |
+| =Keyword=                   | every =#+KEY:= line except =#+TITLE:=                                | key muted, value mono muted; `#+RESULTS:` gets a chip |
+| =TitleKeyword=              | =#+TITLE:= lines                                                     | key muted, value in heading style (bold, heading ink); whole line at the second-level heading size |
 | =GreaterBlock= / =CenterBlock= | quote/center/special/verse block lines                            | left bar + 12px indent; begin line is a label chip (` Note `, warning/tip colored) only while the caret is outside the block (raw `#+begin_…` inside), end line mono raw text at meta size; center lines centered in live mode only (no bar); foldable |
 | =CommentBlock=              | =#+BEGIN_COMMENT= … =#+END_COMMENT=                                 | header like src; body muted mono            |
 | =ExportBlock=               | =#+BEGIN_EXPORT= … =#+END_EXPORT=                                   | header like src; body highlighted like src (raw, never exported) |

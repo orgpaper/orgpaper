@@ -142,6 +142,9 @@ pub enum BlockClass {
         entry_start: usize,
     },
     Keyword,
+    /// `#+TITLE:` line: rendered at the second-level heading size,
+    /// value in the heading style; the key stays muted meta text.
+    TitleKeyword,
     SrcHeader,
     SrcBody,
     DrawerHeader,
@@ -888,6 +891,38 @@ mod tests {
             dec.lines[0].segs
         );
         assert_eq!(dec.lines[1].block, BlockClass::FixedWidth);
+    }
+
+    #[test]
+    fn title_keyword_is_heading_sized_anywhere() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "#+title: Doc title\n#+AUTHOR: Someone\n\n* Head\n#+TITLE: Later\n";
+        let (dec, _) = build(src, &cfg, src.len(), (src.len(), src.len()), today, false);
+        assert_eq!(dec.lines[0].block, BlockClass::TitleKeyword);
+        assert_eq!(dec.lines[1].block, BlockClass::Keyword);
+        // The later TITLE (outside the preamble) is sized the same.
+        assert_eq!(dec.lines[4].block, BlockClass::TitleKeyword);
+        // Display text is the raw line; the value carries the
+        // heading style, the key stays muted.
+        let disp: String = dec.lines[0].segs.iter().map(|s| s.display.as_str()).collect();
+        assert_eq!(disp, "#+title: Doc title");
+        assert!(
+            dec.lines[0]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::Heading(2) && s.display == " Doc title"),
+            "{:?}",
+            dec.lines[0].segs
+        );
+        assert!(
+            dec.lines[0]
+                .segs
+                .iter()
+                .any(|s| s.style == RunStyle::Muted && s.display == "#+title:"),
+            "{:?}",
+            dec.lines[0].segs
+        );
     }
 
     #[test]

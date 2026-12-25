@@ -46,6 +46,8 @@ impl EditorView {
             | BlockClass::CommentLine
             | BlockClass::ClockLine => (13.5, 20.0),
             BlockClass::Keyword => (13.5, 20.0),
+            // `#+TITLE:` lines size like a second-level heading.
+            BlockClass::TitleKeyword => (21.0, 21.0 * 1.35),
             BlockClass::Planning { .. } => (15.0, 22.0),
             BlockClass::HorizontalRule => (13.0, 18.0),
             _ => (16.0, 24.0),

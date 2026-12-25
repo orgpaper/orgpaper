@@ -246,7 +246,9 @@ pub(super) fn header_line_segs(ls: usize, le: usize, text: &str, reveal: RevealC
 }
 
 /// `#+KEY: value` line: key muted, value monospace muted. A
-/// `#+RESULTS:` line gets a chip for the keyword itself.
+/// `#+RESULTS:` line gets a chip for the keyword itself. A
+/// `#+TITLE:` value is heading-styled (bold, heading ink) and its
+/// line is sized like a second-level heading (`TitleKeyword`).
 pub(super) fn keyword_segs(
     store: &DecoStore,
     doc: &Document,
@@ -295,11 +297,16 @@ pub(super) fn keyword_segs(
         RunStyle::Muted,
     )];
     if ci + 1 < text.len() {
+        let value_style = if kw.is_some_and(|k| k.key_eq("title")) {
+            RunStyle::Heading(2)
+        } else {
+            RunStyle::MetaMono
+        };
         segs.push(Seg::plain(
             ls + ci + 1,
             le,
             &text[ci + 1..],
-            RunStyle::MetaMono,
+            value_style,
         ));
     }
     segs

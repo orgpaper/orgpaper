@@ -130,8 +130,18 @@ pub(super) fn classify_line(
         // A `#+TBLFM:` line gets its Recalculate button painted at
         // the right edge of the line by the editor (keyed off
         // `store.tblfm_lines`), so the line's own text is untouched.
+        // `#+TITLE:` gets its own class so the line sizes like a
+        // second-level heading (see `font_size_for`).
+        let is_title = store
+            .keyword_by_line
+            .get(&ls)
+            .is_some_and(|k| k.key_eq("title"));
         (
-            BlockClass::Keyword,
+            if is_title {
+                BlockClass::TitleKeyword
+            } else {
+                BlockClass::Keyword
+            },
             keyword_segs(store, doc, ls, le, reveal),
         )
     } else if store.fixed_width_lines.contains(&ls) {
