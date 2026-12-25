@@ -358,11 +358,19 @@ impl WorkspaceView {
 
     /// Record a file opening in the frecency stats (prescient-
     /// style). Centralized here so every open path (find-file,
-    /// sidebar, agenda, links, search entries, buffer switch)
-    /// counts exactly once; keys match `payload_frecency_key`.
+    /// sidebar, agenda, links, search entries) counts exactly
+    /// once (persisted); keys match `payload_frecency_key`.
     pub(crate) fn record_file_use(&self, path: &Path) {
         self.service
             .record_frecency(&format!("file:{}", path.display()));
+    }
+
+    /// Session-only counterpart for buffer switching (`C-x b`):
+    /// boosts the buffer's file for the rest of this launch without
+    /// writing to `frecency.tsv`, so restarts are unaffected.
+    pub(crate) fn record_file_use_session(&self, path: &Path) {
+        self.service
+            .record_frecency_session(&format!("file:{}", path.display()));
     }
 
     /// Directory counterpart of [`Self::record_file_use`]:

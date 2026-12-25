@@ -167,6 +167,23 @@ pub fn now_utc() -> Now {
     now_at(unix_now_secs(), 0)
 }
 
+/// One prescient-style frecency bump: decay every count by 0.99,
+/// increment `key`, stamp it now, prune to the 1000 strongest keys.
+fn bump_frecency(map: &mut HashMap<String, (f64, i64)>, key: &str, now: i64) {
+    for v in map.values_mut() {
+        v.0 *= 0.99;
+    }
+    let e = map.entry(key.to_string()).or_insert((0.0, 0));
+    e.0 += 1.0;
+    e.1 = now;
+    if map.len() > 1000 {
+        let mut rows: Vec<(String, f64)> = map.iter().map(|(k, v)| (k.clone(), v.0)).collect();
+        rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let keep: HashSet<&str> = rows[..1000].iter().map(|(k, _)| k.as_str()).collect();
+        map.retain(|k, _| keep.contains(k.as_str()));
+    }
+}
+
 pub struct OrgService {
     /// RwLock so the settings file (`init.org`) can be reloaded live
     /// after the user saves it, without restarting the app.
@@ -186,7 +203,12 @@ pub struct OrgService {
     known_dirty: Mutex<HashSet<PathBuf>>,
     /// Minibuffer frecency stats (prescient-style): key (`cmd:<name>`,
     /// `file:<path>`, `dir:<path>`) -> (decayed count, last use unix).
+    /// Persisted to `frecency.tsv`.
     frecency: Mutex<HashMap<String, (f64, i64)>>,
+    /// Session-only frecency layer (buffer switching via `C-x b`):
+    /// boosts ranking within this launch only — never written to
+    /// disk, so it cannot outlive the session.
+    frecency_session: Mutex<HashMap<String, (f64, i64)>>,
     /// `#+TITLE:` cache for files outside the index (find-file
     /// browsing any directory): path -> ((mtime secs, mtime
     /// nanos, len), title). Invalidated by stamp mismatch.
@@ -231,6 +253,7 @@ impl OrgService {
             _protocol_thread: Mutex::new(None),
             known_dirty: Mutex::new(HashSet::new()),
             frecency: Mutex::new(frecency),
+            frecency_session: Mutex::new(HashMap::new()),
             doc_title_cache: Mutex::new(HashMap::new()),
             first_run_welcome,
         })
@@ -332,11 +355,24 @@ impl OrgService {
     /// key (`cmd:<name>`, `file:<path>`, `dir:<path>`) -> (count,
     /// last-used unix seconds). The count decays on every recorded
     /// use (prescient-style), so recent choices outrank stale ones.
+    /// Session-only entries are merged over the persisted stats
+    /// (counts add, last-used takes the newer stamp).
     pub fn frecency_snapshot(&self) -> HashMap<String, (f64, i64)> {
-        self.frecency
+        let mut out = self
+            .frecency
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .clone();
+        let session = self
+            .frecency_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for (key, (count, last)) in session.iter() {
+            let e = out.entry(key.clone()).or_insert((0.0, 0));
+            e.0 += *count;
+            e.1 = e.1.max(*last);
+        }
+        out
     }
 
     /// Record one minibuffer choice: decay every count by 0.99,
@@ -346,22 +382,25 @@ impl OrgService {
         if key.is_empty() {
             return;
         }
-        let now = unix_now_secs();
         let path = self.locations.frecency_file();
         let mut map = self.frecency.lock().unwrap_or_else(|p| p.into_inner());
-        for v in map.values_mut() {
-            v.0 *= 0.99;
-        }
-        let e = map.entry(key.to_string()).or_insert((0.0, 0));
-        e.0 += 1.0;
-        e.1 = now;
-        if map.len() > 1000 {
-            let mut rows: Vec<(String, f64)> = map.iter().map(|(k, v)| (k.clone(), v.0)).collect();
-            rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let keep: HashSet<&str> = rows[..1000].iter().map(|(k, _)| k.as_str()).collect();
-            map.retain(|k, _| keep.contains(k.as_str()));
-        }
+        bump_frecency(&mut map, key, unix_now_secs());
         let _ = crate::config::save_frecency(&path, &map);
+    }
+
+    /// Session-only counterpart of [`Self::record_frecency`]:
+    /// same decay/prune, but never persisted — used for buffer
+    /// switching (`C-x b`), which should boost a buffer for the
+    /// rest of this launch only, not across restarts.
+    pub fn record_frecency_session(&self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        let mut map = self
+            .frecency_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        bump_frecency(&mut map, key, unix_now_secs());
     }
 
     pub fn now_datetime(&self) -> DateTime {
@@ -487,6 +526,28 @@ mod tests {
         let loaded = crate::config::load_frecency(&svc.locations().frecency_file());
         assert_eq!(loaded["cmd:b"].0, 1.0);
         assert!((loaded["cmd:a"].0 - snap["cmd:a"].0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn frecency_session_boosts_snapshot_but_never_persists() {
+        // Buffer switching (C-x b) records into the session layer:
+        // it must boost the in-memory snapshot (over the persisted
+        // count) yet leave frecency.tsv untouched, so a restart
+        // starts from the persisted ranking only.
+        let dir = tempdir("frecency-session");
+        let svc = test_service(&dir);
+        svc.record_frecency("file:/d/a.org");
+        svc.record_frecency_session("file:/d/a.org");
+        svc.record_frecency_session("file:/d/a.org");
+        svc.record_frecency_session("file:/d/b.org");
+        let snap = svc.frecency_snapshot();
+        // Persisted a=1 (before session records it was decayed by
+        // later persisted bumps only); session adds ~1.99 on top.
+        assert!(snap["file:/d/a.org"].0 > 1.9, "{snap:?}");
+        assert_eq!(snap["file:/d/b.org"].0, 1.0);
+        let loaded = crate::config::load_frecency(&svc.locations().frecency_file());
+        assert!(!loaded.contains_key("file:/d/b.org"), "{loaded:?}");
+        assert!(loaded["file:/d/a.org"].0 < snap["file:/d/a.org"].0);
     }
 
     fn tempdir(tag: &str) -> PathBuf {

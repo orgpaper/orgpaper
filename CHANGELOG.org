@@ -14,7 +14,7 @@ The file is written in Org syntax, like the rest of the project documentation (=
 *** Changed
 
 - The =org-protocol= Unix socket now lives in =$XDG_RUNTIME_DIR/orgpaper/org-protocol.sock= (with a temp-dir fallback) instead of the data dir. It does not outlive the login session, is reachable only by the same user (directory =0700=, socket =0600=), and a second launch no longer unlinks a live instance's socket.
-- Frecency recording now matches its documentation: every file open (sidebar, agenda, links, search entries, buffer switch) and every directory entered in find-file, including intermediate directories reached with =TAB=, counts toward the candidate ranking in =frecency.tsv=.
+- Frecency recording now matches its documentation: every file open (sidebar, agenda, links, search entries) and every directory entered in find-file, including intermediate directories reached with =TAB=, counts toward the candidate ranking in =frecency.tsv=. Buffer switching (=C-x b=) boosts the ranking for the current session only and is not persisted.
 - =#+TITLE:= is now used: the titlebar shows it instead of the file name when present, find-file candidates show it in a title column, and find-file, buffer-switch and entry-search queries match it below filename matches. Minibuffer queries are tokenized on spaces, so =W = and =w come= both reach =WELCOME.org=. The SQLite index schema moved to version 5 (per-file =#+TITLE:=) and rebuilds on the next launch.
 - Context menus (editor, agenda rows, Files) support keyboard navigation: Up/Down move through the items (separators and disabled rows are skipped), Enter or Space activates, Right drills into a submenu, Left goes back, Esc closes — in the popup window and in the in-window fallback alike.
 

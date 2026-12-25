@@ -406,7 +406,9 @@ impl WorkspaceView {
             .get(buf_idx)
             .and_then(|e| e.read(cx).buffer.path.clone())
         {
-            self.record_file_use(&p);
+            // Buffer switching boosts frecency for this session
+            // only; it must not persist across restarts.
+            self.record_file_use_session(&p);
         }
         if let Some(w) = self.window_of_buffer(buf_idx) {
             self.focus_pane(w, window, cx);
