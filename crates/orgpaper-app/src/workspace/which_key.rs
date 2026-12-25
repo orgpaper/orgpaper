@@ -235,4 +235,34 @@ impl WorkspaceView {
         }
         panel.into_any_element()
     }
+    pub(super) fn note_pending_started(&mut self, cx: &mut Context<Self>) {
+        let pending_now = self.keymap.pending_chords();
+        if pending_now != self.which_prefix {
+            self.which_prefix = pending_now;
+            self.which_page = 0;
+        }
+        if self.which_since.is_none() {
+            self.which_since = Some(Instant::now());
+        }
+        self.which_gen += 1;
+        let generation = self.which_gen;
+        let pending = self.keymap.pending_chords();
+        cx.spawn(
+            async move |this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.which_gen == generation
+                        && ws.keymap.pending_chords() == pending
+                        && !pending.is_empty()
+                    {
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
+        cx.notify();
+    }
 }
