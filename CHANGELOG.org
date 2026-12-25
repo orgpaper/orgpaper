@@ -17,6 +17,18 @@ The file is written in Org syntax, like the rest of the project documentation (=
 - Frecency recording now matches its documentation: every file open (sidebar, agenda, links, search entries) and every directory entered in find-file, including intermediate directories reached with =TAB=, counts toward the candidate ranking in =frecency.tsv=. Buffer switching (=C-x b=) boosts the ranking for the current session only and is not persisted.
 - =#+TITLE:= is now used: the titlebar shows it instead of the file name when present, find-file candidates show it in a title column, and find-file, buffer-switch and entry-search queries match it below filename matches. Minibuffer queries are tokenized on spaces, so =W = and =w come= both reach =WELCOME.org=. The SQLite index schema moved to version 5 (per-file =#+TITLE:=) and rebuilds on the next launch.
 - Context menus (editor, agenda rows, Files) support keyboard navigation: Up/Down move through the items (separators and disabled rows are skipped), Enter or Space activates, Right drills into a submenu, Left goes back, Esc closes — in the popup window and in the in-window fallback alike.
+- =#+TITLE:= lines are rendered at the second-level heading size, with the title text in the heading style (bold, heading ink). The =#+TITLE:= key itself stays muted meta text. This applies to every =#+TITLE:= line in the file, not only the document title in the preamble.
+- The generated =init.org= template is written as a settings document with documented tables (agenda command fields, Behavior keys), and the Behavior keys are written in the order of that table.
+- The which-key listing advertises =C-c C-c= (table recalculation) anywhere inside a table, the popup title carries an active prefix argument (=C-u 4 C-c …=), and pausing after a bare =C-u= shows a hint panel explaining how the argument continues.
+
+*** Fixed
+
+- Saving an invalid =init.org= now echoes a one-line summary (=line L, column C: message=) in the error tone, with the full TOML diagnostic (snippet included) as the echo message's tooltip. Previously the whole multi-line error was squeezed into the one-line echo area in the muted tone.
+- Repeated =C-u= presses and long digit prefix arguments no longer overflow and panic: the argument arithmetic saturates, and an unconsumed prefix argument is dropped instead of swallowing later input.
+- Agenda downward motion keeps the selected row itself in view: the last row of a view is reachable by keyboard again, not only by mouse scrolling.
+- The caret advances over a typed trailing space in a narrow wrapped table cell instead of being clamped to the last word's end.
+- Down/=C-n= no longer sticks at wrapped-paragraph boundaries when the fractional line height rounded back to the same visual row.
+- Context menus open with no row active: the first Down selects the first row and the first Up the last, and Enter/Space/Right activate nothing before the first arrow key.
 
 ** [[compare:v0.9.1...v0.9.2][0.9.2]] -- 2026-12-25
 

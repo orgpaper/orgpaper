@@ -955,9 +955,15 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         }
     }
 
-    // Behavior block: the remaining core settings, one key per line.
+    // Behavior block: the remaining core settings, one key per line,
+    // in the order of the documentation table in `init.org.j2`
+    // (* Behavior).
     let mut behavior_toml = String::new();
     behavior_toml.push_str(&one("org-log-done", &cfg.core.org_log_done));
+    behavior_toml.push_str(&one("log_into_drawer", &cfg.core.log_into_drawer));
+    behavior_toml.push_str(&one("log_state_time", &cfg.core.log_state_time));
+    behavior_toml.push_str(&one("log_repeat", &cfg.core.log_repeat));
+    behavior_toml.push_str(&one("clock_out_when_done", &cfg.core.clock_out_when_done));
     behavior_toml.push_str(&one(
         "deadline_warning_days",
         &cfg.core.deadline_warning_days,
@@ -965,8 +971,6 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
     behavior_toml.push_str(&one("future_repeats", &cfg.core.future_repeats));
     behavior_toml.push_str(&one("agenda_dedup", &cfg.core.agenda_dedup));
     behavior_toml.push_str(&one("agenda_span", &cfg.core.agenda_span));
-    behavior_toml.push_str(&one("log_into_drawer", &cfg.core.log_into_drawer));
-    behavior_toml.push_str(&one("log_state_time", &cfg.core.log_state_time));
     behavior_toml.push_str(&one("stuck_match", &cfg.core.stuck_match));
     behavior_toml.push_str(&one("stuck_next", &cfg.core.stuck_next));
     behavior_toml.push_str(&one("tag_inheritance", &cfg.core.tag_inheritance));
@@ -978,8 +982,6 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         Some(n) => behavior_toml.push_str(&one("align_tags_column", &n)),
         None => behavior_toml.push_str("# align_tags_column = -77\n"),
     }
-    behavior_toml.push_str(&one("log_repeat", &cfg.core.log_repeat));
-    behavior_toml.push_str(&one("clock_out_when_done", &cfg.core.clock_out_when_done));
     behavior_toml.push_str(&one("fold_drawers", &cfg.core.fold_drawers));
     behavior_toml.push_str(&one(
         "todo_hierarchical_statistics",
@@ -1482,7 +1484,7 @@ mod tests {
         assert!(rendered.contains("# agenda_key"), "{rendered}");
         assert!(
             rendered.contains(
-                "Save the file to apply changes. In Emacs mode, press =C-x C-s= (=Ctrl-X=, then =Ctrl-S=). Subsequent shortcuts use the selected keymap profile."
+                "Save the file to apply changes. The save key follows the profile: =C-x C-s="
             ),
             "{rendered}"
         );
@@ -1508,6 +1510,44 @@ mod tests {
         );
         let reparsed2: AppConfig = toml::from_str(&merge_org_toml_blocks(&rendered2)).unwrap();
         assert_eq!(reparsed2.sidebar_key.as_deref(), Some("C-c s"));
+    }
+
+    #[test]
+    fn behavior_keys_follow_the_documented_table_order() {
+        // The order is the table in `templates/init.org.j2`
+        // (* Behavior); keep the rendered block and the table in sync.
+        let keys = [
+            "org-log-done",
+            "log_into_drawer",
+            "log_state_time",
+            "log_repeat",
+            "clock_out_when_done",
+            "deadline_warning_days",
+            "future_repeats",
+            "agenda_dedup",
+            "agenda_span",
+            "stuck_match",
+            "stuck_next",
+            "tag_inheritance",
+            "tags_exclude_from_inheritance",
+            "align_tags_column",
+            "fold_drawers",
+            "todo_hierarchical_statistics",
+            "checkbox_hierarchical_statistics",
+        ];
+        let rendered = render_init_org(&AppConfig::default());
+        let mut last = 0usize;
+        for key in keys {
+            // The commented-out default form counts for this key.
+            let plain = format!("\n{key} =");
+            let commented = format!("\n# {key} =");
+            let pos = rendered[last..]
+                .find(&plain)
+                .map(|p| last + p)
+                .or_else(|| rendered[last..].find(&commented).map(|p| last + p))
+                .unwrap_or_else(|| panic!("{key} missing after offset {last}:\n{rendered}"));
+            last = pos + key.len();
+        }
     }
 
     #[test]

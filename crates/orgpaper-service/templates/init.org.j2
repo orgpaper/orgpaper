@@ -1,26 +1,24 @@
 #+title: Org Paper settings
 #+version: {{ version }}
 
-Use =M-x org-paper-show-init-example= to view an example in a split buffer.
+This file is the settings file. It's an ordinary Org file with TOML blocks: edit the =toml= blocks, save, and the settings apply. Use =M-x org-paper-show-init-example= to see the default configuration in a split buffer; the example shows the defaults values.
 
-Edit the =toml= blocks below and save with =C-x C-s=. Changes take effect immediately. All blocks are merged into a single configuration.
+Lines that start with =# = inside a =toml= block are commented out. Remove the leading =# = to activate such a key.
 
 * Appearance
-
-Choose the color theme.
-
-#+begin_src toml
-theme = "{{ theme }}"
-#+end_src
 
 Available themes:
 - =paper= (light)
 - =graphite= (dark)
 - =system= (follow the system appearance)
 
+#+begin_src toml
+theme = "{{ theme }}"
+#+end_src
+
 * Files
 
-=org_dir= is the directory used for Org files. =startup_doc= is opened at launch instead of the scratch buffer.
+=org_dir= is the directory used for Org files. =startup_doc= is opened at launch instead of the scratch buffer. It is commented out until you set a path.
 
 =find_file_dir= sets the starting directory for =C-x C-f= when the current buffer has no file. Defaults to =$HOME=.
 
@@ -52,26 +50,24 @@ recent_files = {{ recent_files }}
 
 The keymap profile determines the keyboard shortcuts. =emacs= (the default) uses Emacs-style keys. =system= uses the platform convention: Cmd on macOS, Ctrl elsewhere. See the repository's =docs/keybindings.org= for the full table of both profiles.
 
-=sidebar_key= toggles the Files sidebar. =inspector_key= toggles the inspector. =agenda_key= toggles the agenda panel. None of them has a keybinding unless you set one here explicitly. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=).
-
-Save the file to apply changes. In Emacs mode, press =C-x C-s= (=Ctrl-X=, then =Ctrl-S=). Subsequent shortcuts use the selected keymap profile.
+=sidebar_key= toggles the Files sidebar. =inspector_key= toggles the inspector. =agenda_key= opens the agenda dispatcher. None of them has a keybinding unless you set one here explicitly. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere).
 
 #+begin_src toml
 keymap_profile = "{{ keymap_profile }}"
 {{ sidebar_key }}{{ inspector_key }}{{ agenda_key }}#+end_src
 
+Save the file to apply changes. The save key follows the profile: =C-x C-s= (press =Crtl-X= and then =Ctrl-S=) in the Emacs profile, =Cmd+S= / =Ctrl+S= in the system profile. Once the profile is set, the rest of this file is edited with the keys of that profile.
+
 * Spelling
 
-Default dictionaries used when a file does not specify
-its own languages.
+Default dictionaries used when a file does not specify its own languages.
 
 #+begin_src toml
 {{ spell_languages }}#+end_src
 
 ** Language selection
 
-A file can set its spelling languages with =#+SPELL_LANGUAGES=. This takes priority over
-=#+LANGUAGE=, which is treated as a language hint.
+A file can set its spelling languages with =#+SPELL_LANGUAGES=. This takes priority over =#+LANGUAGE=, which is treated as a language hint.
 
 For example:
 
@@ -96,7 +92,17 @@ On Linux, personal dictionaries live under =$XDG_CONFIG_HOME= (default =~/.confi
 #+begin_src toml
 {{ spell_path }}#+end_src
 
-Example: src_toml{spell_path = { en_US = "/path/to/en_US.dic", uk_UA = "/path/to/uk_UA.dic" }} or src_toml{spell_path = "/path/to/dicts/"}.
+The map form:
+
+#+begin_example toml
+# spell_path = { en_US = "/path/to/en_US.dic", uk_UA = "/path/to/uk_UA.dic" }
+#+end_example
+
+The directory form:
+
+#+begin_example toml
+# spell_path = "/path/to/dicts/"
+#+end_example
 
 *Saving language changes*
 
@@ -113,9 +119,20 @@ Example: src_toml{spell_path = { en_US = "/path/to/en_US.dic", uk_UA = "/path/to
 
 =agenda_files= lists the files searched by the agenda. Paths are relative to =org_dir= unless they are absolute.
 
-=agenda_key= opens the agenda dispatcher (see Keybindings above).
+Custom agenda commands appear in the dispatcher beside the built-in views. Each =[[agenda_command]]= table has these fields:
 
-Custom agenda commands appear in the dispatcher beside the built-in views. Types are =agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming= and =block= (with =parts=). =match= is a matcher expression. Settings override the global behavior keys for that section. The =[[agenda_command]]= tables are written at the end of this file.
+| Field       | Meaning                                                                    |
+|-------------+----------------------------------------------------------------------------|
+| =key=       | one-letter dispatcher key                                                  |
+| =name=      | view title shown in the panel header                                       |
+| =type=      | =agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming=, or =block= |
+| =match=     | matcher expression (types =tags=, =tags-todo=, =search=, =stuck=)          |
+| =span=      | override of the agenda span for this section                               |
+| =start-day= | day offset from today where the span starts                                |
+| =settings=  | per-section overrides: =dedup=, =warning-days=, =future-repeats=, =show-done= |
+| =parts=     | sub-tables for =type = "block"=; each part is one section of the block     |
+
+A =block= command concatenates the sections of its =parts= under one key.
 
 #+begin_src toml
 agenda_files = {{ agenda_files }}
@@ -123,23 +140,45 @@ agenda_files = {{ agenda_files }}
 
 * Behavior
 
-These settings control how Org Paper handles entries, timestamps, tags and completed tasks.
+These settings control how Org Paper handles entries, timestamps, tags and completed tasks. Each key is documented where it is written; the table sums up the whole block.
+
+| Key                                | Meaning                                                                    |
+|------------------------------------+----------------------------------------------------------------------------|
+| =org-log-done=                     | =none= (default), =time= (write =CLOSED:= on done), =note= (also prompt for a state-change note) |
+| =log_into_drawer=                  | store state-change notes and clocks in a =:LOGBOOK:= drawer                 |
+| =log_state_time=                   | include the timestamp in state-change notes                                 |
+| =log_repeat=                       | stamp =LAST_REPEAT:= when a repeater fires                                  |
+| =clock_out_when_done=              | clock out the running clock when the entry enters a done state              |
+| =deadline_warning_days=            | how early an upcoming deadline appears in the agenda (default 14)           |
+| =future_repeats=                   | =all= (default), =next= or =none=; which future repeater occurrences the agenda shows |
+| =agenda_dedup=                     | collapse the scheduled and deadline rows of one entry into one row (default on; Emacs default is off) |
+| =agenda_span=                      | default agenda span: =day=, =week= (default), =fortnight=, =month=, =year= or a number of days |
+| =stuck_match=                      | matcher that selects candidate projects for the stuck view (default =+LEVEL=1=) |
+| =stuck_next=                       | keywords that count as a next action in the stuck view (default =NEXT=)     |
+| =tag_inheritance=                  | tags inherit from parent headings and =#+FILETAGS:=                         |
+| =tags_exclude_from_inheritance=    | tags that never inherit                                                     |
+| =align_tags_column=                | column to align tags at (like =org-tags-column=); commented =off= by default |
+| =fold_drawers=                     | drawers start folded in the editor (default on; Emacs default is off)       |
+| =todo_hierarchical_statistics=     | parent TODO cookies count their subtree                                     |
+| =checkbox_hierarchical_statistics= | parent checkbox cookies count their subtree                                 |
 
 #+begin_src toml
 {{ behavior }}#+end_src
 
 * TODOs
 
-Set the default priority for new entries. =todo= defines the TODO keywords and their order; each sequence has active and done states, and the =[[todo]]= tables are written at the end of this file.
+=priority_default= is the effective priority of any heading without a =[#X]= cookie, in the agenda and in the inspector; it is not limited to new entries. =todo= defines the TODO keywords and their order; each sequence has active and done states, and the =[[todo]]= tables are written at the end of this file.
 
 #+begin_src toml
 {{ todo_default }}#+end_src
 
 * Capture
 
-Capture templates define the entries created by the capture command.
+Capture templates define the entries created by the capture command. Capture has no default keybinding: use the Capture button in the mode-line or =M-x org-capture=.
 
 Each template has a single-character key, a name, a target file and a template body. The target file is relative to org_dir unless it is an absolute path. headline is optional.
+
+=capture_id= decides whether captured entries get an =:ID:= property: =off= (default) leaves none, =id= stamps one. Entries can still get IDs on demand with =M-x org-id-get-create=.
 
 Template placeholders are expanded when the entry is captured. The =[[capture_templates]]= tables are written at the end of this file.
 
@@ -148,7 +187,7 @@ Template placeholders are expanded when the entry is captured. The =[[capture_te
 
 TOML root keys must come before any table, so every bare key is above and the tables are collected at the end of this file.
 
-* TODO sequences
+* "TODO" sequences
 
 #+begin_src toml
 {{ todo }}#+end_src
@@ -158,14 +197,16 @@ TOML root keys must come before any table, so every bare key is above and the ta
 #+begin_src toml
 {{ capture }}#+end_src
 {% if agenda_commands %}
+
 * Agenda commands
 
 #+begin_src toml
 {{ agenda_commands }}#+end_src
 {% endif %}
+
 * Syntax highlighting
 
-Source blocks (#+begin_src …) and inline src bodies are highlighted with per-language grammars. =syntax_aliases= maps an Org language name to a grammar name; it is consulted only after a direct grammar match on the language fails. Keys are Org language names (lowercased), values are grammar names. Add, edit or remove entries here and save to apply. A language that resolves to no grammar (and has no working alias) falls back to the language-agnostic naive highlighter.
+Source blocks (=#+begin_src ...=) and inline src bodies (=src_<lang_name>{...}=) are highlighted with per-language grammars. =syntax_aliases= maps an Org language name to a grammar name. It is consulted only after a direct grammar match on the language fails. Keys are Org language names (lowercased), values are grammar names. Add, edit or remove entries here and save to apply. A language that resolves to no grammar (and has no working alias) falls back to the language-agnostic naive highlighter.
 
 #+begin_src toml
 [syntax_aliases]
