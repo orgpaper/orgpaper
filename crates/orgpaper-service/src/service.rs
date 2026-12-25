@@ -275,8 +275,8 @@ impl OrgService {
 
     /// Re-read the settings file and swap it in. Returns the new
     /// config so callers can re-apply theme/core settings.
-    pub fn reload_config(&self) -> Result<AppConfig, String> {
-        let cfg = load_config(&self.locations)?;
+    pub fn reload_config(&self) -> Result<AppConfig, crate::config::ConfigError> {
+        let cfg = crate::config::load_config_detailed(&self.locations)?;
         // Dictionaries are reclained under the new spell_path /
         // personal locations (load diagnostics ride along and are
         // echoed by the caller).

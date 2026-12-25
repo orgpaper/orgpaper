@@ -39,6 +39,7 @@ impl WorkspaceView {
     ) {
         self.status_error = error;
         self.status_chip = None;
+        self.status_detail = None;
         self.status = Some(msg.into());
         self.status_gen += 1;
         let generation = self.status_gen;
@@ -73,6 +74,7 @@ impl WorkspaceView {
                     if ws.status_gen == generation {
                         ws.status = None;
                         ws.status_chip = None;
+                        ws.status_detail = None;
                         ws.status_since = None;
                         cx.notify();
                     }
@@ -81,6 +83,20 @@ impl WorkspaceView {
         )
         .detach();
         cx.notify();
+    }
+
+    /// Echo-area error whose one-line summary is shown in the echo
+    /// area and whose full text rides along as the message tooltip
+    /// (settings parse failures: summary fits one line, the TOML
+    /// snippet stays readable on hover).
+    pub(super) fn set_status_error_with_detail(
+        &mut self,
+        summary: impl Into<String>,
+        detail: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_status_tone(summary, true, cx);
+        self.status_detail = Some(detail.into());
     }
 
     /// Status message with a chip at the right of the echo area.
@@ -316,14 +332,24 @@ impl WorkspaceView {
                 .child(div().text_color(t.accent).child(seq))
                 .child(div().text_color(t.faint).child("…"));
         } else if let Some(msg) = &self.status {
-            row = row.child(
+            let base = || {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
                     .text_color(if self.status_error { t.error } else { t.muted })
-                    .child(msg.clone()),
-            );
+                    .child(msg.clone())
+            };
+            // A summarized status (settings parse error) keeps its
+            // full multi-line text on hover.
+            let msg_div = match &self.status_detail {
+                Some(detail) => base()
+                    .id("echo-message")
+                    .tooltip(tip(detail, t))
+                    .into_any_element(),
+                None => base().into_any_element(),
+            };
+            row = row.child(msg_div);
             if let Some(chip) = &self.status_chip {
                 row = row.child(
                     div()
@@ -358,6 +384,7 @@ impl WorkspaceView {
                                         ws.status = None;
                                         ws.status_chip = None;
                                         ws.status_error = false;
+                                        ws.status_detail = None;
                                         ws.status_since = None;
                                         cx.notify();
                                     });

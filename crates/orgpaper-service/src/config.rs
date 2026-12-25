@@ -1142,16 +1142,78 @@ pub fn ensure_first_run_files(loc: &Locations, cfg: &AppConfig) -> Result<PathBu
     Ok(loc.welcome_file.clone())
 }
 
+/// A settings load failure split for display: `summary` is a single
+/// line fit for the echo area, `detail` is the full diagnostic (for
+/// a TOML parse error, the multi-line snippet) for a tooltip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError {
+    pub summary: String,
+    pub detail: String,
+}
+
+impl ConfigError {
+    fn plain(message: String) -> Self {
+        ConfigError {
+            summary: message.clone(),
+            detail: message,
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Build the display pair for a TOML parse failure: the summary
+/// carries the 1-based line/column of the error span in the merged
+/// TOML document plus the short message; the detail is the full
+/// `toml` diagnostic with its snippet.
+fn toml_config_error(path: &Path, input: &str, e: &toml::de::Error) -> ConfigError {
+    let detail = format!("cannot parse {}: {e}", path.display());
+    let whereabouts = e.span().map(|span| {
+        let start = span.start.min(input.len());
+        let mut line = 1usize;
+        let mut col = 1usize;
+        for ch in input[..start].chars() {
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        format!(" (line {line}, column {col})")
+    });
+    let message: String = e.message().split_whitespace().collect::<Vec<_>>().join(" ");
+    let summary = format!(
+        "cannot parse {}{whereabouts}: {message}",
+        path.display(),
+        whereabouts = whereabouts.as_deref().unwrap_or("")
+    );
+    ConfigError { summary, detail }
+}
+
 pub fn load_config(loc: &Locations) -> Result<AppConfig, String> {
+    load_config_detailed(loc).map_err(|e| e.summary)
+}
+
+/// Like [`load_config`], but keeps the full diagnostic alongside the
+/// one-line summary (see [`ConfigError`]).
+pub fn load_config_detailed(loc: &Locations) -> Result<AppConfig, ConfigError> {
     if loc.init_file.exists() {
-        let text = std::fs::read_to_string(&loc.init_file)
-            .map_err(|e| format!("cannot read {}: {e}", loc.init_file.display()))?;
+        let text = std::fs::read_to_string(&loc.init_file).map_err(|e| {
+            ConfigError::plain(format!("cannot read {}: {e}", loc.init_file.display()))
+        })?;
         let merged = merge_org_toml_blocks(&text);
         if merged.trim().is_empty() {
             return Ok(AppConfig::default());
         }
-        let mut cfg: AppConfig = toml::from_str(&merged)
-            .map_err(|e| format!("cannot parse {}: {e}", loc.init_file.display()))?;
+        let mut cfg: AppConfig =
+            toml::from_str(&merged).map_err(|e| toml_config_error(&loc.init_file, &merged, &e))?;
         // Older generated init.org files carry `capture_templates = []`;
         // treat an empty list as "use the defaults".
         if cfg.capture_templates.is_empty() {
@@ -1239,6 +1301,36 @@ mod tests {
         );
         assert_eq!(doc_title_from_text("#+TITLE:\n* H\n"), None);
         assert_eq!(doc_title_from_text("plain text\n"), None);
+    }
+
+    #[test]
+    fn broken_toml_error_splits_summary_and_detail() {
+        let dir = std::env::temp_dir().join(format!("orgpaper-cfg-bad-{}", std::process::id()));
+        let loc = Locations {
+            config_file: dir.join("config.toml"),
+            init_file: dir.join("init.org"),
+            welcome_file: dir.join("welcome.org"),
+            pinned_file: dir.join("pinned.txt"),
+            index_db: dir.join("index.sqlite"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &loc.init_file,
+            "#+begin_src toml\nthis is not = toml\n#+end_src\n",
+        )
+        .unwrap();
+        let err = load_config_detailed(&loc).unwrap_err();
+        // Summary is a single echo-ready line with the position and
+        // the short message; detail keeps the full snippet.
+        assert!(!err.summary.contains('\n'), "summary: {}", err.summary);
+        assert!(err.summary.contains("line 1, column"), "summary: {}", err.summary);
+        assert!(err.summary.contains("cannot parse"), "summary: {}", err.summary);
+        assert!(err.detail.contains('\n'), "detail: {}", err.detail);
+        assert!(err.detail.contains("this is not"), "detail: {}", err.detail);
+        // The plain String API surfaces the summary.
+        assert_eq!(load_config(&loc).unwrap_err(), err.summary);
     }
 
     #[test]

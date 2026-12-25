@@ -108,7 +108,12 @@ impl WorkspaceView {
                 self.refresh_all_spell_states(cx);
                 self.echo_spell_diagnostics(cx);
             }
-            Err(e) => self.set_status(format!("Settings error: {e}"), cx),
+            Err(e) => {
+                // One-line summary in the echo area (error tone);
+                // the full TOML diagnostic rides along as its tooltip.
+                let detail = e.detail.clone();
+                self.set_status_error_with_detail(format!("Settings error: {}", e.summary), detail, cx);
+            }
         }
     }
 

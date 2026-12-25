@@ -259,6 +259,10 @@ pub struct WorkspaceView {
     status_chip: Option<String>,
     /// Echo rendering tone: errors in `t.error`, plain notes muted.
     status_error: bool,
+    /// Full text behind a summarized status (e.g. the multi-line
+    /// TOML diagnostic behind a settings parse error), shown as the
+    /// echo message's tooltip.
+    status_detail: Option<String>,
     /// Generation counter for the status toast auto-dismiss timer.
     status_gen: u64,
     status_since: Option<Instant>,
@@ -493,6 +497,7 @@ impl WorkspaceView {
             status: None,
             status_chip: None,
             status_error: false,
+            status_detail: None,
             status_gen: 0,
             status_since: None,
             search_active: false,
