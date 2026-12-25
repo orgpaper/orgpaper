@@ -828,8 +828,10 @@ impl EditorView {
     }
 
     /// Plain RET in a list continues the item on an indented line (Org
-    /// `org-return` paragraph continuation). On an empty item, RET ends
-    /// the list (bullet removed). Starting the next item is Alt+RET
+    /// `org-return` paragraph continuation). On an empty item or an
+    /// empty continuation line, RET drops back one list level (the
+    /// bullet is removed / the line dedents). Starting the next item
+    /// is Alt+RET
     /// ([`Self::insert_next_list_item`]); Shift+RET is a plain newline.
     pub(super) fn newline_impl(&mut self, cx: &mut Context<Self>) {
         // RET on a footnote reference jumps to its definition (and
@@ -843,30 +845,28 @@ impl EditorView {
         }
         let caret = self.buffer.cursor();
         let text = self.buffer.text.clone();
-        let direct = list_item_at(&text, caret);
-        let info = direct.clone().or_else(|| list_parent_item(&text, caret));
-        let Some(info) = info else {
-            self.buffer.insert_at_cursor("\n", Group::New);
-            self.after_text_change(cx);
-            return;
-        };
-        if direct.is_none() || !info.content_empty {
-            // RET on an item line (or its continuation): continue the
-            // item text at its text column on the next line.
-            let insert = format!("\n{}", " ".repeat(info.text_col));
-            self.buffer.insert_at_cursor(&insert, Group::New);
-        } else {
-            // End the list: drop the bullet, newline at base indent.
-            let bullet_start = info.line_start + info.indent.len();
-            self.buffer
-                .replace_range(bullet_start, caret, "", Group::New);
-            self.buffer
-                .insert_at_cursor(&format!("\n{}", info.indent), Group::New);
+        let sel = self.buffer.selection_range();
+        match newline_replacement(&text, caret, sel) {
+            // RET in a list: continue the item, or end (a level of)
+            // the list on an empty item/continuation — see
+            // `newline_replacement`.
+            Some((start, end, replacement)) => {
+                self.buffer
+                    .replace_range(start, end, &replacement, Group::New);
+            }
+            None => {
+                self.buffer.insert_at_cursor("\n", Group::New);
+            }
         }
         self.after_text_change(cx);
     }
 
-    pub(super) fn on_page_down(&mut self, _: &EditorPageDown, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_page_down(
+        &mut self,
+        _: &EditorPageDown,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.scroll_by_lines(10, cx);
         for _ in 0..10 {
             self.move_vertical(1, false, w, cx);

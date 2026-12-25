@@ -269,6 +269,33 @@ pub struct LinkContext {
     pub abbrevs: Vec<(String, String)>,
 }
 
+/// Ordered-list counter of a [`ListInfo`]: arabic (`1.`, `2)`) or
+/// lettered (`a.`, `B)`), with its terminator (`.` or `)`). The
+/// letter form increments within its case range, wrapping `z`/`Z`
+/// back to `a`/`A`.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ListCounter {
+    Num(u64, char),
+    Letter(char, char),
+}
+
+impl ListCounter {
+    fn next_marker(&self) -> String {
+        match *self {
+            ListCounter::Num(n, term) => format!("{}{} ", n + 1, term),
+            ListCounter::Letter(c, term) => {
+                let next = match c {
+                    'a'..='y' | 'A'..='Y' => (c as u8 + 1) as char,
+                    'z' => 'a',
+                    'Z' => 'A',
+                    _ => c,
+                };
+                format!("{next}{term} ")
+            }
+        }
+    }
+}
+
 /// Parsed plain-list item on the caret's line (Org `org-return` input).
 #[derive(Debug, Clone)]
 pub struct ListInfo {
@@ -278,14 +305,14 @@ pub struct ListInfo {
     pub text_col: usize,
     pub checkbox: bool,
     pub content_empty: bool,
-    pub(super) numbered: Option<(u64, String)>,
+    pub(super) numbered: Option<ListCounter>,
     pub(super) bullet: Option<char>,
 }
 
 impl ListInfo {
     pub(super) fn next_item_prefix(&self) -> String {
         let marker = match (&self.numbered, self.bullet) {
-            (Some((n, term)), _) => format!("{}{} ", n + 1, term),
+            (Some(counter), _) => counter.next_marker(),
             (_, Some(b)) => format!("{b} "),
             _ => String::new(),
         };
@@ -335,9 +362,10 @@ pub fn heading_insert_after_subtree(text: &str, cfg: &CoreConfig, caret: usize) 
 }
 
 pub(super) fn is_heading_line(line: &str) -> bool {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    trimmed.starts_with('*')
-        && trimmed
+    // Org headings start in column 0; an indented `* ` is a list
+    // bullet, not a heading.
+    line.starts_with('*')
+        && line
             .trim_start_matches('*')
             .chars()
             .next()
@@ -425,46 +453,125 @@ pub fn list_item_at(text: &str, caret: usize) -> Option<ListInfo> {
     }
     let indent = &line[..i];
     let rest = &line[i..];
-    let (marker_len, numbered, bullet) = if let Some(r) = rest.strip_prefix("- ") {
-        let _ = r;
+    let (marker_len, numbered, bullet) = if rest.starts_with("- ") {
         (2usize, None, Some('-'))
     } else if rest.starts_with("+ ") {
         (2usize, None, Some('+'))
+    } else if rest.starts_with("* ") && i > 0 {
+        // `*` is a bullet only when indented; in column 0 it is a
+        // heading (see `is_heading_line`).
+        (2usize, None, Some('*'))
     } else {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            return None;
-        }
-        let after_d = &rest[digits.len()..];
-        if let Some(term) = after_d.strip_prefix(". ").map(|_| ".") {
-            let n: u64 = digits.parse().ok()?;
-            (digits.len() + 2, Some((n, term.to_string())), None)
-        } else if after_d.starts_with(") ") {
-            let n: u64 = digits.parse().ok()?;
-            (digits.len() + 2, Some((n, ")".to_string())), None)
+        let counter: String = if !digits.is_empty() {
+            digits
+        } else {
+            match rest.chars().next() {
+                Some(c) if c.is_ascii_alphabetic() => c.to_string(),
+                _ => return None,
+            }
+        };
+        let after_c = &rest[counter.len()..];
+        let term = if after_c.starts_with(". ") {
+            '.'
+        } else if after_c.starts_with(") ") {
+            ')'
         } else {
             return None;
-        }
+        };
+        let counter = if let Ok(n) = counter.parse::<u64>() {
+            ListCounter::Num(n, term)
+        } else {
+            ListCounter::Letter(counter.chars().next()?, term)
+        };
+        (counter_len(counter) + 2, Some(counter), None)
     };
+    fn counter_len(c: ListCounter) -> usize {
+        match c {
+            ListCounter::Num(n, _) => n.to_string().len(),
+            ListCounter::Letter(_, _) => 1,
+        }
+    }
     let after_marker = &rest[marker_len..];
-    let (checkbox, content) = if let Some(c) = after_marker.strip_prefix("[ ] ") {
+    // Counter cookie (`[@3] ` / `[@a] `) right after the marker: it
+    // occupies text column like a checkbox, but is not one.
+    let (cookie_len, after_cookie) = match after_marker.strip_prefix("[@") {
+        Some(r) => match r.find("] ") {
+            Some(j) if j > 0 && r[..j].chars().all(|c| c.is_ascii_alphanumeric()) => {
+                (j + 4, &after_marker[j + 4..])
+            }
+            _ => (0, after_marker),
+        },
+        None => (0, after_marker),
+    };
+    let (checkbox, content) = if let Some(c) = after_cookie.strip_prefix("[ ] ") {
         (true, c)
-    } else if let Some(c) = after_marker.strip_prefix("[X] ") {
+    } else if let Some(c) = after_cookie.strip_prefix("[X] ") {
         (true, c)
-    } else if let Some(c) = after_marker.strip_prefix("[-] ") {
+    } else if let Some(c) = after_cookie.strip_prefix("[-] ") {
         (true, c)
     } else {
-        (false, after_marker)
+        (false, after_cookie)
     };
     Some(ListInfo {
         line_start,
         indent: indent.to_string(),
-        text_col: i + marker_len + if checkbox { 4 } else { 0 },
+        text_col: i + marker_len + cookie_len + if checkbox { 4 } else { 0 },
         checkbox,
         content_empty: content.trim().is_empty(),
         numbered,
         bullet,
     })
+}
+
+/// Plain RET inside a list as a single `(start, end, replacement)`
+/// edit (the caret lands after the replacement): a non-empty item
+/// or continuation continues at the item's text column; an empty
+/// direct item ends the list by dropping its marker; an empty
+/// continuation line (the line RET itself created under the item
+/// text) also ends that list level — the whitespace-only line drops
+/// back to the item's base indent and RET opens a fresh line there,
+/// so a second empty RET steps out one more level. `None` outside
+/// lists (plain newline). `sel` is the selection being replaced,
+/// clamped into the line being edited.
+pub(super) fn newline_replacement(
+    text: &str,
+    caret: usize,
+    sel: (usize, usize),
+) -> Option<(usize, usize, String)> {
+    let caret = caret.min(text.len());
+    let (sel_a, sel_b) = (
+        sel.0.min(text.len()).min(sel.1.min(text.len())),
+        sel.1.min(text.len()).max(sel.0.min(text.len())),
+    );
+    let direct = list_item_at(text, caret);
+    let info = direct.clone().or_else(|| list_parent_item(text, caret))?;
+    let cont = format!("\n{}", " ".repeat(info.text_col));
+    if let Some(d) = direct {
+        if d.content_empty && caret >= d.line_start + d.text_col {
+            // End the list: drop the marker (and anything typed
+            // after it on this line), newline at base indent.
+            let bullet_start = d.line_start + d.indent.len();
+            return Some((bullet_start, caret.max(sel_b), format!("\n{}", d.indent)));
+        }
+        return Some((sel_a, sel_b, cont));
+    }
+    // Continuation line of `info`.
+    let line_start = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[caret..]
+        .find('\n')
+        .map(|i| caret + i)
+        .unwrap_or(text.len());
+    if text[line_start..line_end].trim().is_empty() && caret >= line_start + info.indent.len() {
+        // Empty continuation: end this list level (no marker on
+        // this line to drop — the line itself dedents).
+        return Some((
+            line_start,
+            line_end.max(sel_b),
+            format!("{}\n{}", info.indent, info.indent),
+        ));
+    }
+    Some((sel_a, sel_b, cont))
 }
 
 /// Diff range between two texts: (start, old_end, new_end) of the

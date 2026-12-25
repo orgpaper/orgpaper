@@ -602,6 +602,94 @@ mod tests {
         assert!(list_parent_item(t6, t6.len() - 1).is_some());
     }
 
+    fn apply_newline(t: &str, caret: usize) -> (String, usize) {
+        let (s, e, r) = newline_replacement(t, caret, (caret, caret)).expect("list RET");
+        (format!("{}{}{}", &t[..s], r, &t[e..]), s + r.len())
+    }
+
+    #[test]
+    fn newline_ends_list_on_empty_continuation() {
+        // The RET flow from the bug report: RET after the item text
+        // opens an indented continuation; RET again on that empty
+        // line ends the list (caret back at the base indent), for
+        // every marker kind the parser recognizes.
+        let cases: &[(&str, &str)] = &[
+            ("1. Text", "   "),
+            ("- Text", "  "),
+            ("+ Text", "  "),
+            ("1) Text", "   "),
+            ("10. Text", "    "),
+            ("a. Text", "   "),
+            ("B) Text", "   "),
+            ("- [ ] Text", "      "),
+            ("2. [X] Text", "       "),
+            ("1. [@3] Text", "        "),
+        ];
+        for &(item, cont) in cases {
+            let t = item.to_string();
+            let (t1, c1) = apply_newline(&t, t.len());
+            assert_eq!(t1, format!("{item}\n{cont}"), "first RET: {item}");
+            assert_eq!(c1, t1.len(), "first RET caret: {item}");
+            let (t2, c2) = apply_newline(&t1, c1);
+            assert_eq!(t2, format!("{item}\n\n"), "second RET ends list: {item}");
+            assert_eq!(c2, t2.len(), "second RET caret at base indent: {item}");
+        }
+    }
+
+    #[test]
+    fn newline_continues_nonempty_item_and_continuation() {
+        // RET with text on the line keeps opening text-column lines.
+        let t = "- apple";
+        let (t1, c1) = apply_newline(t, t.len());
+        assert_eq!(t1, "- apple\n  ");
+        let t2 = "- apple\n  continued";
+        let (t3, c3) = apply_newline(t2, t2.len());
+        assert_eq!(t3, "- apple\n  continued\n  ");
+        assert_eq!(c3, t3.len());
+        let _ = c1;
+    }
+
+    #[test]
+    fn newline_on_empty_direct_item_drops_marker() {
+        // Alt+RET-created empty item: RET removes the bullet.
+        let t = "- \n";
+        let (t1, c1) = apply_newline(t, 2);
+        assert_eq!(t1, "\n\n");
+        assert_eq!(c1, 1);
+        let t = "1. \n";
+        let (t2, _) = apply_newline(t, 3);
+        assert_eq!(t2, "\n\n");
+    }
+
+    #[test]
+    fn newline_empty_continuation_steps_out_one_level() {
+        // Nested item: the first empty RET lands at the nested
+        // item's indent; a second one at the outer base.
+        let t = "- outer\n  - inner\n    ";
+        let (t1, c1) = apply_newline(t, t.len());
+        assert_eq!(t1, "- outer\n  - inner\n  \n  ");
+        assert_eq!(c1, t1.len());
+        let (t2, c2) = apply_newline(&t1, c1);
+        assert_eq!(t2, "- outer\n  - inner\n  \n\n");
+        assert_eq!(c2, t2.len());
+    }
+
+    #[test]
+    fn list_item_parsing_covers_star_and_lettered_markers() {
+        // Indented `*` is a bullet; in column 0 it is a heading.
+        let t = "  * star\n";
+        let info = list_item_at(t, t.len() - 1).unwrap();
+        assert_eq!(info.next_item_prefix(), "\n  * ");
+        assert_eq!(info.text_col, 4);
+        assert!(list_item_at("* heading\n", 3).is_none());
+        let t = "a. alpha\n";
+        let info = list_item_at(t, t.len() - 1).unwrap();
+        assert_eq!(info.next_item_prefix(), "\nb. ");
+        let t = "Z) zulu\n";
+        let info = list_item_at(t, t.len() - 1).unwrap();
+        assert_eq!(info.next_item_prefix(), "\nA) ");
+    }
+
     #[test]
     fn word_motion_positions() {
         let t = "foo bar_baz  qux";
