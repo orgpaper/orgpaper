@@ -21,10 +21,10 @@ pub(crate) fn make_keymap(service: &OrgService) -> Keymap {
 /// paired with the command it will actually run here: `C-c *` is
 /// `org-toggle-heading` on a plain line, `org-table-recalculate`
 /// in a table, and `org-table-calc-current-TBLFM` on a formula
-/// line; `C-c C-c` is listed only on a formula line (the one
-/// context where it does something — in a table its branch is
-/// unimplemented, and elsewhere it can only report that it can
-/// do nothing useful), running the same apply-the-line command.
+/// line; `C-c C-c` (`org-ctrl-c-ctrl-c`) is listed in a table
+/// (current row, the whole table with a prefix argument) and on
+/// a formula line (that line). Elsewhere it can only report that
+/// it can do nothing useful, so it is not advertised there.
 pub(crate) fn contextual_c_c_completions(ctx: Option<TableContext>) -> Vec<(Vec<Chord>, Cmd)> {
     let star = Chord {
         ctrl: false,
@@ -35,13 +35,19 @@ pub(crate) fn contextual_c_c_completions(ctx: Option<TableContext>) -> Vec<(Vec<
     };
     match ctx {
         Some(TableContext::FormulaLine { .. }) => vec![
-            (vec![Chord::ctrl("c"), star], Cmd::CalcCurrentTblfm),
+            (vec![Chord::ctrl("c"), star.clone()], Cmd::CalcCurrentTblfm),
             (
                 vec![Chord::ctrl("c"), Chord::ctrl("c")],
-                Cmd::CalcCurrentTblfm,
+                Cmd::OrgCtrlCCtrlC,
             ),
         ],
-        Some(_) => vec![(vec![Chord::ctrl("c"), star], Cmd::TableRecalculate)],
+        Some(_) => vec![
+            (vec![Chord::ctrl("c"), star], Cmd::TableRecalculate),
+            (
+                vec![Chord::ctrl("c"), Chord::ctrl("c")],
+                Cmd::OrgCtrlCCtrlC,
+            ),
+        ],
         None => vec![(vec![Chord::ctrl("c"), star], Cmd::ToggleHeading)],
     }
 }
@@ -388,6 +394,7 @@ impl WorkspaceView {
             // per context. Dispatched only if reached directly.
             Cmd::TableRecalculate => self.recalc_row_from_context(cx),
             Cmd::CalcCurrentTblfm => self.recalc_line_from_context(cx),
+            Cmd::OrgCtrlCCtrlC => self.org_ctrl_c_ctrl_c(cx),
             Cmd::ToggleHeading => {
                 let ed = self.focused_editor();
                 ed.update(cx, |e, ecx| e.toggle_heading_at_caret(ecx));
@@ -841,36 +848,36 @@ mod contextual_completions_tests {
         assert_eq!(second_displays(&plain), ["*"]);
         assert!(matches!(plain[0].1, Cmd::ToggleHeading));
         assert_eq!(crate::keymap::cmd_info(plain[0].1).0, "org-toggle-heading");
-        // Inside a table: only `*`, running org-table-recalculate;
-        // C-c C-c there is the unimplemented branch, so it is not
-        // advertised.
+        // Inside a table: `*` runs org-table-recalculate, and
+        // `C-c C-c` runs org-ctrl-c-ctrl-c (current row, or the
+        // whole table with a prefix argument).
         let cell = contextual_c_c_completions(Some(TableContext::Cell {
             table_start: 0,
             addr_row: 2,
             col: 1,
         }));
-        assert_eq!(second_displays(&cell), ["*"]);
+        assert_eq!(second_displays(&cell), ["*", "C-c"]);
         assert!(matches!(cell[0].1, Cmd::TableRecalculate));
         assert_eq!(
             crate::keymap::cmd_info(cell[0].1).0,
             "org-table-recalculate"
         );
-        // On a formula line: both `*` and `C-c`, each running
-        // org-table-calc-current-TBLFM.
+        assert!(matches!(cell[1].1, Cmd::OrgCtrlCCtrlC));
+        assert_eq!(crate::keymap::cmd_info(cell[1].1).0, "org-ctrl-c-ctrl-c");
+        // On a formula line: `*` applies the line
+        // (org-table-calc-current-TBLFM), `C-c C-c` runs
+        // org-ctrl-c-ctrl-c (which applies the line there too).
         let formula = contextual_c_c_completions(Some(TableContext::FormulaLine {
             table_start: 0,
             line_start: 10,
         }));
         assert_eq!(second_displays(&formula), ["*", "C-c"]);
-        assert!(
-            formula
-                .iter()
-                .all(|(_, c)| matches!(c, Cmd::CalcCurrentTblfm))
-        );
+        assert!(matches!(formula[0].1, Cmd::CalcCurrentTblfm));
         assert_eq!(
             crate::keymap::cmd_info(formula[0].1).0,
             "org-table-calc-current-TBLFM"
         );
+        assert!(matches!(formula[1].1, Cmd::OrgCtrlCCtrlC));
     }
 
     #[test]

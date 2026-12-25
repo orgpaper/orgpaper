@@ -122,6 +122,67 @@ impl WorkspaceView {
             return panel.into_any_element();
         }
         if self.keymap.pending_len() == 0 {
+            // Bare prefix argument (`C-u …`, no trie prefix yet):
+            // after the idle delay, show what the argument is and
+            // how it continues, so the state is visible.
+            if self.prefix_arg.is_some() {
+                let Some(since) = self.which_since else {
+                    return div().into_any_element();
+                };
+                if since.elapsed() < Duration::from_millis(650) {
+                    return div().into_any_element();
+                }
+                let mut panel = div()
+                    .absolute()
+                    .bottom(px(64.0))
+                    .left(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .min_w(px(240.0))
+                    .max_w(px(420.0))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .rounded_md()
+                    .p(px(space(2.0)))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.accent)
+                            .px(px(space(2.0)))
+                            .pb(px(space(1.0)))
+                            .child(self.prefix_arg_display().unwrap_or_default()),
+                    );
+                for (key, label) in [
+                    ("C-u", "again — multiply by 4"),
+                    ("0-9", "type a numeric argument"),
+                    ("any key", "run command with the argument"),
+                ] {
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(space(3.0)))
+                            .px(px(space(2.0)))
+                            .py(px(2.0))
+                            .child(
+                                div()
+                                    .w(px(64.0))
+                                    .flex_none()
+                                    .text_size(px(12.0))
+                                    .text_color(t.muted)
+                                    .child(key.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.ink)
+                                    .child(label.to_string()),
+                            ),
+                    );
+                }
+                return panel.into_any_element();
+            }
             return div().into_any_element();
         }
         let Some(since) = self.which_since else {
@@ -172,11 +233,17 @@ impl WorkspaceView {
             .skip(page * PAGE_SIZE)
             .take(PAGE_SIZE)
             .collect();
-        let seq_disp = prefix
-            .iter()
-            .map(|c| chord_display_for(c, profile))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut seq_parts: Vec<String> = Vec::new();
+        if let Some(arg) = self.prefix_arg_display() {
+            seq_parts.push(arg);
+        }
+        seq_parts.extend(
+            prefix
+                .iter()
+                .map(|c| chord_display_for(c, profile))
+                .collect::<Vec<_>>(),
+        );
+        let seq_disp = seq_parts.join(" ");
         let mut panel = div()
             .absolute()
             .bottom(px(64.0))
@@ -259,6 +326,40 @@ impl WorkspaceView {
                         && ws.keymap.pending_chords() == pending
                         && !pending.is_empty()
                     {
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    /// Display form of the active prefix argument for which-key
+    /// titles: `C-u 4` for a universal argument, `C-u 42` for a
+    /// typed numeric one.
+    pub(super) fn prefix_arg_display(&self) -> Option<String> {
+        self.prefix_arg.as_ref().map(|p| match p {
+            PrefixArg::Universal(n) => format!("C-u {n}"),
+            PrefixArg::Numeric(n) => format!("C-u {n}"),
+        })
+    }
+
+    /// (Re)arm the which-key idle delay for a bare prefix
+    /// argument (`C-u …` with no trie prefix pending). Every
+    /// further `C-u`/digit re-arms it, so the hint panel appears
+    /// only after a pause in typing the argument.
+    pub(super) fn arm_prefix_which_delay(&mut self, cx: &mut Context<Self>) {
+        self.which_since = Some(Instant::now());
+        self.which_gen += 1;
+        let generation = self.which_gen;
+        cx.spawn(
+            async move |this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.which_gen == generation && ws.prefix_arg.is_some() {
                         cx.notify();
                     }
                 });

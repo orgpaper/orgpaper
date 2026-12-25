@@ -42,7 +42,7 @@ impl WorkspaceView {
                 let cur = self.agenda.digit_arg.unwrap_or(0);
                 self.agenda.digit_arg = Some(cur.saturating_mul(10).saturating_add(*d));
                 self.prefix_arg = Some(PrefixArg::Numeric(self.agenda.digit_arg.unwrap()));
-                cx.notify();
+                self.arm_prefix_which_delay(cx);
                 return;
             }
             AgendaCommand::UniversalArg => {
@@ -51,7 +51,7 @@ impl WorkspaceView {
                     None => PrefixArg::Universal(4),
                 };
                 self.prefix_arg = Some(next);
-                cx.notify();
+                self.arm_prefix_which_delay(cx);
                 return;
             }
             AgendaCommand::SearchForward => {

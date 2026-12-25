@@ -1047,8 +1047,8 @@ impl WorkspaceView {
                 Some(p) => p.times_four(),
                 None => PrefixArg::Universal(4),
             });
+            self.arm_prefix_which_delay(cx);
             cx.stop_propagation();
-            cx.notify();
             return;
         }
         if profile.is_emacs()
@@ -1068,8 +1068,8 @@ impl WorkspaceView {
                     None => PrefixArg::Numeric(d),
                 });
             }
+            self.arm_prefix_which_delay(cx);
             cx.stop_propagation();
-            cx.notify();
             return;
         }
 

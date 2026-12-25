@@ -119,5 +119,9 @@ pub fn cmd_info(cmd: Cmd) -> (&'static str, &'static str) {
         Cmd::TableRecalculate => ("org-table-recalculate", "Recalculate current row"),
         Cmd::CalcCurrentTblfm => ("org-table-calc-current-TBLFM", "Apply this #+TBLFM line"),
         Cmd::ToggleHeading => ("org-toggle-heading", "Toggle heading at point"),
+        Cmd::OrgCtrlCCtrlC => (
+            "org-ctrl-c-ctrl-c",
+            "Contextual command at point (with C-u: whole table)",
+        ),
     }
 }
