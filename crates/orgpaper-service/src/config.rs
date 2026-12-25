@@ -457,6 +457,38 @@ pub fn data_dir() -> PathBuf {
         .join("orgpaper")
 }
 
+/// Runtime directory for ephemeral per-session state (the
+/// org-protocol Unix socket): `$XDG_RUNTIME_DIR/orgpaper` where
+/// the session provides it — per-user, tmpfs, removed at logout —
+/// falling back to the platform runtime dir, then the temp dir.
+pub fn runtime_dir() -> PathBuf {
+    runtime_dir_with(
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        dirs::runtime_dir(),
+        std::env::temp_dir(),
+    )
+}
+
+fn runtime_dir_with(
+    xdg_runtime: Option<std::ffi::OsString>,
+    platform_runtime: Option<PathBuf>,
+    temp: PathBuf,
+) -> PathBuf {
+    if let Some(x) = xdg_runtime.filter(|v| !v.is_empty()) {
+        return PathBuf::from(x).join("orgpaper");
+    }
+    if let Some(r) = platform_runtime {
+        return r.join("orgpaper");
+    }
+    temp.join("orgpaper")
+}
+
+/// Path of the org-protocol Unix socket (`runtime_dir` based, so
+/// it never outlives the login session).
+pub fn protocol_socket_path() -> PathBuf {
+    runtime_dir().join("org-protocol.sock")
+}
+
 #[derive(Debug, Clone)]
 pub struct Locations {
     pub config_file: PathBuf,
@@ -1142,6 +1174,28 @@ pub fn path_is_org(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_dir_prefers_xdg_then_platform_then_temp() {
+        let xdg = Some(std::ffi::OsString::from("/run/user/1000"));
+        assert_eq!(
+            runtime_dir_with(xdg, Some(PathBuf::from("/plat")), PathBuf::from("/tmp")),
+            PathBuf::from("/run/user/1000/orgpaper")
+        );
+        // Empty XDG_RUNTIME_DIR is ignored, like an unset one.
+        assert_eq!(
+            runtime_dir_with(
+                Some(std::ffi::OsString::new()),
+                Some(PathBuf::from("/plat")),
+                PathBuf::from("/tmp")
+            ),
+            PathBuf::from("/plat/orgpaper")
+        );
+        assert_eq!(
+            runtime_dir_with(None, None, PathBuf::from("/tmp")),
+            PathBuf::from("/tmp/orgpaper")
+        );
+    }
 
     #[test]
     fn config_roundtrip_in_temp() {

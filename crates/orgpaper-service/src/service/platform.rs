@@ -1,26 +1,40 @@
 use super::*;
 
 impl OrgService {
-    /// Start the org-protocol listener: a Unix socket in the data
-    /// dir (`org-protocol.sock`) accepting one URL per line from
-    /// short-lived client processes (the `.desktop` handler simply
-    /// forwards the URL here when an instance is already running;
-    /// see `forward_to_running_instance`).
+    /// Start the org-protocol listener: a Unix socket in the
+    /// runtime dir (`org-protocol.sock`, per-user and session
+    /// scoped) accepting one URL per line from short-lived client
+    /// processes (the `.desktop` handler simply forwards the URL
+    /// here when an instance is already running; see
+    /// `forward_to_running_instance`).
     pub fn start_protocol(&self) {
         #[cfg(unix)]
         {
             use std::io::{BufRead, BufReader};
-            use std::os::unix::net::UnixListener;
-            let dir = crate::config::data_dir();
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::{UnixListener, UnixStream};
+            let sock = crate::config::protocol_socket_path();
+            let Some(dir) = sock.parent().map(|p| p.to_path_buf()) else {
+                return;
+            };
             if std::fs::create_dir_all(&dir).is_err() {
                 return;
             }
-            let sock = dir.join("org-protocol.sock");
+            // Per-user only: the runtime dir is already 0700 on
+            // systemd sessions, but a fallback temp dir is not.
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            // A live listener means another instance owns the
+            // socket; never unlink it from under them. A failed
+            // connect means the file is stale and safe to remove.
+            if UnixStream::connect(&sock).is_ok() {
+                return;
+            }
             let _ = std::fs::remove_file(&sock);
             let listener = match UnixListener::bind(&sock) {
                 Ok(l) => l,
                 Err(_) => return,
             };
+            let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
             let (tx, rx) = mpsc::channel::<String>();
             let handle = std::thread::spawn(move || {
                 for stream in listener.incoming() {
@@ -98,7 +112,7 @@ impl OrgService {
         {
             use std::io::Write;
             use std::os::unix::net::UnixStream;
-            let sock = crate::config::data_dir().join("org-protocol.sock");
+            let sock = crate::config::protocol_socket_path();
             if let Ok(mut s) = UnixStream::connect(&sock) {
                 let _ = writeln!(s, "{url}");
                 return true;
