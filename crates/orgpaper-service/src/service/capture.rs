@@ -1,0 +1,352 @@
+use super::*;
+
+impl OrgService {
+    // -- capture --------------------------------------------------------------
+
+    /// Expand and insert a capture template (by key from config, or an
+    /// ad-hoc template). Returns the target path and cursor byte offset.
+    pub fn capture_add(
+        &self,
+        template_key: Option<&str>,
+        template: Option<&str>,
+        target_file: Option<&Path>,
+        target_headline: Option<&str>,
+        ctx: CaptureCtx,
+    ) -> Result<(PathBuf, usize), String> {
+        let (tmpl, file, headline) = match template_key {
+            Some(key) => {
+                let t = self
+                    .config()
+                    .capture_templates
+                    .iter()
+                    .find(|t| t.key == key)
+                    .cloned()
+                    .ok_or_else(|| format!("no capture template with key {key}"))?;
+                (
+                    t.template.clone(),
+                    resolve_org_path(&self.config().org_dir, &t.file),
+                    t.headline.clone(),
+                )
+            }
+            None => (
+                template
+                    .ok_or("capture_add needs a template key or text")?
+                    .to_string(),
+                target_file
+                    .map(|p| p.to_path_buf())
+                    .ok_or("capture_add needs a target file")?,
+                target_headline.map(|s| s.to_string()),
+            ),
+        };
+        let file = match template_key {
+            Some(_) => file,
+            None => file,
+        };
+        let mut ctx = ctx;
+        self.preload_capture_files(&tmpl, &mut ctx)?;
+        let expanded = expand_capture(&tmpl, &ctx).map_err(|e| e)?;
+        let headline = headline.or_else(|| target_headline.map(|s| s.to_string()));
+        let target = match &headline {
+            Some(h) => CaptureTarget::Headline(h.clone()),
+            None => CaptureTarget::Eof,
+        };
+        let existing = if file.exists() {
+            fsio::read_text(&file)?
+        } else {
+            String::new()
+        };
+        let hash = fsio::hash_text(&existing);
+        let inserted = insert_capture(&existing, &self.config().core, &target, &expanded);
+        self.write_file(&file, &inserted.text, Some(hash))
+            .map_err(|e| e.to_string())?;
+        // `capture_id = "id"`: stamp a fresh :ID: on the captured
+        // entry when it has none, so it can be linked reliably.
+        if self.config().capture_id == "id" {
+            let core = self.effective_core_config(&file, &inserted.text);
+            let entries = parse_entries(&inserted.text, &file, &core);
+            if let Some(e) = entries.iter().rev().find(|e| e.start <= inserted.cursor) {
+                if e.id.is_none() {
+                    if let Ok(edited) = orgpaper_core::ops::set_property(
+                        &inserted.text,
+                        &core,
+                        e.start,
+                        "ID",
+                        Some(&Self::new_uuid()),
+                    ) {
+                        let h2 = fsio::hash_text(&inserted.text);
+                        let _ = self.write_file(&file, &edited.text, Some(h2));
+                    }
+                }
+            }
+        }
+        Ok((file, inserted.cursor))
+    }
+
+    /// The file's `#+TITLE:` keyword (before the first heading), if any.
+    pub fn file_title(&self, path: &Path) -> Option<String> {
+        let (text, _) = self.read_file(path).ok()?;
+        let mut found = None;
+        for line in text.lines() {
+            let t = line.trim_start();
+            if t.starts_with('*') {
+                break;
+            }
+            if t.get(..7)
+                .map(|p| p.eq_ignore_ascii_case("#+title"))
+                .unwrap_or(false)
+            {
+                found = Some(t[7..].trim().trim_matches('"').to_string());
+            }
+        }
+        found.filter(|s| !s.is_empty())
+    }
+
+    /// Expand a named capture template without inserting: returns
+    /// the expansion (with unanswered prompt names) so the UI can
+    /// ask them one by one, then re-expand with answers.
+    pub fn capture_expand(
+        &self,
+        key: &str,
+        ctx: &CaptureCtx,
+    ) -> Result<orgpaper_core::capture::Expanded, String> {
+        let cfg = self.config();
+        let t = cfg
+            .capture_templates
+            .iter()
+            .find(|t| t.key == key)
+            .ok_or_else(|| format!("no capture template with key {key}"))?;
+        let mut ctx = ctx.clone();
+        self.preload_capture_files(&t.template, &mut ctx)?;
+        expand_capture(&t.template, &ctx).map_err(|e| e.to_string())
+    }
+
+    /// Preload every `%[file]` the template references into
+    /// `ctx.files` (keyed by the path as written). Relative paths
+    /// resolve against `ctx.base_dir` — the directory of the buffer
+    /// capture was invoked from, set by the app — absolute paths and
+    /// `~/…` always work. Any read failure aborts the whole capture
+    /// (never a silent empty insertion).
+    fn preload_capture_files(&self, template: &str, ctx: &mut CaptureCtx) -> Result<(), String> {
+        let mut i = 0usize;
+        while i < template.len() {
+            if template[i..].starts_with("\\%") {
+                i += 2;
+                continue;
+            }
+            if template[i..].starts_with("%[") {
+                let Some(rel) = template[i + 2..].find(']') else {
+                    return Err("unterminated %[…] in capture template".into());
+                };
+                let path = &template[i + 2..i + 2 + rel];
+                if !ctx.files.contains_key(path) {
+                    let resolved = if let Some(rest) = path.strip_prefix("~/") {
+                        let home = std::env::var_os("HOME")
+                            .filter(|v| !v.is_empty())
+                            .map(PathBuf::from)
+                            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+                            .ok_or_else(|| {
+                                format!("cannot expand ~ in %[{path}]: no home directory")
+                            })?;
+                        home.join(rest)
+                    } else if Path::new(path).is_absolute() {
+                        PathBuf::from(path)
+                    } else {
+                        let base = ctx.base_dir.clone().ok_or_else(|| {
+                            format!(
+                                "relative %[{path}] needs a capture base directory (invoke capture from a file buffer)"
+                            )
+                        })?;
+                        base.join(path)
+                    };
+                    let content = fsio::read_text(&resolved).map_err(|e| {
+                        format!("cannot read %[{path}] ({}): {e}", resolved.display())
+                    })?;
+                    ctx.files.insert(path.to_string(), content);
+                }
+                i += 2 + rel + 1;
+                continue;
+            }
+            i += template[i..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+        }
+        Ok(())
+    }
+
+    // -- archive / refile -------------------------------------------------------
+
+    /// Archive file for `file` per its `#+ARCHIVE:` line (default
+    /// `<file>_archive`), plus an optional heading part after `::`.
+    pub fn archive_target(&self, file: &Path, file_text: &str) -> (PathBuf, Option<String>) {
+        let doc = orgcst::parse_with(file_text, &self.config().core.parse_config());
+        let loc = doc.archive_location().map(|s| s.trim().to_string());
+        let (pattern, heading) = match loc {
+            Some(v) => match v.split_once("::") {
+                Some((pat, head)) => (
+                    pat.to_string(),
+                    Some(head.trim().to_string()).filter(|h| !h.is_empty()),
+                ),
+                None => (v, None),
+            },
+            None => ("%s_archive".to_string(), None),
+        };
+        let full_name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let pattern = pattern.replace("%s", &full_name);
+        let path = if Path::new(&pattern).is_absolute() {
+            PathBuf::from(pattern)
+        } else {
+            file.parent()
+                .map(|d| d.join(&pattern))
+                .unwrap_or_else(|| PathBuf::from(pattern))
+        };
+        (path, heading)
+    }
+
+    pub fn archive_entry(&self, path: &Path, start: usize, now: Now) -> Result<PathBuf, String> {
+        let (text, hash) = self.read_file(path)?;
+        let outcome = orgpaper_core::ops::archive_subtree(
+            text.as_str(),
+            path,
+            &self.config().core,
+            start,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        let (archive_path, _heading) = self.archive_target(path, &text);
+        self.write_file(path, &outcome.remaining, Some(hash))
+            .map_err(|e| e.to_string())?;
+        let existing = if archive_path.exists() {
+            fsio::read_text(&archive_path)?
+        } else {
+            String::new()
+        };
+        let ahash = fsio::hash_text(&existing);
+        let mut combined = existing.clone();
+        if !combined.is_empty() && !combined.ends_with("\n\n") {
+            if combined.ends_with('\n') {
+                combined.push('\n');
+            } else {
+                combined.push_str("\n\n");
+            }
+        }
+        combined.push_str(&outcome.archived);
+        self.write_file(&archive_path, &combined, Some(ahash))
+            .map_err(|e| e.to_string())?;
+        Ok(archive_path)
+    }
+
+    /// Move the entry at `start` in `src` under `dest_headline` (or to the
+    /// end of `dest` when `None`), releveling as Org does on refile. A
+    /// `dest` file that does not exist yet is created (entry at top
+    /// level); a named headline that is not in an existing `dest` is
+    /// an error, as the picker only offers existing headings.
+    pub fn refile_entry(
+        &self,
+        src: &Path,
+        start: usize,
+        dest: &Path,
+        dest_headline: Option<&str>,
+        now: Now,
+    ) -> Result<(), String> {
+        let (src_text, src_hash) = self.read_file(src)?;
+        let entries = parse_entries(&src_text, src, &self.config().core);
+        let entry = entries
+            .iter()
+            .find(|e| e.start == start)
+            .ok_or_else(|| format!("no entry at byte {start}"))?
+            .clone();
+        let subtree = src_text[entry.start..entry.subtree_end].to_string();
+
+        // A destination that does not exist yet is created by the
+        // write below (with the entry at top level), mirroring
+        // `archive_entry`'s missing-archive-file handling.
+        let dest_missing = !dest.exists();
+        let (dest_text, dest_hash) = if dest_missing {
+            (String::new(), fsio::hash_text(""))
+        } else {
+            self.read_file(dest)?
+        };
+        let dest_entries = parse_entries(&dest_text, dest, &self.config().core);
+        let (insert_at, level) = match dest_headline.filter(|_| !dest_missing) {
+            Some(title) => {
+                let found = dest_entries
+                    .iter()
+                    .find(|e| e.title.eq_ignore_ascii_case(title))
+                    .ok_or_else(|| format!("destination headline {title} not found"))?;
+                (found.subtree_end, found.level + 1)
+            }
+            None => (dest_text.len(), 1),
+        };
+        let releveled = orgpaper_core::ops::relevel_text(&subtree, &self.config().core, level)
+            .map_err(|e| e.to_string())?;
+        let mut prefix = dest_text[..insert_at].to_string();
+        while prefix.ends_with("\n\n") {
+            prefix.pop();
+        }
+        let mut new_dest = String::with_capacity(prefix.len() + releveled.len());
+        new_dest.push_str(&prefix);
+        if !prefix.is_empty() && !prefix.ends_with("\n\n") {
+            new_dest.push('\n');
+        }
+        new_dest.push_str(&releveled);
+        new_dest.push_str(&dest_text[insert_at..]);
+
+        if src == dest {
+            // Same-file move: rebuild in one write by removing the source
+            // span from the already-inserted text is fragile with shifting
+            // offsets; use core archive for removal then re-insert.
+            let outcome = orgpaper_core::ops::archive_subtree(
+                &src_text,
+                src,
+                &self.config().core,
+                start,
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = new_dest;
+            // Recompute destination against remaining text.
+            let dest_entries2 = parse_entries(&outcome.remaining, dest, &self.config().core);
+            let (insert_at2, level2) = match dest_headline {
+                Some(title) => {
+                    let found = dest_entries2
+                        .iter()
+                        .find(|e| e.title.eq_ignore_ascii_case(title))
+                        .ok_or_else(|| format!("destination headline {title} not found"))?;
+                    (found.subtree_end, found.level + 1)
+                }
+                None => (outcome.remaining.len(), 1),
+            };
+            let releveled2 =
+                orgpaper_core::ops::relevel_text(&subtree, &self.config().core, level2)
+                    .map_err(|e| e.to_string())?;
+            let mut prefix2 = outcome.remaining[..insert_at2].to_string();
+            while prefix2.ends_with("\n\n") {
+                prefix2.pop();
+            }
+            let mut final_text = String::new();
+            final_text.push_str(&prefix2);
+            if !prefix2.is_empty() && !prefix2.ends_with("\n\n") {
+                final_text.push('\n');
+            }
+            final_text.push_str(&releveled2);
+            final_text.push_str(&outcome.remaining[insert_at2..]);
+            self.write_file(src, &final_text, Some(src_hash))
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+
+        self.write_file(dest, &new_dest, Some(dest_hash))
+            .map_err(|e| e.to_string())?;
+        let outcome =
+            orgpaper_core::ops::archive_subtree(&src_text, src, &self.config().core, start, now)
+                .map_err(|e| e.to_string())?;
+        self.write_file(src, &outcome.remaining, Some(src_hash))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
