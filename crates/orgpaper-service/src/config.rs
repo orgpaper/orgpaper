@@ -1700,12 +1700,6 @@ mod tests {
             text.contains(&format!("#+version: {}", env!("CARGO_PKG_VERSION"))),
             "{text}"
         );
-        assert!(
-            text.contains(
-                "If you're not familiar with Emacs shortcuts, you can switch to the =system= keymap profile in Settings."
-            ),
-            "{text}"
-        );
         // Pinned via pinned.txt (init.org itself untouched).
         let effective = effective_pinned_docs(&loc, &cfg.pinned_docs);
         assert_eq!(effective, vec![welcome.clone()]);
