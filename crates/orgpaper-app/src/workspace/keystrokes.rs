@@ -84,135 +84,6 @@ impl WorkspaceView {
             }
         }
 
-        // Shift+arrows on a heading line (no selection): cycle TODO /
-        // priority instead of extending the selection (Emacs-style).
-        if ks.modifiers.shift
-            && !ks.modifiers.control
-            && !ks.modifiers.alt
-            && !ks.modifiers.platform
-            && matches!(ks.key.as_str(), "left" | "right" | "up" | "down")
-        {
-            let ed = self.focused_editor();
-            let no_selection = {
-                let b = &ed.read(cx).buffer;
-                b.anchor == b.head
-            };
-            // With an active mark (C-Space), Shift+arrows extend the
-            // region even on heading lines instead of cycling TODO.
-            let mark_on = ed.read(cx).mark_active();
-            if no_selection && !mark_on {
-                let on_heading = ed.update(cx, |e, _| e.heading_line_at_caret()).is_some();
-                if on_heading {
-                    match ks.key.as_str() {
-                        "left" => ed.update(cx, |e, ecx| e.cycle_todo_dir(true, ecx)),
-                        "right" => ed.update(cx, |e, ecx| e.cycle_todo_dir(false, ecx)),
-                        "up" => ed.update(cx, |e, ecx| e.cycle_priority(false, ecx)),
-                        _ => ed.update(cx, |e, ecx| e.cycle_priority(true, ecx)),
-                    }
-                    self.refresh_stats(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-            }
-        }
-
-        if ks.key == "escape"
-            && (self.editor_menu.is_some()
-                || self.agenda_menu.is_some()
-                || self.context_popup.is_some())
-        {
-            self.editor_menu = None;
-            self.agenda_menu = None;
-            self.agenda_menu_submenu = None;
-            self.close_context_popup(cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        // Primary+RET: new heading after the current subtree (Emacs
-        // `org-insert-heading-respect-content`, C-<return>; Cmd+RET
-        // in the macOS system profile, Ctrl+RET elsewhere).
-        // Alt+RET: next list item (`org-meta-return` on an item).
-        let heading_key = if profile.is_system_mac() {
-            ks.modifiers.platform && !ks.modifiers.alt && !ks.modifiers.control
-        } else {
-            ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
-        };
-        if ks.key == "enter" && heading_key {
-            let ed = self.focused_editor();
-            ed.update(cx, |e, ecx| e.insert_heading_after_subtree(ecx));
-            cx.stop_propagation();
-            return;
-        }
-        if ks.key == "enter" && ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform
-        {
-            let ed = self.focused_editor();
-            let _ = ed.update(cx, |e, ecx| e.insert_next_list_item(ecx));
-            cx.stop_propagation();
-            return;
-        }
-        // Table + fold keys. In source mode the live table widget
-        // rules (cell navigation on Tab/RET/Esc) do not apply to
-        // raw table lines; everything else keeps its bindings.
-        let ed = self.focused_editor();
-        let in_table = !self.source_mode
-            && (ed.read(cx).table_nav.is_some()
-                || ed.update(cx, |e, _| e.table_at_caret()).is_some());
-        let in_raw_table = self.source_mode && ed.update(cx, |e, _| e.table_at_caret()).is_some();
-        if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
-            if in_raw_table {
-                // Raw table line in source mode: plain text Tab.
-                ed.update(cx, |e, ecx| e.insert_tab_at_caret(ecx));
-            } else if in_table && ks.modifiers.shift {
-                ed.update(cx, |e, ecx| e.table_tab_prev(ecx));
-            } else if in_table {
-                ed.update(cx, |e, ecx| e.table_tab(ecx));
-            } else {
-                // TAB / S-TAB: org-cycle, but folding toggles only
-                // from a fold's header line (heading, #+begin_…,
-                // drawer opener). Anywhere else the keystroke is
-                // left unstopped for other uses.
-                let handled = ed.update(cx, |e, ecx| e.org_cycle(ecx));
-                if !handled {
-                    return;
-                }
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if ks.key == "enter" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
-        {
-            if in_table {
-                ed.update(cx, |e, ecx| e.table_ret(ecx));
-                cx.stop_propagation();
-                return;
-            }
-            return;
-        }
-        if ks.key == "escape" {
-            // Live table: Esc first drops a whole-cell selection
-            // (from Tab) back to a caret; with none selected it
-            // falls through to the ordinary Esc handling below.
-            if in_table && ed.update(cx, |e, ecx| e.escape_table_selection(ecx)) {
-                cx.stop_propagation();
-                return;
-            }
-            if ed.read(cx).mark_active() {
-                ed.update(cx, |e, ecx| e.clear_mark(ecx));
-                cx.stop_propagation();
-                return;
-            }
-            if self.context_menu.is_some() {
-                self.context_menu = None;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            // Esc does not leave focus mode — the modeline Focus
-            // button (or its profile keybinding) toggles it.
-            return;
-        }
-
         // Contextual C-c sequences (Emacs org-ctrl-c-ctrl-c /
         // org-ctrl-c-star): intercepted before the global trie, like
         // the TAB/RET table keys above, because their meaning
@@ -1332,6 +1203,135 @@ impl WorkspaceView {
                 }
             }
         }
+        // Shift+arrows on a heading line (no selection): cycle TODO /
+        // priority instead of extending the selection (Emacs-style).
+        if ks.modifiers.shift
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && matches!(ks.key.as_str(), "left" | "right" | "up" | "down")
+        {
+            let ed = self.focused_editor();
+            let no_selection = {
+                let b = &ed.read(cx).buffer;
+                b.anchor == b.head
+            };
+            // With an active mark (C-Space), Shift+arrows extend the
+            // region even on heading lines instead of cycling TODO.
+            let mark_on = ed.read(cx).mark_active();
+            if no_selection && !mark_on {
+                let on_heading = ed.update(cx, |e, _| e.heading_line_at_caret()).is_some();
+                if on_heading {
+                    match ks.key.as_str() {
+                        "left" => ed.update(cx, |e, ecx| e.cycle_todo_dir(true, ecx)),
+                        "right" => ed.update(cx, |e, ecx| e.cycle_todo_dir(false, ecx)),
+                        "up" => ed.update(cx, |e, ecx| e.cycle_priority(false, ecx)),
+                        _ => ed.update(cx, |e, ecx| e.cycle_priority(true, ecx)),
+                    }
+                    self.refresh_stats(cx);
+                    cx.stop_propagation();
+                    return ModeOutcome::Consumed;
+                }
+            }
+        }
+
+        if ks.key == "escape"
+            && (self.editor_menu.is_some()
+                || self.agenda_menu.is_some()
+                || self.context_popup.is_some())
+        {
+            self.editor_menu = None;
+            self.agenda_menu = None;
+            self.agenda_menu_submenu = None;
+            self.close_context_popup(cx);
+            cx.stop_propagation();
+            cx.notify();
+            return ModeOutcome::Consumed;
+        }
+        // Primary+RET: new heading after the current subtree (Emacs
+        // `org-insert-heading-respect-content`, C-<return>; Cmd+RET
+        // in the macOS system profile, Ctrl+RET elsewhere).
+        // Alt+RET: next list item (`org-meta-return` on an item).
+        let heading_key = if profile.is_system_mac() {
+            ks.modifiers.platform && !ks.modifiers.alt && !ks.modifiers.control
+        } else {
+            ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+        };
+        if ks.key == "enter" && heading_key {
+            let ed = self.focused_editor();
+            ed.update(cx, |e, ecx| e.insert_heading_after_subtree(ecx));
+            cx.stop_propagation();
+            return ModeOutcome::Consumed;
+        }
+        if ks.key == "enter" && ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform
+        {
+            let ed = self.focused_editor();
+            let _ = ed.update(cx, |e, ecx| e.insert_next_list_item(ecx));
+            cx.stop_propagation();
+            return ModeOutcome::Consumed;
+        }
+        // Table + fold keys. In source mode the live table widget
+        // rules (cell navigation on Tab/RET/Esc) do not apply to
+        // raw table lines; everything else keeps its bindings.
+        let ed = self.focused_editor();
+        let in_table = !self.source_mode
+            && (ed.read(cx).table_nav.is_some()
+                || ed.update(cx, |e, _| e.table_at_caret()).is_some());
+        let in_raw_table = self.source_mode && ed.update(cx, |e, _| e.table_at_caret()).is_some();
+        if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+            if in_raw_table {
+                // Raw table line in source mode: plain text Tab.
+                ed.update(cx, |e, ecx| e.insert_tab_at_caret(ecx));
+            } else if in_table && ks.modifiers.shift {
+                ed.update(cx, |e, ecx| e.table_tab_prev(ecx));
+            } else if in_table {
+                ed.update(cx, |e, ecx| e.table_tab(ecx));
+            } else {
+                // TAB / S-TAB: org-cycle, but folding toggles only
+                // from a fold's header line (heading, #+begin_…,
+                // drawer opener). Anywhere else the keystroke is
+                // left unstopped for other uses.
+                let handled = ed.update(cx, |e, ecx| e.org_cycle(ecx));
+                if !handled {
+                    return ModeOutcome::Owned;
+                }
+            }
+            cx.stop_propagation();
+            return ModeOutcome::Consumed;
+        }
+        if ks.key == "enter" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+        {
+            if in_table {
+                ed.update(cx, |e, ecx| e.table_ret(ecx));
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            return ModeOutcome::Owned;
+        }
+        if ks.key == "escape" {
+            // Live table: Esc first drops a whole-cell selection
+            // (from Tab) back to a caret; with none selected it
+            // falls through to the ordinary Esc handling below.
+            if in_table && ed.update(cx, |e, ecx| e.escape_table_selection(ecx)) {
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if ed.read(cx).mark_active() {
+                ed.update(cx, |e, ecx| e.clear_mark(ecx));
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                cx.notify();
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            // Esc does not leave focus mode — the modeline Focus
+            // button (or its profile keybinding) toggles it.
+            return ModeOutcome::Owned;
+        }
+
         ModeOutcome::Pass
     }
 
