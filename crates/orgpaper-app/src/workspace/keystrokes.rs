@@ -84,19 +84,6 @@ impl WorkspaceView {
             }
         }
 
-        // Incremental search inside the agenda panel consumes
-        // keys while active (C-s / C-r), ahead of the panel map.
-        if self.agenda.search_active && self.handle_agenda_search_key(ks, window, cx) {
-            cx.stop_propagation();
-            return;
-        }
-
-        // Incremental search consumes keys while active.
-        if self.search_active && self.handle_search_key(ks, window, cx) {
-            cx.stop_propagation();
-            return;
-        }
-
         // Agenda-focused keys (read-only panel, Emacs
         // `org-agenda-mode-map`): letter commands, digit argument,
         // C-u, pending prefixes (`v`, `B`). View selection lives in
@@ -781,6 +768,8 @@ impl WorkspaceView {
             Mode::AgendaDispatcher => self.mode_agenda_dispatcher(ks, window, cx),
             Mode::ContextMenu => self.mode_context_menu(ks, window, cx),
             Mode::Minibuffer => self.mode_minibuffer(ks, window, cx),
+            Mode::AgendaSearch => self.mode_agenda_search(ks, window, cx),
+            Mode::Search => self.mode_search(ks, window, cx),
             // The remaining modes are still the flat chain below the
             // loop; they move into mode handlers one commit at a time.
             _ => ModeOutcome::Pass,
@@ -1257,6 +1246,36 @@ impl WorkspaceView {
             }
         }
         ModeOutcome::Owned
+    }
+
+    /// Incremental search inside the agenda panel consumes keys while
+    /// active (C-s / C-r), ahead of the panel map.
+    fn mode_agenda_search(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ModeOutcome {
+        if self.agenda.search_active && self.handle_agenda_search_key(ks, window, cx) {
+            ModeOutcome::Consumed
+        } else {
+            ModeOutcome::Pass
+        }
+    }
+
+    /// Incremental search in the editor consumes keys while active
+    /// (C-s / C-r, F3 / primary-G in the system profile).
+    fn mode_search(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ModeOutcome {
+        if self.search_active && self.handle_search_key(ks, window, cx) {
+            ModeOutcome::Consumed
+        } else {
+            ModeOutcome::Pass
+        }
     }
 
     // -- drag handling ------------------------------------------------------------
