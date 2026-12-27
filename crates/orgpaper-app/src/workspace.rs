@@ -243,6 +243,9 @@ pub struct WorkspaceView {
     /// Running clocks across the indexed files (indexed CLOCK
     /// lines, so they survive reload) for the modeline chip.
     running_clocks: Vec<orgpaper_service::RunningClock>,
+    /// Entry last clocked into this session (`org-clock-in-last`
+    /// target; Emacs keeps the equivalent marker in memory).
+    last_clocked: Option<orgpaper_core::model::EntryRef>,
     last_clock_tick: Instant,
     focus_mode: bool,
     source_mode: bool,
@@ -496,6 +499,7 @@ impl WorkspaceView {
             today_count: 0,
             overdue_count: 0,
             running_clocks: Vec::new(),
+            last_clocked: None,
             last_clock_tick: Instant::now(),
             focus_mode: false,
             source_mode: false,
@@ -632,7 +636,7 @@ impl WorkspaceView {
         ws.wire_all_editors(cx);
         ws.apply_line_numbers(cx);
         ws.rebuild_sidebar_rows();
-        ws.refresh_stats();
+        ws.refresh_stats(cx);
         ws.echo_spell_diagnostics(cx);
         // Service event bridge: poll the watcher on a timer.
         let svc = service.clone();
@@ -658,7 +662,7 @@ impl WorkspaceView {
                         // counters and the open week re-query even
                         // without any file event.
                         if ws.agenda.stats_date != today {
-                            ws.refresh_stats();
+                            ws.refresh_stats(cx);
                         }
                         // Running-clock tick: while any clock runs
                         // (modeline list or a clocked agenda row),
@@ -672,8 +676,7 @@ impl WorkspaceView {
                                     s.hits.iter().any(|h| h.clock_started_minutes.is_some())
                                 });
                         if any_clock && ws.last_clock_tick.elapsed() >= Duration::from_millis(700) {
-                            ws.last_clock_tick = Instant::now();
-                            ws.running_clocks = ws.service.running_clocks();
+                            ws.refresh_running_clocks(cx);
                             cx.notify();
                         }
                         if !events.is_empty() {
@@ -699,11 +702,7 @@ impl WorkspaceView {
     /// window exists): each new size becomes the pending state the
     /// poll loop and app quit persist. The subscription lives in
     /// `_subscriptions` for the view's lifetime.
-    pub fn install_window_bounds_observer(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn install_window_bounds_observer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.observe_window_bounds(window, |ws, window, _cx| {
             ws.note_window_bounds(window);
         });
@@ -816,7 +815,7 @@ impl WorkspaceView {
             }
         }
         self.refresh_files();
-        self.refresh_stats();
+        self.refresh_stats(cx);
         cx.notify();
     }
 }

@@ -36,17 +36,11 @@ pub(crate) fn contextual_c_c_completions(ctx: Option<TableContext>) -> Vec<(Vec<
     match ctx {
         Some(TableContext::FormulaLine { .. }) => vec![
             (vec![Chord::ctrl("c"), star.clone()], Cmd::CalcCurrentTblfm),
-            (
-                vec![Chord::ctrl("c"), Chord::ctrl("c")],
-                Cmd::OrgCtrlCCtrlC,
-            ),
+            (vec![Chord::ctrl("c"), Chord::ctrl("c")], Cmd::OrgCtrlCCtrlC),
         ],
         Some(_) => vec![
             (vec![Chord::ctrl("c"), star], Cmd::TableRecalculate),
-            (
-                vec![Chord::ctrl("c"), Chord::ctrl("c")],
-                Cmd::OrgCtrlCCtrlC,
-            ),
+            (vec![Chord::ctrl("c"), Chord::ctrl("c")], Cmd::OrgCtrlCCtrlC),
         ],
         None => vec![(vec![Chord::ctrl("c"), star], Cmd::ToggleHeading)],
     }
@@ -132,6 +126,11 @@ pub(crate) fn palette_always_commands(seen: &[Cmd], profile: KeymapProfile) -> V
             Cmd::InspectorScheduled,
             Cmd::InspectorDeadline,
             Cmd::ClockToggle,
+            Cmd::ClockOut,
+            Cmd::ClockIn,
+            Cmd::ClockInLast,
+            Cmd::ClockCancel,
+            Cmd::ClockGoto,
             Cmd::Refile,
             Cmd::KillBuffer,
             Cmd::ExchangeMark,
@@ -153,6 +152,44 @@ pub fn bind_app_keys(cx: &mut App) {
 }
 
 impl WorkspaceView {
+    /// Entry under the focused editor's caret, as a stable ref
+    /// (for last-clocked tracking in the clock commands).
+    fn caret_entry_ref(&self, cx: &mut Context<Self>) -> Option<orgpaper_core::model::EntryRef> {
+        let ed = self.focused_editor();
+        let (path, text, caret) = {
+            let b = &ed.read(cx).buffer;
+            (b.path.clone(), b.text.clone(), b.cursor())
+        };
+        let path = path.unwrap_or_else(|| PathBuf::from("scratch.org"));
+        let cfg = self.service.core_config();
+        orgpaper_core::model::parse_entries(&text, &path, &cfg)
+            .iter()
+            .rfind(|e| e.start <= caret)
+            .map(orgpaper_core::model::EntryRef::from_entry)
+    }
+
+    /// Open `r`'s file and put the caret on the entry (resolved
+    /// against the fresh buffer text, so stale offsets from unsaved
+    /// edits above the heading do not strand the caret).
+    fn goto_entry_ref(
+        &mut self,
+        r: &orgpaper_core::model::EntryRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file(&r.file, None, cx);
+        let ed = self.focused_editor();
+        let text = ed.read(cx).buffer.text.clone();
+        let cfg = self.service.effective_core_config(&r.file, &text);
+        let entries = orgpaper_core::model::parse_entries(&text, &r.file, &cfg);
+        let start = r.resolve(&entries).map(|e| e.start).unwrap_or(r.start);
+        ed.update(cx, |e, ecx| {
+            e.buffer.collapse(start.min(e.buffer.text.len()));
+            ecx.notify();
+        });
+        self.focus_editor_view(window, cx);
+    }
+
     pub(crate) fn exec_command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             Cmd::OpenFile => self.open_find_file(MiniMode::FindFile, "Find file: ", window, cx),
@@ -173,12 +210,109 @@ impl WorkspaceView {
                 } else {
                     let ed = self.focused_editor();
                     ed.update(cx, |e, ecx| e.cycle_todo_at_caret(ecx));
-                    self.refresh_stats();
+                    self.refresh_stats(cx);
+                    self.refresh_running_clocks(cx);
                 }
             }
             Cmd::ClockToggle => {
+                let entry_ref = self.caret_entry_ref(cx);
                 let ed = self.focused_editor();
-                ed.update(cx, |e, ecx| e.clock_toggle_at_caret(ecx));
+                let clocked_out = ed.update(cx, |e, ecx| e.clock_out_at_caret(ecx));
+                if clocked_out {
+                    if let Some(r) = entry_ref {
+                        self.last_clocked = Some(r);
+                    }
+                } else {
+                    let clocked_in = ed.update(cx, |e, ecx| e.clock_in_at_caret(ecx));
+                    if clocked_in {
+                        if let Some(r) = entry_ref {
+                            self.last_clocked = Some(r);
+                        }
+                    }
+                }
+                self.refresh_running_clocks(cx);
+            }
+            Cmd::ClockIn => {
+                let entry_ref = self.caret_entry_ref(cx);
+                let ed = self.focused_editor();
+                let changed = ed.update(cx, |e, ecx| e.clock_in_at_caret(ecx));
+                if changed {
+                    if let Some(r) = entry_ref {
+                        self.last_clocked = Some(r);
+                    }
+                    self.refresh_running_clocks(cx);
+                } else if entry_ref.is_none() {
+                    self.set_status("No entry at point", cx);
+                } else {
+                    self.set_status("Already clocked in on this entry", cx);
+                }
+            }
+            Cmd::ClockOut => {
+                let ed = self.focused_editor();
+                let changed = ed.update(cx, |e, ecx| e.clock_out_at_caret(ecx));
+                if changed {
+                    self.refresh_running_clocks(cx);
+                } else {
+                    self.set_status("No running clock on this entry", cx);
+                }
+            }
+            Cmd::ClockCancel => {
+                let ed = self.focused_editor();
+                let changed = ed.update(cx, |e, ecx| e.clock_cancel_at_caret(ecx));
+                if changed {
+                    self.refresh_running_clocks(cx);
+                } else {
+                    self.set_status("No running clock on this entry", cx);
+                }
+            }
+            Cmd::ClockInLast => {
+                self.refresh_running_clocks(cx);
+                let target = self
+                    .last_clocked
+                    .clone()
+                    .or_else(|| self.running_clocks.last().map(|c| c.entry_ref.clone()));
+                match target {
+                    None => self.set_status("No last clocked task", cx),
+                    Some(r) => {
+                        let resolved =
+                            self.service.read_file(&r.file).ok().and_then(|(text, _)| {
+                                let cfg = self.service.effective_core_config(&r.file, &text);
+                                let entries =
+                                    orgpaper_core::model::parse_entries(&text, &r.file, &cfg);
+                                r.resolve(&entries).map(|e| e.start)
+                            });
+                        match resolved {
+                            Some(start) => {
+                                let now = self.service.now();
+                                match self.service.op_clock_in(&r.file, start, now) {
+                                    Ok(_) => {
+                                        self.last_clocked = Some(r.clone());
+                                        self.reload_buffers_of(&r.file, cx);
+                                        self.refresh_running_clocks(cx);
+                                        self.goto_entry_ref(&r, window, cx);
+                                        self.set_status(
+                                            format!("Clocked in: {}", r.file.display()),
+                                            cx,
+                                        );
+                                    }
+                                    Err(e) => self.set_status_error(e, cx),
+                                }
+                            }
+                            None => self.set_status("Last clocked entry no longer exists", cx),
+                        }
+                    }
+                }
+            }
+            Cmd::ClockGoto => {
+                self.refresh_running_clocks(cx);
+                let target = self
+                    .last_clocked
+                    .clone()
+                    .or_else(|| self.running_clocks.last().map(|c| c.entry_ref.clone()));
+                match target {
+                    Some(r) => self.goto_entry_ref(&r, window, cx),
+                    None => self.set_status("No clocked task to go to", cx),
+                }
             }
             Cmd::InspectorScheduled => {
                 if self.agenda.focused && self.agenda.open {
@@ -442,6 +576,11 @@ impl WorkspaceView {
             "execute-extended-command" => Some(Cmd::CommandPalette),
             "org-todo" | "cycle-todo" => Some(Cmd::CycleTodo),
             "org-clock-in-out" | "clock" => Some(Cmd::ClockToggle),
+            "org-clock-in" => Some(Cmd::ClockIn),
+            "org-clock-out" => Some(Cmd::ClockOut),
+            "org-clock-in-last" => Some(Cmd::ClockInLast),
+            "org-clock-cancel" => Some(Cmd::ClockCancel),
+            "org-clock-goto" => Some(Cmd::ClockGoto),
             "org-schedule" => Some(Cmd::InspectorScheduled),
             "org-deadline" => Some(Cmd::InspectorDeadline),
             "org-agenda" | "agenda" => Some(Cmd::AgendaDispatch),
@@ -931,6 +1070,11 @@ mod contextual_completions_tests {
             Cmd::InspectorScheduled,
             Cmd::InspectorDeadline,
             Cmd::ClockToggle,
+            Cmd::ClockOut,
+            Cmd::ClockIn,
+            Cmd::ClockInLast,
+            Cmd::ClockCancel,
+            Cmd::ClockGoto,
             Cmd::Refile,
             Cmd::KillBuffer,
             Cmd::ExchangeMark,

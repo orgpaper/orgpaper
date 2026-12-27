@@ -140,7 +140,7 @@ impl WorkspaceView {
         self.jump_to_search(&search, cx);
         self.expand_dirs_to(&canon);
         self.touch_recent(canon);
-        self.refresh_stats();
+        self.refresh_stats(cx);
         cx.notify();
     }
 
@@ -182,7 +182,7 @@ impl WorkspaceView {
         self.jump_to_search(&search, cx);
         self.expand_dirs_to(&canon);
         self.touch_recent(canon);
-        self.refresh_stats();
+        self.refresh_stats(cx);
         cx.notify();
     }
 
@@ -432,7 +432,7 @@ impl WorkspaceView {
                 }
             }
             Err(e) => {
-                self.set_status(e, cx);
+                self.set_status_error(e, cx);
             }
         }
     }
@@ -470,7 +470,7 @@ impl WorkspaceView {
                     self.set_status(format!("Saved {}", canon.display()), cx);
                 }
             }
-            Err(err) => self.set_status(err.to_string(), cx),
+            Err(err) => self.set_status_error(err.to_string(), cx),
         }
     }
 
@@ -500,21 +500,47 @@ impl WorkspaceView {
                 self.refresh_spell_for_buffer(bid, cx, true);
                 self.set_status(format!("Reverted {}", path.display()), cx);
             }
-            Err(e) => self.set_status(e, cx),
+            Err(e) => self.set_status_error(e, cx),
         }
     }
 
     pub(super) fn reload_buffers_of(&mut self, file: &Path, cx: &mut Context<Self>) {
         if let Ok((text, hash)) = self.service.read_file(file) {
+            let target = canon_or(file.to_path_buf());
             for ed in self.editors.clone() {
-                if ed.read(cx).buffer.path.as_deref() == Some(file) {
-                    let bid = ed.read(cx).buffer.id;
-                    let text_clone = text.clone();
-                    ed.update(cx, |e, ecx| {
-                        e.buffer.reload(text.clone(), hash);
-                        ecx.notify();
-                    });
-                    self.sync_buffer_text(bid, text_clone, cx);
+                // Canonical comparison: callers pass spellings that
+                // may differ from the buffer's (archive targets,
+                // typed destinations). Dirty buffers are skipped —
+                // their unsaved edits win, and the save-time hash
+                // check surfaces the divergence instead of silently
+                // discarding them.
+                let is_target = ed
+                    .read(cx)
+                    .buffer
+                    .path
+                    .as_deref()
+                    .map(|p| canon_or(p.to_path_buf()))
+                    == Some(target.clone());
+                if is_target {
+                    if ed.read(cx).buffer.is_dirty() {
+                        let name = ed.read(cx).buffer.display_name();
+                        // Same message as the watcher external-change
+                        // path: the file on disk is newer than the
+                        // buffer's saved hash, so the user sees the
+                        // conflict now (not only on save).
+                        self.set_status(
+                            format!("{name} changed on disk (buffer has unsaved changes)"),
+                            cx,
+                        );
+                    } else {
+                        let bid = ed.read(cx).buffer.id;
+                        let text_clone = text.clone();
+                        ed.update(cx, |e, ecx| {
+                            e.buffer.reload(text.clone(), hash);
+                            ecx.notify();
+                        });
+                        self.sync_buffer_text(bid, text_clone, cx);
+                    }
                 }
             }
         }

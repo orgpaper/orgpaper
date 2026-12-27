@@ -894,7 +894,7 @@ impl WorkspaceView {
                         "up" => ed.update(cx, |e, ecx| e.cycle_priority(false, ecx)),
                         _ => ed.update(cx, |e, ecx| e.cycle_priority(true, ecx)),
                     }
-                    self.refresh_stats();
+                    self.refresh_stats(cx);
                     cx.stop_propagation();
                     return;
                 }

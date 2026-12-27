@@ -545,7 +545,7 @@ impl WorkspaceView {
         {
             Ok((file, _)) => {
                 self.set_status(format!("Captured to {}", file.display()), cx);
-                self.refresh_stats();
+                self.refresh_stats(cx);
             }
             Err(e) => self.set_status(format!("org-protocol capture failed: {e}"), cx),
         }

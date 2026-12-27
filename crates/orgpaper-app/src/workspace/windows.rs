@@ -412,6 +412,7 @@ impl WorkspaceView {
         }
         if let Some(w) = self.window_of_buffer(buf_idx) {
             self.focus_pane(w, window, cx);
+            self.maybe_prompt_external_change(buf_idx, window, cx);
             return;
         }
         let win = self.focused_leaf();
@@ -419,12 +420,52 @@ impl WorkspaceView {
         self.win_focus = win;
         self.ensure_pane_editors(cx);
         self.focus_editor_view(window, cx);
+        self.maybe_prompt_external_change(buf_idx, window, cx);
         cx.notify();
     }
 
     pub(super) fn focus_editor_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.focused_editor().read(cx).focus_handle(cx);
         window.focus(&handle, cx);
+    }
+
+    /// When switching to a dirty buffer whose file changed on disk,
+    /// surface the same y/n/r confirmation used by save.
+    fn maybe_prompt_external_change(
+        &mut self,
+        buf_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_confirm.is_some()
+            || self.minibuffer.read(cx).state.mode != crate::minibuffer::MiniMode::Hidden
+        {
+            return;
+        }
+        let Some(ed) = self.editors.get(buf_idx).cloned() else {
+            return;
+        };
+        let (bid, name, changed) = {
+            let b = &ed.read(cx).buffer;
+            let changed = b.is_dirty()
+                && b.path
+                    .as_deref()
+                    .map(|p| self.buffer_changed_on_disk(p, b.saved_hash))
+                    .unwrap_or(false);
+            (b.id, b.display_name(), changed)
+        };
+        if !changed {
+            return;
+        }
+        self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
+        self.open_confirm_yn(
+            &format!(
+                "{name} changed on disk; really edit the buffer? (y, n, r or {}) ",
+                confirm_help_key(self.keymap.profile())
+            ),
+            window,
+            cx,
+        );
     }
 
     /// Remove a window only; its buffer stays in the buffer list.

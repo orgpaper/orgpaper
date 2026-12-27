@@ -629,7 +629,7 @@ impl WorkspaceView {
             EditorMenuAction::CopyLinkAddress => self.copy_link_at_caret(cx),
             EditorMenuAction::CycleTodo => {
                 ed.update(cx, |e, ecx| e.cycle_todo_at_caret(ecx));
-                self.refresh_stats();
+                self.refresh_stats(cx);
             }
             EditorMenuAction::TableRecalc => self.recalc_table_from_context(cx),
             EditorMenuAction::TableRecalcRow => self.recalc_row_from_context(cx),

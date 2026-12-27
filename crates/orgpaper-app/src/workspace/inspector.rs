@@ -95,7 +95,7 @@ impl WorkspaceView {
                                             e2.buffer.apply_edited(&e, crate::buffer::Group::New);
                                             ecx.notify();
                                         });
-                                        ws.refresh_stats();
+                                        ws.refresh_stats(cx);
                                     }
                                 });
                             },

@@ -65,7 +65,7 @@ impl WorkspaceView {
             // agenda hits and counters now, or the panel keeps
             // addressing entries by their pre-edit byte offsets
             // (a length-changing edit above a heading moves it).
-            self.refresh_stats();
+            self.refresh_stats(cx);
             return;
         }
         match self.service.reload_config() {
@@ -100,8 +100,18 @@ impl WorkspaceView {
                 self.line_numbers_global = cfg.line_numbers;
                 self.apply_line_numbers(cx);
                 self.keymap = make_keymap(&self.service);
+                // org_display_root is a startup-cached spelling of
+                // org_dir; when the new org_dir no longer contains
+                // it (the usual case after editing org_dir), Files
+                // would keep showing the old root until restart.
+                let new_root = self.org_root_lex();
+                if self.files_mode == FilesMode::Org
+                    && !self.org_display_root.starts_with(&new_root)
+                {
+                    self.org_display_root = new_root;
+                }
                 self.refresh_files();
-                self.refresh_stats();
+                self.refresh_stats(cx);
                 self.set_status("Settings applied", cx);
                 // New defaults/dictionaries apply to every buffer;
                 // bad spell_path entries echo in the error tone.
@@ -112,7 +122,11 @@ impl WorkspaceView {
                 // One-line summary in the echo area (error tone);
                 // the full TOML diagnostic rides along as its tooltip.
                 let detail = e.detail.clone();
-                self.set_status_error_with_detail(format!("Settings error: {}", e.summary), detail, cx);
+                self.set_status_error_with_detail(
+                    format!("Settings error: {}", e.summary),
+                    detail,
+                    cx,
+                );
             }
         }
     }
@@ -296,15 +310,77 @@ impl WorkspaceView {
         self.rebuild_sidebar_rows();
     }
 
-    pub(super) fn refresh_stats(&mut self) {
+    pub(super) fn refresh_stats(&mut self, cx: &mut Context<Self>) {
         let today = self.service.today();
         let hits = self.service.agenda(AgendaView::Today, today);
         self.today_count = hits.len();
         self.overdue_count = hits.iter().filter(|h| h.date < today).count();
         self.agenda.stats_date = today;
-        self.running_clocks = self.service.running_clocks();
-        self.last_clock_tick = Instant::now();
         self.refresh_agenda_hits();
+        // Overlay open-buffer clocks so editor clock operations show
+        // up before save and do not disappear after save/index reload.
+        self.refresh_running_clocks(cx);
+    }
+
+    /// Running clocks for the modeline and the agenda clock chips:
+    /// index entries for files that are not open, buffer-derived
+    /// clocks for files that are. Editor clock/todo operations edit
+    /// the buffer only and the index catches up at save, so reading
+    /// the index alone left the chip showing the previous clock
+    /// until the file was saved again; the open buffer is newer.
+    /// Buffer hits also patch `clock_started_minutes` on open
+    /// agenda rows (matched by entry offset) for the same reason.
+    pub(super) fn refresh_running_clocks(&mut self, cx: &mut Context<Self>) {
+        let mut clocks = self.service.running_clocks();
+        let cfg = self.service.core_config();
+        let mut open_files: Vec<PathBuf> = Vec::new();
+        let mut buffer_entries: Vec<(PathBuf, Vec<orgpaper_core::model::Entry>)> = Vec::new();
+        for ed in self.editors.clone() {
+            let (path, text) = {
+                let b = &ed.read(cx).buffer;
+                (b.path.clone(), b.text.clone())
+            };
+            let Some(path) = path else { continue };
+            let canon = canon_or(path);
+            if !open_files.contains(&canon) {
+                open_files.push(canon.clone());
+            }
+            let entries = orgpaper_core::model::parse_entries(&text, &canon, &cfg);
+            buffer_entries.push((canon, entries));
+        }
+        // Drop index clocks for files that are open; the buffer
+        // (possibly dirty) is the fresher source for them.
+        clocks.retain(|c| !open_files.contains(&c.entry_ref.file));
+        for (_, entries) in &buffer_entries {
+            for e in entries {
+                if let Some(minutes) = e.running_clock.as_ref().and_then(|t| t.absolute_minutes()) {
+                    clocks.push(orgpaper_service::RunningClock {
+                        title: e.title.clone(),
+                        entry_ref: orgpaper_core::model::EntryRef::from_entry(e),
+                        started_minutes: minutes,
+                    });
+                }
+            }
+        }
+        clocks.sort_by_key(|c| c.started_minutes);
+        self.running_clocks = clocks;
+        if !buffer_entries.is_empty() {
+            for section in &mut self.agenda.sections {
+                for hit in &mut section.hits {
+                    let Some((_, entries)) = buffer_entries
+                        .iter()
+                        .find(|(f, _)| *f == hit.entry_ref.file)
+                    else {
+                        continue;
+                    };
+                    if let Some(e) = entries.iter().find(|e| e.start == hit.entry_ref.start) {
+                        hit.clock_started_minutes =
+                            e.running_clock.as_ref().and_then(|t| t.absolute_minutes());
+                    }
+                }
+            }
+        }
+        self.last_clock_tick = Instant::now();
     }
 
     pub(super) fn expand_dirs_to(&mut self, path: &Path) {
@@ -588,7 +664,7 @@ impl WorkspaceView {
         }
         let _ = overwrite;
         self.refresh_files();
-        self.refresh_stats();
+        self.refresh_stats(cx);
         self.set_status(
             format!("Renamed {} -> {}", old_c.display(), new_c.display()),
             cx,
