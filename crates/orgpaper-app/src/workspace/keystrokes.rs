@@ -1,4 +1,64 @@
+//! Keystroke dispatch: a mode stack. Keys are offered to the modes
+//! top-down (highest priority first); the first mode that takes the
+//! key wins. The stack replaces the flat if-chain this file used to
+//! be: each capturing state (minibuffer, search, repeat-mode, ...) is
+//! one mode, and [`Mode::Text`] is the base frame every keystroke ends
+//! at (editor keys, contextual sequences, the global key trie).
+
 use super::*;
+
+/// One frame of the keystroke mode stack, in [`MODES`] order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The floating agenda dispatcher popup is open (single-key
+    /// dispatch; the minibuffer is never open then).
+    AgendaDispatcher,
+    /// An in-window fallback context menu is open (arrow-key
+    /// navigation; the native popup window handles its own keys).
+    ContextMenu,
+    /// The minibuffer prompt is open (text input, confirm, file,
+    /// date and spell modes).
+    Minibuffer,
+    /// Incremental search inside the agenda panel (C-s / C-r).
+    AgendaSearch,
+    /// Incremental search in the editor (isearch, C-s / C-r).
+    Search,
+    /// The agenda panel is focused (read-only panel map).
+    AgendaPanel,
+    /// Emacs repeat-mode is active (resize / other-window maps).
+    Repeat,
+    /// A key prefix is pending: which-key paging (C-h n / C-h p).
+    WhichKey,
+    /// The base text frame: editor keys, contextual C-c sequences,
+    /// prefix arguments and the global key trie.
+    Text,
+}
+
+/// The mode stack in dispatch order: capturing modes first, the base
+/// [`Mode::Text`] last.
+const MODES: &[Mode] = &[
+    Mode::AgendaDispatcher,
+    Mode::ContextMenu,
+    Mode::Minibuffer,
+    Mode::AgendaSearch,
+    Mode::Search,
+    Mode::AgendaPanel,
+    Mode::Repeat,
+    Mode::WhichKey,
+    Mode::Text,
+];
+
+/// What a mode did with a keystroke.
+enum ModeOutcome {
+    /// The key is consumed: stop propagation and dispatch.
+    Consumed,
+    /// The mode owns the key but does not consume it: stop dispatch
+    /// and leave propagation to the view hierarchy (the key may still
+    /// reach the focused editor, e.g. as text input).
+    Owned,
+    /// The mode does not handle the key: offer it to the next mode.
+    Pass,
+}
 
 impl WorkspaceView {
     /// Global keystroke handling (registered as a GPUI interceptor).
@@ -13,10 +73,15 @@ impl WorkspaceView {
         if ks.key == "shift" {
             self.set_shift_held(true, cx);
         }
-        // The floating agenda dispatcher captures keys while open
-        // (single-key dispatch; the minibuffer is never open then).
-        if self.handle_agenda_dispatcher_key(ks, window, cx) {
-            return;
+        for mode in MODES {
+            match self.dispatch_mode(*mode, ks, window, cx) {
+                ModeOutcome::Consumed => {
+                    cx.stop_propagation();
+                    return;
+                }
+                ModeOutcome::Owned => return,
+                ModeOutcome::Pass => {}
+            }
         }
         // In-window fallback context menus capture the arrow keys
         // (the native popup window handles its own keys).
@@ -1132,6 +1197,40 @@ impl WorkspaceView {
                     }
                 }
             }
+        }
+    }
+
+    /// Offer the keystroke to one mode of the stack.
+    fn dispatch_mode(
+        &mut self,
+        mode: Mode,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ModeOutcome {
+        match mode {
+            Mode::AgendaDispatcher => self.mode_agenda_dispatcher(ks, window, cx),
+            // The remaining modes are still the flat chain below the
+            // loop; they move into mode handlers one commit at a time.
+            _ => ModeOutcome::Pass,
+        }
+    }
+
+    /// The floating agenda dispatcher captures keys while open
+    /// (single-key dispatch; the minibuffer is never open then).
+    fn mode_agenda_dispatcher(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ModeOutcome {
+        if !self.agenda_dispatcher_open {
+            return ModeOutcome::Pass;
+        }
+        if self.handle_agenda_dispatcher_key(ks, window, cx) {
+            ModeOutcome::Consumed
+        } else {
+            ModeOutcome::Pass
         }
     }
 
