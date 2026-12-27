@@ -162,8 +162,7 @@ mod visual;
 
 /// Bitmask of caches that need rebuilding: LAYOUT, DECORATIONS, SYNTAX.
 /// Each consumer clears its own flag when it refreshes, enabling partial
-/// invalidation instead of the old "\u{0}invalidate" sentinel that forced
-/// a cold reparse of the whole document on every config change.
+/// invalidation instead of forcing a cold reparse of the whole document.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct CacheFlags(u8);
 
