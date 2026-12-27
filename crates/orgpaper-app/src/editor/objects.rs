@@ -629,10 +629,8 @@ impl EditorView {
         // replacement of [a.start, b.subtree_end): the caret is moved
         // by hand below, so no finer mapping through the swap is needed.
         let text = &self.buffer.text;
-        let mut swapped = String::with_capacity(b.subtree_end - a.start);
-        swapped.push_str(&text[b.start..b.subtree_end]);
-        swapped.push_str(&text[a.subtree_end..b.start]);
-        swapped.push_str(&text[a.start..a.subtree_end]);
+        let swapped =
+            swapped_sibling_span(text, (a.start, a.subtree_end), (b.start, b.subtree_end));
         let ts = |n: usize| orgcst::TextSize::from(u32::try_from(n).unwrap_or(u32::MAX));
         let edits = orgcst::EditSet::single(
             text,

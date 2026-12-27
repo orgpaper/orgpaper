@@ -368,6 +368,34 @@ pub fn heading_insert_after_subtree(text: &str, cfg: &CoreConfig, caret: usize) 
     (insert_at, insert)
 }
 
+/// The replacement text for swapping two adjacent sibling subtrees:
+/// `a` is the earlier span, `b` the later one, and the result replaces
+/// `text[a.0..b.1]` with the later subtree followed by the earlier one
+/// (the gap slice between them stays in place between the two). A
+/// newline is inserted at a seam that would otherwise glue two lines
+/// together: the later subtree can end without one at EOF while the
+/// gap is empty because the earlier subtree's range already includes
+/// its trailing newline.
+pub(super) fn swapped_sibling_span(text: &str, a: (usize, usize), b: (usize, usize)) -> String {
+    let later = &text[b.0..b.1];
+    let middle = &text[a.1..b.0];
+    let earlier = &text[a.0..a.1];
+    let mut out = String::with_capacity(b.1 - a.0 + 2);
+    out.push_str(later);
+    if !later.is_empty() && !later.ends_with('\n') && !middle.starts_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(middle);
+    out.push_str(earlier);
+    if !earlier.is_empty() && !earlier.ends_with('\n') {
+        let suffix = &text[b.1..];
+        if !suffix.is_empty() && !suffix.starts_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub(super) fn is_heading_line(line: &str) -> bool {
     // Org headings start in column 0; an indented `* ` is a list
     // bullet, not a heading.
@@ -1115,4 +1143,61 @@ pub fn line_range_at(text: &str, offset: usize) -> (usize, usize) {
         .map(|i| offset + i)
         .unwrap_or(text.len());
     (start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::swapped_sibling_span;
+
+    fn span(text: &str, start_marker: &str, end: usize) -> (usize, usize) {
+        (text.find(start_marker).unwrap(), end)
+    }
+
+    #[test]
+    fn swap_at_eof_without_trailing_newline_keeps_lines_separate() {
+        // The later subtree ends at EOF with no trailing newline, and
+        // the earlier subtree's span already includes its own trailing
+        // newline (so the gap slice is empty): the swap must not glue
+        // the two subtrees onto one line.
+        let text = "* Sibling A\n** Child A\n* Sibling B\n** Child B";
+        let a = span(text, "* Sibling A", text.find("* Sibling B").unwrap());
+        let b = (a.1, text.len());
+        assert_eq!(
+            swapped_sibling_span(text, a, b),
+            "* Sibling B\n** Child B\n* Sibling A\n** Child A\n"
+        );
+    }
+
+    #[test]
+    fn swap_mid_document_preserves_following_content() {
+        let text = "* Sibling A\n** Child A\n* Sibling B\n** Child B\n* Third\n";
+        let b_start = text.find("* Sibling B").unwrap();
+        let b_end = text.find("* Third").unwrap();
+        let swapped = swapped_sibling_span(text, (0, b_start), (b_start, b_end));
+        let full = format!("{swapped}{}", &text[b_end..]);
+        assert_eq!(
+            full,
+            "* Sibling B\n** Child B\n* Sibling A\n** Child A\n* Third\n"
+        );
+    }
+
+    #[test]
+    fn swap_with_gap_newline_does_not_double_it() {
+        // Spans that exclude the trailing newline: the gap slice
+        // supplies the separator, no extra newline is added.
+        let text = "* Sibling A\n** Child A\n* Sibling B\n** Child B";
+        let a_start = 0;
+        let a_end = text.find("* Sibling B").unwrap() - 1;
+        let b_start = a_end + 1;
+        let swapped = swapped_sibling_span(text, (a_start, a_end), (b_start, text.len()));
+        assert_eq!(swapped, "* Sibling B\n** Child B\n* Sibling A\n** Child A");
+    }
+
+    #[test]
+    fn swap_preserves_trailing_blank_lines_of_earlier_subtree() {
+        let text = "* A\n\n\n* B\n";
+        let b_start = text.find("* B").unwrap();
+        let swapped = swapped_sibling_span(text, (0, b_start), (b_start, text.len()));
+        assert_eq!(swapped, "* B\n* A\n\n\n");
+    }
 }
