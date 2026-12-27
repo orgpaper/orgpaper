@@ -84,280 +84,6 @@ impl WorkspaceView {
             }
         }
 
-        // Emacs single-chord editor keys. Skipped while a C-x/C-c
-        // prefix is pending (those sequences belong to the keymap
-        // trie below — e.g. C-x C-s is Save, not search).
-        if profile.is_emacs() && self.keymap.pending_len() == 0 {
-            if ks.modifiers.control
-                && !ks.modifiers.alt
-                && !ks.modifiers.platform
-                && (ks.key == "space" || ks.key == " " || ks.key == "@")
-            {
-                let ed = self.focused_editor();
-                ed.update(cx, |e, ecx| e.set_mark(ecx));
-                cx.stop_propagation();
-                return;
-            }
-            if ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt && ks.key == "s"
-            {
-                self.start_search(false, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt && ks.key == "r"
-            {
-                self.start_search(true, cx);
-                cx.stop_propagation();
-                return;
-            }
-            // M-o / M-O: other / previous window (common non-Emacs-
-            // default bindings). Detected on the raw keystroke so
-            // shift (M-O) survives layouts that lowercase `key`.
-            if ks.modifiers.alt
-                && !ks.modifiers.control
-                && !ks.modifiers.platform
-                && ks.key.eq_ignore_ascii_case("o")
-            {
-                if ks.modifiers.shift || ks.key == "O" {
-                    self.focus_window_by(-1, window, cx);
-                    self.repeat_cmd = Some(Cmd::PrevWindow);
-                } else {
-                    self.focus_window_by(1, window, cx);
-                    self.repeat_cmd = Some(Cmd::OtherWindow);
-                }
-                self.repeat_mode = true;
-                self.repeat_kind = Some(RepeatKind::OtherWindow);
-                cx.stop_propagation();
-                return;
-            }
-            if let Some(chord) = normalize_for(ks, profile) {
-                let ed = self.focused_editor();
-                let handled = match chord {
-                    c if c == Chord::ctrl("f") => {
-                        ed.update(cx, |e, ecx| e.cmd_right(window, ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("b") => {
-                        ed.update(cx, |e, ecx| e.cmd_left(window, ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("n") => {
-                        ed.update(cx, |e, ecx| e.cmd_down(window, ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("p") => {
-                        ed.update(cx, |e, ecx| e.cmd_up(window, ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("a") => {
-                        ed.update(cx, |e, ecx| e.cmd_home(window, ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("e") => {
-                        ed.update(cx, |e, ecx| e.cmd_end(window, ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("d") => {
-                        ed.update(cx, |e, ecx| e.cmd_delete_forward(ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("v") => {
-                        ed.update(cx, |e, ecx| e.cmd_page_down(window, ecx));
-                        true
-                    }
-                    c if c == Chord::alt("v") => {
-                        ed.update(cx, |e, ecx| e.cmd_page_up(window, ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("l") => {
-                        ed.update(cx, |e, ecx| e.center_caret(ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("k") => {
-                        ed.update(cx, |e, ecx| e.kill_line(ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("w") => {
-                        ed.update(cx, |e, ecx| e.kill_region(ecx));
-                        true
-                    }
-                    c if c == Chord::alt("w") => {
-                        ed.update(cx, |e, ecx| e.copy_region(ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("y") => {
-                        ed.update(cx, |e, ecx| e.yank(ecx));
-                        true
-                    }
-                    c if c == Chord::alt("y") => {
-                        ed.update(cx, |e, ecx| e.yank_pop(ecx));
-                        true
-                    }
-                    c if c == Chord::alt("d") => {
-                        ed.update(cx, |e, ecx| e.kill_word(true, ecx));
-                        true
-                    }
-                    c if c == Chord::alt("backspace") => {
-                        ed.update(cx, |e, ecx| e.kill_word(false, ecx));
-                        true
-                    }
-                    c if c == Chord::alt("f") => {
-                        ed.update(cx, |e, ecx| e.move_word(true, ecx));
-                        true
-                    }
-                    c if c == Chord::alt("b") => {
-                        ed.update(cx, |e, ecx| e.move_word(false, ecx));
-                        true
-                    }
-                    c if c == Chord::ctrl("t") => {
-                        ed.update(cx, |e, ecx| e.transpose_chars(ecx));
-                        true
-                    }
-                    c if c == Chord::alt("t") => {
-                        ed.update(cx, |e, ecx| e.transpose_words(ecx));
-                        true
-                    }
-                    c if c == Chord::alt("q") => {
-                        ed.update(cx, |e, ecx| e.fill_paragraph(ecx));
-                        true
-                    }
-                    // M-< / M-> (also via macOS Option-composed ¬ / ≥)
-                    c if c
-                        == Chord {
-                            ctrl: false,
-                            alt: true,
-                            cmd: false,
-                            shift: true,
-                            key: "<".to_string(),
-                        }
-                        || c == Chord {
-                            ctrl: false,
-                            alt: true,
-                            cmd: false,
-                            shift: true,
-                            key: "¬".to_string(),
-                        } =>
-                    {
-                        ed.update(cx, |e, ecx| e.move_to_buffer_start(ecx));
-                        true
-                    }
-                    c if c
-                        == Chord {
-                            ctrl: false,
-                            alt: true,
-                            cmd: false,
-                            shift: true,
-                            key: ">".to_string(),
-                        }
-                        || c == Chord {
-                            ctrl: false,
-                            alt: true,
-                            cmd: false,
-                            shift: true,
-                            key: "≥".to_string(),
-                        } =>
-                    {
-                        ed.update(cx, |e, ecx| e.move_to_buffer_end(ecx));
-                        true
-                    }
-                    _ => false,
-                };
-                if handled {
-                    cx.stop_propagation();
-                    return;
-                }
-            }
-        }
-
-        // System-profile editor keys, handled here (not via GPUI
-        // KeyBindings) so switching `keymap_profile` in `init.org`
-        // takes effect without rebinding at startup: clipboard and
-        // select-all on the primary modifier, Cmd+Left/Right to the
-        // line ends on macOS, and word/paragraph motion plus word
-        // deletion on Alt (everywhere; Ctrl+arrows on Linux ride the
-        // editor GPUI bindings). Emacs motions (C-f/C-b/..., kill
-        // line/region, yank) are deliberately absent here.
-        if profile.is_system() && self.keymap.pending_len() == 0 {
-            let mac = profile.is_system_mac();
-            let primary_down = if mac {
-                ks.modifiers.platform && !ks.modifiers.alt
-            } else {
-                ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
-            };
-            if primary_down && !ks.modifiers.shift && ks.key == "f" {
-                self.start_search(false, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if let Some(chord) = normalize_for(ks, profile) {
-                let primary = if mac { chord.cmd } else { chord.ctrl };
-                let ed = self.focused_editor();
-                let handled = if primary && !chord.alt && !chord.shift {
-                    match chord.key.as_str() {
-                        "c" => {
-                            ed.update(cx, |e, ecx| e.copy_selection(window, ecx));
-                            true
-                        }
-                        "x" => {
-                            ed.update(cx, |e, ecx| e.cut_selection(window, ecx));
-                            true
-                        }
-                        "v" => {
-                            ed.update(cx, |e, ecx| e.paste_from_clipboard(window, ecx));
-                            true
-                        }
-                        "a" => {
-                            ed.update(cx, |e, ecx| e.select_all_cmd(ecx));
-                            true
-                        }
-                        "left" if mac => {
-                            ed.update(cx, |e, ecx| e.cmd_home(window, ecx));
-                            true
-                        }
-                        "right" if mac => {
-                            ed.update(cx, |e, ecx| e.cmd_end(window, ecx));
-                            true
-                        }
-                        _ => false,
-                    }
-                } else if chord.alt && !chord.ctrl && !chord.cmd {
-                    match (chord.key.as_str(), chord.shift) {
-                        ("left", shift) => {
-                            ed.update(cx, |e, ecx| e.move_word_extend(false, shift, ecx));
-                            true
-                        }
-                        ("right", shift) => {
-                            ed.update(cx, |e, ecx| e.move_word_extend(true, shift, ecx));
-                            true
-                        }
-                        ("up", shift) => {
-                            ed.update(cx, |e, ecx| e.move_paragraph(false, shift, ecx));
-                            true
-                        }
-                        ("down", shift) => {
-                            ed.update(cx, |e, ecx| e.move_paragraph(true, shift, ecx));
-                            true
-                        }
-                        ("backspace", _) => {
-                            ed.update(cx, |e, ecx| e.kill_word(false, ecx));
-                            true
-                        }
-                        ("delete", _) => {
-                            ed.update(cx, |e, ecx| e.kill_word(true, ecx));
-                            true
-                        }
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-                if handled {
-                    cx.stop_propagation();
-                    return;
-                }
-            }
-        }
-
         // Shift+arrows on a heading line (no selection): cycle TODO /
         // priority instead of extending the selection (Emacs-style).
         if ks.modifiers.shift
@@ -641,9 +367,7 @@ impl WorkspaceView {
             Mode::AgendaPanel => self.mode_agenda_panel(ks, window, cx),
             Mode::Repeat => self.mode_repeat(ks, window, cx),
             Mode::WhichKey => self.mode_which_key(ks, cx),
-            // The remaining modes are still the flat chain below the
-            // loop; they move into mode handlers one commit at a time.
-            _ => ModeOutcome::Pass,
+            Mode::Text => self.mode_text(ks, window, cx),
         }
     }
 
@@ -1318,6 +1042,295 @@ impl WorkspaceView {
             self.which_wait = true;
             cx.notify();
             return ModeOutcome::Consumed;
+        }
+        ModeOutcome::Pass
+    }
+
+    /// The base text frame: editor keys, contextual C-c sequences,
+    /// prefix arguments and the global key trie. The capturing modes
+    /// above the stack own their keys first; this frame takes the rest.
+    /// The contextual sequences, prefix arguments and the trie are
+    /// still the flat chain below the mode loop; they move in with the
+    /// following commits.
+    fn mode_text(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ModeOutcome {
+        let profile = self.keymap.profile();
+        // Emacs single-chord editor keys. Skipped while a C-x/C-c
+        // prefix is pending (those sequences belong to the keymap
+        // trie below — e.g. C-x C-s is Save, not search).
+        if profile.is_emacs() && self.keymap.pending_len() == 0 {
+            if ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && (ks.key == "space" || ks.key == " " || ks.key == "@")
+            {
+                let ed = self.focused_editor();
+                ed.update(cx, |e, ecx| e.set_mark(ecx));
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt && ks.key == "s"
+            {
+                self.start_search(false, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt && ks.key == "r"
+            {
+                self.start_search(true, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            // M-o / M-O: other / previous window (common non-Emacs-
+            // default bindings). Detected on the raw keystroke so
+            // shift (M-O) survives layouts that lowercase `key`.
+            if ks.modifiers.alt
+                && !ks.modifiers.control
+                && !ks.modifiers.platform
+                && ks.key.eq_ignore_ascii_case("o")
+            {
+                if ks.modifiers.shift || ks.key == "O" {
+                    self.focus_window_by(-1, window, cx);
+                    self.repeat_cmd = Some(Cmd::PrevWindow);
+                } else {
+                    self.focus_window_by(1, window, cx);
+                    self.repeat_cmd = Some(Cmd::OtherWindow);
+                }
+                self.repeat_mode = true;
+                self.repeat_kind = Some(RepeatKind::OtherWindow);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if let Some(chord) = normalize_for(ks, profile) {
+                let ed = self.focused_editor();
+                let handled = match chord {
+                    c if c == Chord::ctrl("f") => {
+                        ed.update(cx, |e, ecx| e.cmd_right(window, ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("b") => {
+                        ed.update(cx, |e, ecx| e.cmd_left(window, ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("n") => {
+                        ed.update(cx, |e, ecx| e.cmd_down(window, ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("p") => {
+                        ed.update(cx, |e, ecx| e.cmd_up(window, ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("a") => {
+                        ed.update(cx, |e, ecx| e.cmd_home(window, ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("e") => {
+                        ed.update(cx, |e, ecx| e.cmd_end(window, ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("d") => {
+                        ed.update(cx, |e, ecx| e.cmd_delete_forward(ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("v") => {
+                        ed.update(cx, |e, ecx| e.cmd_page_down(window, ecx));
+                        true
+                    }
+                    c if c == Chord::alt("v") => {
+                        ed.update(cx, |e, ecx| e.cmd_page_up(window, ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("l") => {
+                        ed.update(cx, |e, ecx| e.center_caret(ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("k") => {
+                        ed.update(cx, |e, ecx| e.kill_line(ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("w") => {
+                        ed.update(cx, |e, ecx| e.kill_region(ecx));
+                        true
+                    }
+                    c if c == Chord::alt("w") => {
+                        ed.update(cx, |e, ecx| e.copy_region(ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("y") => {
+                        ed.update(cx, |e, ecx| e.yank(ecx));
+                        true
+                    }
+                    c if c == Chord::alt("y") => {
+                        ed.update(cx, |e, ecx| e.yank_pop(ecx));
+                        true
+                    }
+                    c if c == Chord::alt("d") => {
+                        ed.update(cx, |e, ecx| e.kill_word(true, ecx));
+                        true
+                    }
+                    c if c == Chord::alt("backspace") => {
+                        ed.update(cx, |e, ecx| e.kill_word(false, ecx));
+                        true
+                    }
+                    c if c == Chord::alt("f") => {
+                        ed.update(cx, |e, ecx| e.move_word(true, ecx));
+                        true
+                    }
+                    c if c == Chord::alt("b") => {
+                        ed.update(cx, |e, ecx| e.move_word(false, ecx));
+                        true
+                    }
+                    c if c == Chord::ctrl("t") => {
+                        ed.update(cx, |e, ecx| e.transpose_chars(ecx));
+                        true
+                    }
+                    c if c == Chord::alt("t") => {
+                        ed.update(cx, |e, ecx| e.transpose_words(ecx));
+                        true
+                    }
+                    c if c == Chord::alt("q") => {
+                        ed.update(cx, |e, ecx| e.fill_paragraph(ecx));
+                        true
+                    }
+                    // M-< / M-> (also via macOS Option-composed ¬ / ≥)
+                    c if c
+                        == Chord {
+                            ctrl: false,
+                            alt: true,
+                            cmd: false,
+                            shift: true,
+                            key: "<".to_string(),
+                        }
+                        || c == Chord {
+                            ctrl: false,
+                            alt: true,
+                            cmd: false,
+                            shift: true,
+                            key: "¬".to_string(),
+                        } =>
+                    {
+                        ed.update(cx, |e, ecx| e.move_to_buffer_start(ecx));
+                        true
+                    }
+                    c if c
+                        == Chord {
+                            ctrl: false,
+                            alt: true,
+                            cmd: false,
+                            shift: true,
+                            key: ">".to_string(),
+                        }
+                        || c == Chord {
+                            ctrl: false,
+                            alt: true,
+                            cmd: false,
+                            shift: true,
+                            key: "≥".to_string(),
+                        } =>
+                    {
+                        ed.update(cx, |e, ecx| e.move_to_buffer_end(ecx));
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    cx.stop_propagation();
+                    return ModeOutcome::Consumed;
+                }
+            }
+        }
+
+        // System-profile editor keys, handled here (not via GPUI
+        // KeyBindings) so switching `keymap_profile` in `init.org`
+        // takes effect without rebinding at startup: clipboard and
+        // select-all on the primary modifier, Cmd+Left/Right to the
+        // line ends on macOS, and word/paragraph motion plus word
+        // deletion on Alt (everywhere; Ctrl+arrows on Linux ride the
+        // editor GPUI bindings). Emacs motions (C-f/C-b/..., kill
+        // line/region, yank) are deliberately absent here.
+        if profile.is_system() && self.keymap.pending_len() == 0 {
+            let mac = profile.is_system_mac();
+            let primary_down = if mac {
+                ks.modifiers.platform && !ks.modifiers.alt
+            } else {
+                ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+            };
+            if primary_down && !ks.modifiers.shift && ks.key == "f" {
+                self.start_search(false, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if let Some(chord) = normalize_for(ks, profile) {
+                let primary = if mac { chord.cmd } else { chord.ctrl };
+                let ed = self.focused_editor();
+                let handled = if primary && !chord.alt && !chord.shift {
+                    match chord.key.as_str() {
+                        "c" => {
+                            ed.update(cx, |e, ecx| e.copy_selection(window, ecx));
+                            true
+                        }
+                        "x" => {
+                            ed.update(cx, |e, ecx| e.cut_selection(window, ecx));
+                            true
+                        }
+                        "v" => {
+                            ed.update(cx, |e, ecx| e.paste_from_clipboard(window, ecx));
+                            true
+                        }
+                        "a" => {
+                            ed.update(cx, |e, ecx| e.select_all_cmd(ecx));
+                            true
+                        }
+                        "left" if mac => {
+                            ed.update(cx, |e, ecx| e.cmd_home(window, ecx));
+                            true
+                        }
+                        "right" if mac => {
+                            ed.update(cx, |e, ecx| e.cmd_end(window, ecx));
+                            true
+                        }
+                        _ => false,
+                    }
+                } else if chord.alt && !chord.ctrl && !chord.cmd {
+                    match (chord.key.as_str(), chord.shift) {
+                        ("left", shift) => {
+                            ed.update(cx, |e, ecx| e.move_word_extend(false, shift, ecx));
+                            true
+                        }
+                        ("right", shift) => {
+                            ed.update(cx, |e, ecx| e.move_word_extend(true, shift, ecx));
+                            true
+                        }
+                        ("up", shift) => {
+                            ed.update(cx, |e, ecx| e.move_paragraph(false, shift, ecx));
+                            true
+                        }
+                        ("down", shift) => {
+                            ed.update(cx, |e, ecx| e.move_paragraph(true, shift, ecx));
+                            true
+                        }
+                        ("backspace", _) => {
+                            ed.update(cx, |e, ecx| e.kill_word(false, ecx));
+                            true
+                        }
+                        ("delete", _) => {
+                            ed.update(cx, |e, ecx| e.kill_word(true, ecx));
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    return ModeOutcome::Consumed;
+                }
+            }
         }
         ModeOutcome::Pass
     }
