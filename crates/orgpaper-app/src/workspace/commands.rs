@@ -550,6 +550,11 @@ impl WorkspaceView {
                 }
                 cx.notify();
             }
+            // Parameterized commands: the value comes from the caller
+            // (inspector chips) through `exec_command_arg`; the bare
+            // command has nothing to apply.
+            Cmd::SetTodoState => self.set_status("org-todo-set: no state given", cx),
+            Cmd::SetPriority => self.set_status("org-set-priority: no priority given", cx),
             _ => {}
         }
         // The prefix argument applies to this one command (Emacs
@@ -557,6 +562,96 @@ impl WorkspaceView {
         // anything left over is dropped here so a stale `C-u`
         // cannot swallow later digits as an argument.
         self.prefix_arg = None;
+    }
+
+    /// Run `cmd` with the value a parameterized command needs. The
+    /// keymap trie yields bare [`Cmd`]s; parameterized commands
+    /// (inspector chips) carry their value as a [`CmdArg`]. Without
+    /// the value the command echoes what it needs (see
+    /// `exec_command`).
+    pub(crate) fn exec_command_arg(
+        &mut self,
+        cmd: Cmd,
+        arg: Option<CmdArg>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (cmd, arg) {
+            (Cmd::SetTodoState, Some(CmdArg::TodoState(keyword))) => {
+                self.apply_todo_state(&keyword, cx)
+            }
+            (Cmd::SetPriority, Some(CmdArg::Priority(priority))) => {
+                self.apply_priority(priority, cx)
+            }
+            _ => self.exec_command(cmd, window, cx),
+        }
+    }
+
+    /// The entry under the caret, resolved against the live buffer
+    /// text: `(text, path, start)`. Callers act on what the inspector
+    /// shows (the entry at point); re-resolving at click time keeps a
+    /// stale render offset from landing the edit elsewhere.
+    fn entry_at_caret_for_op(&self, cx: &Context<Self>) -> Option<(String, PathBuf, usize)> {
+        let ed = self.focused_editor();
+        let (text, path) = {
+            let b = &ed.read(cx).buffer;
+            (
+                b.text.clone(),
+                b.path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("scratch.org")),
+            )
+        };
+        let caret = ed.read(cx).buffer.cursor();
+        let entries =
+            orgpaper_core::model::parse_entries(&text, &path, &self.service.core_config());
+        entries
+            .iter()
+            .rfind(|e| e.start <= caret)
+            .map(|e| (text, path, e.start))
+    }
+
+    /// `org-todo-set`: set the TODO state at point to `keyword`
+    /// (inspector chip). Failures stay silent, as the chips always
+    /// pass a keyword from the configured sequence.
+    fn apply_todo_state(&mut self, keyword: &str, cx: &mut Context<Self>) {
+        let Some((text, path, start)) = self.entry_at_caret_for_op(cx) else {
+            return;
+        };
+        let edited = match orgpaper_core::ops::set_todo(
+            &text,
+            &path,
+            &self.service.core_config(),
+            start,
+            Some(keyword),
+            self.service.now(),
+        ) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        let ed = self.focused_editor();
+        ed.update(cx, |e, ecx| e.apply_core_edited(edited, ecx));
+        self.refresh_stats(cx);
+    }
+
+    /// `org-set-priority`: set the priority at point; `None` clears
+    /// it (inspector chip). Failures stay silent, like
+    /// `apply_todo_state`.
+    fn apply_priority(&mut self, priority: Option<Priority>, cx: &mut Context<Self>) {
+        let Some((text, _path, start)) = self.entry_at_caret_for_op(cx) else {
+            return;
+        };
+        let edited = match orgpaper_core::ops::set_priority(
+            &text,
+            &self.service.core_config(),
+            start,
+            priority,
+        ) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        let ed = self.focused_editor();
+        ed.update(cx, |e, ecx| e.apply_core_edited(edited, ecx));
     }
 
     pub(crate) fn command_by_name(

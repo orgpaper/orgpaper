@@ -64,6 +64,18 @@ pub(crate) const COMMAND_REGISTRY: &[CmdEntry] = &[
         bindings: &["C-c C-t"],
     },
     CmdEntry {
+        cmd: Cmd::SetTodoState,
+        name: "org-todo-set",
+        description: "Set TODO state at point",
+        bindings: &[],
+    },
+    CmdEntry {
+        cmd: Cmd::SetPriority,
+        name: "org-set-priority",
+        description: "Set priority at point",
+        bindings: &[],
+    },
+    CmdEntry {
         cmd: Cmd::ClockToggle,
         name: "org-clock-in-out",
         description: "Clock in/out",

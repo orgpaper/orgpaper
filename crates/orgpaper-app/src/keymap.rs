@@ -32,6 +32,8 @@ pub use normalize::*;
 
 use std::collections::HashMap;
 
+use orgpaper_core::model::Priority;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Chord {
     pub ctrl: bool,
@@ -190,6 +192,13 @@ pub enum Cmd {
     Quit,
     CommandPalette,
     CycleTodo,
+    /// `org-todo-set`: set the TODO state at point to a specific
+    /// keyword (inspector chip). Parameterized: the keyword travels
+    /// as a [`CmdArg`], the keymap trie cannot carry it.
+    SetTodoState,
+    /// `org-set-priority`: set the priority at point (inspector
+    /// chip). Parameterized like [`Cmd::SetTodoState`].
+    SetPriority,
     ClockToggle,
     ClockIn,
     ClockOut,
@@ -312,6 +321,17 @@ pub enum KeyOutcome {
     Unhandled,
     Pending,
     Command(Cmd),
+}
+
+/// The value a parameterized command runs on. The keymap trie yields
+/// bare [`Cmd`]s; parameterized commands (inspector chips) carry
+/// their value here, paired with the command by `exec_command_arg`.
+#[derive(Debug, Clone)]
+pub enum CmdArg {
+    /// TODO keyword to set (`Cmd::SetTodoState`).
+    TodoState(String),
+    /// Priority to set; `None` clears it (`Cmd::SetPriority`).
+    Priority(Option<Priority>),
 }
 
 pub struct Keymap {

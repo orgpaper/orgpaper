@@ -66,7 +66,7 @@ use crate::buffer::Buffer;
 use crate::datefmt::{DateInput, DateLocale, parse_date_input, timestamp_chip, weekday_abbr};
 use crate::editor::{EditorView, TableContext};
 use crate::keymap::{
-    Chord, Cmd, KeyOutcome, Keymap, KeymapProfile, chord_display_for, normalize_for,
+    Chord, Cmd, CmdArg, KeyOutcome, Keymap, KeymapProfile, chord_display_for, normalize_for,
 };
 use crate::minibuffer::{Candidate, MiniMode, MinibufferView, Payload};
 use crate::scrollbar::ScrollbarVis;

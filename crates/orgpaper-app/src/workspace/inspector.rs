@@ -62,8 +62,6 @@ impl WorkspaceView {
                 let done_kw = seq.done.contains(&kw);
                 let this3 = this2.clone();
                 let kw_c = kw.clone();
-                let start = entry.start;
-                let path_c = path.clone();
                 row = row.child(
                     div()
                         .px(px(space(2.0)))
@@ -79,23 +77,14 @@ impl WorkspaceView {
                         .text_color(if active { t.accent_contrast } else { t.ink })
                         .on_mouse_down(
                             MouseButton::Left,
-                            move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                            move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                                 this3.update(cx, |ws, cx| {
-                                    let ed = ws.focused_editor();
-                                    let text_now = ed.read(cx).buffer.text.clone();
-                                    if let Ok(e) = orgpaper_core::ops::set_todo(
-                                        &text_now,
-                                        &path_c,
-                                        &ws.service.core_config(),
-                                        start,
-                                        Some(&kw_c),
-                                        ws.service.now(),
-                                    ) {
-                                        ed.update(cx, |e2, ecx| {
-                                            e2.apply_core_edited(e, ecx);
-                                        });
-                                        ws.refresh_stats(cx);
-                                    }
+                                    ws.exec_command_arg(
+                                        Cmd::SetTodoState,
+                                        Some(CmdArg::TodoState(kw_c.clone())),
+                                        window,
+                                        cx,
+                                    );
                                 });
                             },
                         )
@@ -108,7 +97,6 @@ impl WorkspaceView {
         // Priority
         {
             let this2 = this.clone();
-            let start = entry.start;
             let mut row = div()
                 .flex()
                 .flex_row()
@@ -176,20 +164,16 @@ impl WorkspaceView {
                                 .text_color(if active { t.accent_contrast } else { t.ink })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                    move |_ev: &MouseDownEvent,
+                                          window: &mut Window,
+                                          cx: &mut App| {
                                         this3.update(cx, |ws, cx| {
-                                            let ed = ws.focused_editor();
-                                            let text_now = ed.read(cx).buffer.text.clone();
-                                            if let Ok(e) = orgpaper_core::ops::set_priority(
-                                                text_now.as_str(),
-                                                &ws.service.core_config(),
-                                                start,
-                                                val,
-                                            ) {
-                                                ed.update(cx, |e2, ecx| {
-                                                    e2.apply_core_edited(e, ecx);
-                                                });
-                                            }
+                                            ws.exec_command_arg(
+                                                Cmd::SetPriority,
+                                                Some(CmdArg::Priority(val)),
+                                                window,
+                                                cx,
+                                            );
                                             ws.inspector_priority_open = false;
                                             cx.notify();
                                         });
@@ -215,20 +199,14 @@ impl WorkspaceView {
                             .text_color(if active { t.accent_contrast } else { t.ink })
                             .on_mouse_down(
                                 MouseButton::Left,
-                                move |_ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
+                                move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                                     this3.update(cx, |ws, cx| {
-                                        let ed = ws.focused_editor();
-                                        let text_now = ed.read(cx).buffer.text.clone();
-                                        if let Ok(e) = orgpaper_core::ops::set_priority(
-                                            text_now.as_str(),
-                                            &ws.service.core_config(),
-                                            start,
-                                            val,
-                                        ) {
-                                            ed.update(cx, |e2, ecx| {
-                                                e2.apply_core_edited(e, ecx);
-                                            });
-                                        }
+                                        ws.exec_command_arg(
+                                            Cmd::SetPriority,
+                                            Some(CmdArg::Priority(val)),
+                                            window,
+                                            cx,
+                                        );
                                     });
                                 },
                             )
