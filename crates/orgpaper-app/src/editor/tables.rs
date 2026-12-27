@@ -484,26 +484,63 @@ impl EditorView {
                 .unwrap_or(text.len());
             let cells = self.table_all_cells(tstart);
             let in_cell = cells.iter().any(|(_, _, (rs, re))| caret >= *rs && caret <= *re);
-            let in_table_range = caret >= tstart && caret <= table_end;
+            // Caret exactly at table_end is the first byte of the line after
+            // the table (trailing blank lines are part of the table's span);
+            // treat it as outside so vertical motion from there proceeds
+            // normally instead of leaving the table again.
+            let in_table_range = caret >= tstart && caret < table_end;
 
             // Leaving the table from outside any cell (`#+TBLFM:` line,
             // rule row, blank line): move in the direction of travel.
             if in_table_range && !in_cell {
-                let off = if dir < 0 {
-                    // Up: above the table.
-                    if self.create_line_above_table(tstart, cx) {
-                        return true;
+                if dir < 0 {
+                    // Up from inside the table span but outside any cell.
+                    // Enter the last data cell of the first column when the
+                    // caret is on a non-blank table line (e.g. `#+TBLFM:` or
+                    // a rule row). On a blank line between/after rows, go up
+                    // normally so the user lands on the table line first.
+                    let line_end = text[caret..]
+                        .find('\n')
+                        .map(|i| caret + i)
+                        .unwrap_or(text.len());
+                    let line_is_blank =
+                        text[line_start..line_end].trim().is_empty();
+                    let caret_on_table_row = table.rows().any(|r| {
+                        let rstart = u32::from(r.range().start()) as usize;
+                        let rend = u32::from(r.range().end()) as usize;
+                        caret >= rstart && caret < rend
+                    });
+                    let should_enter_table =
+                        caret_on_table_row || !line_is_blank;
+                    if should_enter_table {
+                        let rows = self.table_data_rows(tstart);
+                        if let Some(&(addr_row, cell_count)) = rows.last() {
+                            if cell_count > 0 {
+                                let col = 0;
+                                if let Some((rs, _re)) =
+                                    self.table_cell_raw(tstart, addr_row, col)
+                                {
+                                    let off =
+                                        crate::buffer::clamp_boundary(&text, rs);
+                                    self.table_nav = None;
+                                    self.goal_x = None;
+                                    self.buffer.collapse(off);
+                                    self.table_nav = Some(TableNav {
+                                        table_start: tstart,
+                                        row: addr_row,
+                                        col,
+                                    });
+                                    cx.notify();
+                                    return true;
+                                }
+                            }
+                        }
                     }
-                    let text = self.buffer.text.clone();
-                    let prev_end = if tstart > 0
-                        && text.as_bytes().get(tstart - 1) == Some(&b'\n')
-                    {
-                        tstart - 1
-                    } else {
-                        tstart
-                    };
-                    let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
-                    crate::buffer::clamp_boundary(&text, prev_start)
+                    // Caret not on a table line (blank line inside the table
+                    // span): let normal vertical motion handle it so the user
+                    // lands on the table line above first instead of skipping
+                    // over the whole table.
+                    return false;
                 } else {
                     // Down: below the current line (the #+TBLFM: line or
                     // whatever non-cell line we are on), i.e. onto the
@@ -516,13 +553,14 @@ impl EditorView {
                         .find('\n')
                         .map(|i| caret + i + 1)
                         .unwrap_or(text.len());
-                    crate::buffer::clamp_boundary(&text, line_end)
-                };
-                self.table_nav = None;
-                self.goal_x = None;
-                self.buffer.collapse(off);
-                cx.notify();
-                return true;
+                    let off =
+                        crate::buffer::clamp_boundary(&text, line_end);
+                    self.table_nav = None;
+                    self.goal_x = None;
+                    self.buffer.collapse(off);
+                    cx.notify();
+                    return true;
+                }
             }
 
             // Entering from an adjacent line.
@@ -531,11 +569,13 @@ impl EditorView {
                 last_end < text.len() && line_start == last_end + 1
             } else {
                 // Down from the line directly above the table: that
-                // line ends with the newline right before the first row.
+                // line's terminating newline is the byte right before
+                // the table's first row.
                 tstart > 0
                     && text.as_bytes().get(tstart - 1) == Some(&b'\n')
+                    && caret >= line_start
                     && caret < tstart
-                    && text[caret..tstart].ends_with('\n')
+                    && text[caret..tstart].find('\n').map(|i| caret + i) == Some(tstart - 1)
             };
             if !adjacent {
                 continue;
