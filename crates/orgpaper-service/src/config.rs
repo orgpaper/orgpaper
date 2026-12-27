@@ -501,7 +501,10 @@ pub fn doc_title_from_text(text: &str) -> Option<String> {
         if t.starts_with('*') {
             break;
         }
-        if t.get(..8).map(|p| p.eq_ignore_ascii_case("#+title:")).unwrap_or(false) {
+        if t.get(..8)
+            .map(|p| p.eq_ignore_ascii_case("#+title:"))
+            .unwrap_or(false)
+        {
             let v = t[8..].trim().trim_matches('"').trim().to_string();
             if !v.is_empty() {
                 found = Some(v);
@@ -652,10 +655,7 @@ impl WindowState {
     /// zero-sized report (some compositors send one for a minimized
     /// window) must never overwrite the last real size.
     pub fn is_valid(&self) -> bool {
-        self.width.is_finite()
-            && self.height.is_finite()
-            && self.width > 0.0
-            && self.height > 0.0
+        self.width.is_finite() && self.height.is_finite() && self.width > 0.0 && self.height > 0.0
     }
 }
 
@@ -1399,8 +1399,16 @@ mod tests {
         // Summary is a single echo-ready line with the position and
         // the short message; detail keeps the full snippet.
         assert!(!err.summary.contains('\n'), "summary: {}", err.summary);
-        assert!(err.summary.contains("line 1, column"), "summary: {}", err.summary);
-        assert!(err.summary.contains("cannot parse"), "summary: {}", err.summary);
+        assert!(
+            err.summary.contains("line 1, column"),
+            "summary: {}",
+            err.summary
+        );
+        assert!(
+            err.summary.contains("cannot parse"),
+            "summary: {}",
+            err.summary
+        );
         assert!(err.detail.contains('\n'), "detail: {}", err.detail);
         assert!(err.detail.contains("this is not"), "detail: {}", err.detail);
         // The plain String API surfaces the summary.

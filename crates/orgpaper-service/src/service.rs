@@ -200,7 +200,6 @@ pub struct OrgService {
     /// app re-queries (startup agenda/search see fresh entries).
     rescan_done: Mutex<bool>,
     _protocol_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    known_dirty: Mutex<HashSet<PathBuf>>,
     /// Minibuffer frecency stats (prescient-style): key (`cmd:<name>`,
     /// `file:<path>`, `dir:<path>`) -> (decayed count, last use unix).
     /// Persisted to `frecency.tsv`.
@@ -251,7 +250,6 @@ impl OrgService {
             protocol_local: Mutex::new(Vec::new()),
             rescan_done: Mutex::new(false),
             _protocol_thread: Mutex::new(None),
-            known_dirty: Mutex::new(HashSet::new()),
             frecency: Mutex::new(frecency),
             frecency_session: Mutex::new(HashMap::new()),
             doc_title_cache: Mutex::new(HashMap::new()),
@@ -420,12 +418,6 @@ impl OrgService {
     pub fn now_datetime(&self) -> DateTime {
         let n = self.now();
         DateTime::new(n.date, Some(n.time))
-    }
-
-    pub fn mark_dirty(&self, path: &Path) {
-        if let Ok(mut s) = self.known_dirty.lock() {
-            s.insert(path.to_path_buf());
-        }
     }
 }
 
@@ -822,6 +814,76 @@ mod tests {
     }
 
     #[test]
+    fn archive_honors_heading_part_of_archive_location() {
+        // B2.14: #+ARCHIVE: path::Heading inserts the archived subtree
+        // under that heading in the archive file (created at level 1
+        // when missing), releveled as its last child.
+        let dir = tempdir("archive-heading");
+        let now = Now {
+            date: Date::new(2026, 12, 15).unwrap(),
+            time: (10, 0),
+        };
+        let svc = test_service(&dir);
+
+        // Existing heading in a pre-existing archive file.
+        let file = dir.join("tasks.org");
+        let src = "#+ARCHIVE: %s_archive::Archive\n* TODO Old\nbody\n* Keep\n";
+        std::fs::write(&file, src).unwrap();
+        std::fs::write(dir.join("tasks.org_archive"), "* Archive\nexisting\n").unwrap();
+        svc.rescan_all().unwrap();
+        let archive = svc
+            .archive_entry(&file, src.find("* TODO Old").unwrap(), now)
+            .unwrap();
+        let archived = std::fs::read_to_string(&archive).unwrap();
+        let existing_at = archived.find("existing").unwrap();
+        assert!(
+            existing_at < archived.find("** TODO Old").unwrap(),
+            "{archived}"
+        );
+        assert!(
+            archived.lines().any(|l| l.starts_with("** TODO Old")),
+            "{archived}"
+        );
+        assert!(!archived.lines().any(|l| l == "* TODO Old"), "{archived}");
+        let remaining = std::fs::read_to_string(&file).unwrap();
+        assert!(!remaining.contains("Old"), "{remaining}");
+        assert!(remaining.contains("* Keep"), "{remaining}");
+
+        // Missing heading and missing archive file: both created.
+        let file2 = dir.join("notes.org");
+        let src2 = "#+ARCHIVE: %s_archive::Archive\n* TODO Old2\nbody\n";
+        std::fs::write(&file2, src2).unwrap();
+        svc.rescan_all().unwrap();
+        let archive2 = svc
+            .archive_entry(&file2, src2.find("* TODO Old2").unwrap(), now)
+            .unwrap();
+        let archived2 = std::fs::read_to_string(&archive2).unwrap();
+        assert!(
+            archived2.starts_with("* Archive\n** TODO Old2"),
+            "{archived2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_target_expands_tilde_before_joining() {
+        let dir = tempdir("archive-tilde");
+        let svc = test_service(&dir);
+        let file = dir.join("tasks.org");
+        let (path, heading) =
+            svc.archive_target(&file, "#+ARCHIVE: ~/x/%s_archive::Archive\n* TODO T\n");
+        assert_eq!(
+            path,
+            crate::config::expand_tilde_str("~/x/tasks.org_archive")
+        );
+        assert_eq!(heading.as_deref(), Some("Archive"));
+        let (rel, none) = svc.archive_target(&file, "* TODO T\n");
+        assert_eq!(rel, dir.join("tasks.org_archive"));
+        assert_eq!(none, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn make_directory_creates_parents_and_tolerates_existing() {
         let dir = tempdir("mkdir");
         let svc = test_service(&dir);
@@ -990,6 +1052,223 @@ mod tests {
         assert!(dest_text.contains("* TODO Move me"), "{dest_text}");
         let src_text = std::fs::read_to_string(&src).unwrap();
         assert!(!src_text.contains("Move me"), "{src_text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Same-file refile seam (oracle for the D1.2 ordering fix): the
+    // single-write path must keep working for destinations below and
+    // above the source, at EOF, and must not write anything when the
+    // destination headline disappears with the moved subtree.
+    #[test]
+    fn refile_same_file_under_headline_below_and_above() {
+        let dir = tempdir("refile-same");
+        let now = Now {
+            date: Date::new(2026, 12, 15).unwrap(),
+            time: (10, 0),
+        };
+        let svc = test_service(&dir);
+
+        // Destination below the source.
+        let file = dir.join("below.org");
+        std::fs::write(
+            &file,
+            "* TODO Move me\nbody\n* Projects\n** existing\n* Tail\n",
+        )
+        .unwrap();
+        svc.rescan_all().unwrap();
+        svc.refile_entry(&file, 0, &file, Some("Projects"), now)
+            .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text, "* Projects\n** existing\n\n** TODO Move me\nbody\n* Tail\n",
+            "{text}"
+        );
+
+        // Destination above the source (removal shifts offsets).
+        let file = dir.join("above.org");
+        std::fs::write(&file, "* Projects\n* TODO Move me\nbody\n* Tail\n").unwrap();
+        svc.rescan_all().unwrap();
+        let start = 11; // byte offset of "* TODO Move me"
+        svc.refile_entry(&file, start, &file, Some("Projects"), now)
+            .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text, "* Projects\n\n** TODO Move me\nbody\n* Tail\n",
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refile_same_file_to_eof_and_descendant_target_errors_without_write() {
+        let dir = tempdir("refile-same-eof");
+        let now = Now {
+            date: Date::new(2026, 12, 15).unwrap(),
+            time: (10, 0),
+        };
+        let svc = test_service(&dir);
+
+        // No headline: entry lands at top level at EOF.
+        let file = dir.join("eof.org");
+        std::fs::write(&file, "* TODO Move me\nbody\n* Keep\n").unwrap();
+        svc.rescan_all().unwrap();
+        svc.refile_entry(&file, 0, &file, None, now).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text, "* Keep\n\n* TODO Move me\nbody\n", "{text}");
+
+        // Destination headline inside the moved subtree: after removal
+        // it no longer exists, so the move errors and writes nothing.
+        let file = dir.join("descendant.org");
+        let original = "* TODO Move me\n** Child\n* Keep\n";
+        std::fs::write(&file, original).unwrap();
+        svc.rescan_all().unwrap();
+        let err = svc
+            .refile_entry(&file, 0, &file, Some("Child"), now)
+            .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refile_destination_headline_matches_exactly() {
+        // B2.8 (service half): with both "Inbox" and "INBOX" in the
+        // destination, refiling to "INBOX" lands under "INBOX".
+        let dir = tempdir("refile-exact");
+        let src = dir.join("tasks.org");
+        std::fs::write(&src, "* TODO Move me\nbody\n").unwrap();
+        let dest = dir.join("dest.org");
+        std::fs::write(&dest, "* Inbox\nfirst\n* INBOX\nsecond\n").unwrap();
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        let now = Now {
+            date: Date::new(2026, 12, 15).unwrap(),
+            time: (10, 0),
+        };
+        svc.refile_entry(&src, 0, &dest, Some("INBOX"), now)
+            .unwrap();
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(text.contains("* Inbox\nfirst\n* INBOX"), "{text}");
+        assert!(text.contains("second\n\n** TODO Move me"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // D1.2 failure oracles. `make_unwritable` chmods a directory
+    // read-only and reports whether that actually blocks writes
+    // (it does not under root, where these tests bow out).
+    #[cfg(unix)]
+    fn make_unwritable(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555));
+        let probe = dir.join(".probe-write");
+        match std::fs::write(&probe, "") {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_writable(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[test]
+    fn archive_add_failure_leaves_source_untouched() {
+        // The archive path is a directory: reading it must fail
+        // before anything is written, so the source keeps its entry.
+        // (The old source-first order lost the entry here.)
+        let dir = tempdir("archive-add-fails");
+        let file = dir.join("tasks.org");
+        let src = "* TODO Old\nbody\n* Keep\n";
+        std::fs::write(&file, src).unwrap();
+        std::fs::create_dir(dir.join("tasks.org_archive")).unwrap();
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        let now = Now {
+            date: Date::new(2026, 12, 15).unwrap(),
+            time: (10, 0),
+        };
+        assert!(svc.archive_entry(&file, 0, now).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refile_rolls_back_dest_when_source_write_fails() {
+        let dir = tempdir("refile-rollback");
+        let now = Now {
+            date: Date::new(2026, 12, 15).unwrap(),
+            time: (10, 0),
+        };
+        let svc = test_service(&dir);
+        let src_dir = dir.join("src");
+        let dest_dir = dir.join("dest");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let src = src_dir.join("tasks.org");
+        let src_text = "* TODO Move me\nbody\n* Keep\n";
+        std::fs::write(&src, src_text).unwrap();
+        let dest = dest_dir.join("projects.org");
+        std::fs::write(&dest, "* Projects\n").unwrap();
+        svc.rescan_all().unwrap();
+        if !make_unwritable(&src_dir) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = svc.refile_entry(&src, 0, &dest, None, now).unwrap_err();
+        make_writable(&src_dir);
+        assert!(err.contains("rolled back"), "{err}");
+        // The addition was undone: dest kept its original text and
+        // index hash (write_file re-indexes on rollback), source is
+        // unchanged.
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "* Projects\n");
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), src_text);
+        assert_eq!(
+            svc.index.file_hash(&dest),
+            Some(fsio::hash_text("* Projects\n"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_rolls_back_new_file_when_source_write_fails() {
+        let dir = tempdir("archive-rollback");
+        let now = Now {
+            date: Date::new(2026, 12, 15).unwrap(),
+            time: (10, 0),
+        };
+        let svc = test_service(&dir);
+        let src_dir = dir.join("src");
+        let arch_dir = dir.join("arch");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&arch_dir).unwrap();
+        let archive_file = arch_dir.join("archived.org");
+        let file = src_dir.join("tasks.org");
+        let src_text = format!(
+            "#+ARCHIVE: {}\n* TODO Old\nbody\n* Keep\n",
+            archive_file.display()
+        );
+        std::fs::write(&file, &src_text).unwrap();
+        svc.rescan_all().unwrap();
+        if !make_unwritable(&src_dir) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let start = src_text.find("* TODO Old").unwrap();
+        let err = svc.archive_entry(&file, start, now).unwrap_err();
+        make_writable(&src_dir);
+        assert!(err.contains("rolled back"), "{err}");
+        // The just-created archive file was deleted again, and the
+        // source kept its entry.
+        assert!(!archive_file.exists(), "{}", archive_file.display());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), src_text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

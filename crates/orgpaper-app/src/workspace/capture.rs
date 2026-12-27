@@ -119,6 +119,7 @@ impl WorkspaceView {
     ) {
         match self.service.capture_add(Some(key), None, None, None, ctx) {
             Ok((path, cursor)) => {
+                self.refresh_files();
                 self.open_file(&path, None, cx);
                 let ed = self.focused_editor();
                 ed.update(cx, |e, ecx| {
@@ -142,7 +143,7 @@ impl WorkspaceView {
         // Save first so the archive sees the current text.
         if ed.read(cx).buffer.is_dirty() {
             if let Err(e) = ed.update(cx, |e, _| e.save()) {
-                self.set_status(e, cx);
+                self.set_status_error(e, cx);
                 return;
             }
         }
@@ -184,9 +185,15 @@ impl WorkspaceView {
                     });
                     self.sync_buffer_text(bid, text_clone, cx);
                 }
-                self.refresh_stats();
+                // The archive file may be open in a buffer (show the
+                // new entries there too) and may be brand new (the
+                // Files tree would not show it until a refresh; our
+                // own write produces no watcher event).
+                self.reload_buffers_of(&archive, cx);
+                self.refresh_files();
+                self.refresh_stats(cx);
             }
-            Err(e) => self.set_status(e, cx),
+            Err(e) => self.set_status_error(e, cx),
         }
     }
 
@@ -205,7 +212,7 @@ impl WorkspaceView {
         };
         if ed.read(cx).buffer.is_dirty() {
             if let Err(e) = ed.update(cx, |e, _| e.save()) {
-                self.set_status(e, cx);
+                self.set_status_error(e, cx);
                 return;
             }
         }
@@ -263,23 +270,15 @@ impl WorkspaceView {
         {
             Ok(()) => {
                 self.set_status(format!("Refiled to {}", dest.display()), cx);
-                for ed in self.editors.clone() {
-                    let p = ed.read(cx).buffer.path.clone();
-                    if p.as_deref() == Some(src.as_path()) || p.as_deref() == Some(dest.as_path()) {
-                        if let Ok((text, hash)) = self.service.read_file(p.as_ref().unwrap()) {
-                            let bid = ed.read(cx).buffer.id;
-                            let text_clone = text.clone();
-                            ed.update(cx, |e, ecx| {
-                                e.buffer.reload(text, hash);
-                                ecx.notify();
-                            });
-                            self.sync_buffer_text(bid, text_clone, cx);
-                        }
-                    }
-                }
-                self.refresh_stats();
+                // Reload affected buffers (skips dirty ones and warns,
+                // so unsaved edits are never discarded silently).
+                self.reload_buffers_of(&src, cx);
+                self.reload_buffers_of(&dest, cx);
+                // The destination file may have just been created.
+                self.refresh_files();
+                self.refresh_stats(cx);
             }
-            Err(e) => self.set_status(e, cx),
+            Err(e) => self.set_status_error(e, cx),
         }
     }
 

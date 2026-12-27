@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use orgpaper_core::model::{Entry, Priority, TimestampData};
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const SEP: char = '\u{1f}';
 
 pub struct Index {
@@ -53,6 +53,7 @@ fn entry_to_row(e: &Entry) -> rusqlite::Result<EntryRow> {
         body_timestamps: serde_json::to_string(&e.body_timestamps).map_err(to_rusqlite)?,
         id: e.id.clone(),
         effort: e.effort.clone(),
+        category: e.category.clone(),
         running_clock: e
             .running_clock
             .as_ref()
@@ -88,6 +89,7 @@ struct EntryRow {
     body_timestamps: String,
     id: Option<String>,
     effort: Option<String>,
+    category: String,
     running_clock: Option<String>,
 }
 
@@ -140,11 +142,12 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         .unwrap_or_default(),
         id: r.get("id")?,
         effort: r.get("effort")?,
+        category: r.get("category").unwrap_or_default(),
         running_clock: de_ts(r.get("running_clock")?)?,
     })
 }
 
-const ENTRY_COLS: &str = "file, start, heading_end, subtree_end, level, todo, is_done, commented, priority, title, tags_all, tags_own, scheduled, deadline, closed, properties, properties_inherited, doc_priority_default, body_timestamps, id, effort, running_clock";
+const ENTRY_COLS: &str = "file, start, heading_end, subtree_end, level, todo, is_done, commented, priority, title, tags_all, tags_own, scheduled, deadline, closed, properties, properties_inherited, doc_priority_default, body_timestamps, id, effort, category, running_clock";
 
 /// One FTS body-search result.
 pub struct BodyHit {
@@ -193,7 +196,7 @@ impl Index {
                    properties_inherited TEXT NOT NULL DEFAULT '[]',
                    doc_priority_default TEXT,
                    body_timestamps TEXT NOT NULL DEFAULT '[]', id TEXT, effort TEXT,
-                   running_clock TEXT
+                   category TEXT NOT NULL DEFAULT '', running_clock TEXT
                  );
                  CREATE INDEX idx_entries_file ON entries(file);
                  CREATE INDEX idx_entries_id ON entries(id);
@@ -247,7 +250,7 @@ impl Index {
                 let row = entry_to_row(e).map_err(|e| e.to_string())?;
                 conn.execute(
                     &format!(
-                        "INSERT INTO entries({ENTRY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)"
+                        "INSERT INTO entries({ENTRY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)"
                     ),
                     params![
                         row.file.display().to_string(),
@@ -271,6 +274,7 @@ impl Index {
                         row.body_timestamps,
                         row.id,
                         row.effort,
+                        row.category,
                         row.running_clock,
                     ],
                 )
@@ -550,7 +554,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("index.sqlite");
         let file = dir.join("a.org");
-        let src = "* TODO [#A] Ship it :work:\nSCHEDULED: <2026-12-20 Sun +1w>\nBody mentions kubernetes here.\n";
+        let src = "#+CATEGORY: work\n* TODO [#A] Ship it :work:\nSCHEDULED: <2026-12-20 Sun +1w>\nBody mentions kubernetes here.\n";
         let cfg = CoreConfig::default();
         let entries = parse_entries(src, &file, &cfg);
         let bodies: Vec<String> = entries
@@ -565,6 +569,9 @@ mod tests {
         let all = idx.all_entries();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].title, "Ship it");
+        // The resolved category (file #+CATEGORY: here) round-trips
+        // through the entries table (schema 6).
+        assert_eq!(all[0].category, "work");
         assert_eq!(all[0].priority, Some(Priority::Letter('A')));
         assert_eq!(all[0].scheduled.as_ref().unwrap().date, "2026-12-20");
         assert_eq!(idx.search_entries("ship").len(), 1);

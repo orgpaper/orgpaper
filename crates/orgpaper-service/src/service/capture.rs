@@ -231,12 +231,13 @@ impl OrgService {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let pattern = pattern.replace("%s", &full_name);
-        let path = if Path::new(&pattern).is_absolute() {
-            PathBuf::from(pattern)
+        // Expand `~/` before the absolute/relative decision, or a
+        // `~/...` pattern would be joined under the file's directory.
+        let expanded = crate::config::expand_tilde_str(&pattern);
+        let path = if expanded.is_absolute() {
+            expanded
         } else {
-            file.parent()
-                .map(|d| d.join(&pattern))
-                .unwrap_or_else(|| PathBuf::from(pattern))
+            file.parent().map(|d| d.join(&expanded)).unwrap_or(expanded)
         };
         (path, heading)
     }
@@ -251,34 +252,108 @@ impl OrgService {
             now,
         )
         .map_err(|e| e.to_string())?;
-        let (archive_path, _heading) = self.archive_target(path, &text);
-        self.write_file(path, &outcome.remaining, Some(hash))
-            .map_err(|e| e.to_string())?;
-        let existing = if archive_path.exists() {
+        let (archive_path, heading) = self.archive_target(path, &text);
+        // Everything is computed before the first write: read the
+        // archive up front so a read failure leaves the source
+        // untouched, then add first and remove second (see
+        // `rollback_add_first` for the failure path).
+        let archive_existed = archive_path.exists();
+        let existing = if archive_existed {
             fsio::read_text(&archive_path)?
         } else {
             String::new()
         };
         let ahash = fsio::hash_text(&existing);
-        let mut combined = existing.clone();
-        if !combined.is_empty() && !combined.ends_with("\n\n") {
-            if combined.ends_with('\n') {
-                combined.push('\n');
-            } else {
-                combined.push_str("\n\n");
+        // With a ::Heading location the archived subtree goes under
+        // that headline in the archive file (created when missing);
+        // without one it appends at EOF, as before.
+        let combined = match &heading {
+            Some(h) => orgpaper_core::capture::insert_under_heading(
+                &existing,
+                &self.config().core,
+                h,
+                &outcome.archived,
+            ),
+            None => {
+                let mut combined = existing.clone();
+                if !combined.is_empty() && !combined.ends_with("\n\n") {
+                    if combined.ends_with('\n') {
+                        combined.push('\n');
+                    } else {
+                        combined.push_str("\n\n");
+                    }
+                }
+                combined.push_str(&outcome.archived);
+                combined
             }
-        }
-        combined.push_str(&outcome.archived);
-        self.write_file(&archive_path, &combined, Some(ahash))
+        };
+        let written = self
+            .write_file(&archive_path, &combined, Some(ahash))
             .map_err(|e| e.to_string())?;
-        Ok(archive_path)
+        match self.write_file(path, &outcome.remaining, Some(hash)) {
+            Ok(_) => Ok(archive_path),
+            Err(e) => Err(self.rollback_add_first(
+                &archive_path,
+                archive_existed,
+                &existing,
+                written,
+                path,
+                &e.to_string(),
+            )),
+        }
+    }
+
+    /// Undo the "add" half of a two-file move after the "remove" half
+    /// failed, and format the error the caller surfaces. The entry
+    /// was already written to `added_path`; rollback restores its
+    /// previous text (or deletes the file when the add created it,
+    /// clearing its index rows too). Restoring goes through
+    /// `write_file`, so the index hash is restored together with the
+    /// text and the watcher does not report the rollback as an
+    /// external change. When even the rollback fails, the error
+    /// names both copies so the user can remove one manually.
+    fn rollback_add_first(
+        &self,
+        added_path: &Path,
+        existed_before: bool,
+        original: &str,
+        written_hash: u64,
+        source_path: &Path,
+        remove_error: &str,
+    ) -> String {
+        let rolled_back = if existed_before {
+            self.write_file(added_path, original, Some(written_hash))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else {
+            std::fs::remove_file(added_path)
+                .map_err(|e| format!("cannot delete {}: {e}", added_path.display()))
+                .map(|()| {
+                    let _ = self.index.delete_file(added_path);
+                })
+        };
+        match rolled_back {
+            Ok(()) => format!(
+                "{remove_error}; rolled back (source unchanged: {}, destination unchanged: {})",
+                source_path.display(),
+                added_path.display(),
+            ),
+            Err(rollback_error) => format!(
+                "{remove_error}; entry exists in BOTH {} and {} — remove one copy manually (rollback failed: {})",
+                source_path.display(),
+                added_path.display(),
+                rollback_error
+            ),
+        }
     }
 
     /// Move the entry at `start` in `src` under `dest_headline` (or to the
     /// end of `dest` when `None`), releveling as Org does on refile. A
     /// `dest` file that does not exist yet is created (entry at top
     /// level); a named headline that is not in an existing `dest` is
-    /// an error, as the picker only offers existing headings.
+    /// an error, as the picker only offers existing headings. A
+    /// cross-file move adds to `dest` first and removes from `src`
+    /// second, rolling the addition back when the removal fails.
     pub fn refile_entry(
         &self,
         src: &Path,
@@ -306,34 +381,12 @@ impl OrgService {
             self.read_file(dest)?
         };
         let dest_entries = parse_entries(&dest_text, dest, &self.config().core);
-        let (insert_at, level) = match dest_headline.filter(|_| !dest_missing) {
-            Some(title) => {
-                let found = dest_entries
-                    .iter()
-                    .find(|e| e.title.eq_ignore_ascii_case(title))
-                    .ok_or_else(|| format!("destination headline {title} not found"))?;
-                (found.subtree_end, found.level + 1)
-            }
-            None => (dest_text.len(), 1),
-        };
-        let releveled = orgpaper_core::ops::relevel_text(&subtree, &self.config().core, level)
-            .map_err(|e| e.to_string())?;
-        let mut prefix = dest_text[..insert_at].to_string();
-        while prefix.ends_with("\n\n") {
-            prefix.pop();
-        }
-        let mut new_dest = String::with_capacity(prefix.len() + releveled.len());
-        new_dest.push_str(&prefix);
-        if !prefix.is_empty() && !prefix.ends_with("\n\n") {
-            new_dest.push('\n');
-        }
-        new_dest.push_str(&releveled);
-        new_dest.push_str(&dest_text[insert_at..]);
 
         if src == dest {
-            // Same-file move: rebuild in one write by removing the source
-            // span from the already-inserted text is fragile with shifting
-            // offsets; use core archive for removal then re-insert.
+            // Same-file move: one write, so nothing to roll back.
+            // Remove the source span first (in memory), then insert
+            // into the remainder, whose offsets already account for
+            // the removal.
             let outcome = orgpaper_core::ops::archive_subtree(
                 &src_text,
                 src,
@@ -342,14 +395,13 @@ impl OrgService {
                 now,
             )
             .map_err(|e| e.to_string())?;
-            let _ = new_dest;
             // Recompute destination against remaining text.
             let dest_entries2 = parse_entries(&outcome.remaining, dest, &self.config().core);
             let (insert_at2, level2) = match dest_headline {
                 Some(title) => {
                     let found = dest_entries2
                         .iter()
-                        .find(|e| e.title.eq_ignore_ascii_case(title))
+                        .find(|e| e.title.trim() == title.trim())
                         .ok_or_else(|| format!("destination headline {title} not found"))?;
                     (found.subtree_end, found.level + 1)
                 }
@@ -374,13 +426,50 @@ impl OrgService {
             return Ok(());
         }
 
-        self.write_file(dest, &new_dest, Some(dest_hash))
+        let (insert_at, level) = match dest_headline.filter(|_| !dest_missing) {
+            Some(title) => {
+                let found = dest_entries
+                    .iter()
+                    .find(|e| e.title.trim() == title.trim())
+                    .ok_or_else(|| format!("destination headline {title} not found"))?;
+                (found.subtree_end, found.level + 1)
+            }
+            None => (dest_text.len(), 1),
+        };
+        let releveled = orgpaper_core::ops::relevel_text(&subtree, &self.config().core, level)
             .map_err(|e| e.to_string())?;
+        let mut prefix = dest_text[..insert_at].to_string();
+        while prefix.ends_with("\n\n") {
+            prefix.pop();
+        }
+        let mut new_dest = String::with_capacity(prefix.len() + releveled.len());
+        new_dest.push_str(&prefix);
+        if !prefix.is_empty() && !prefix.ends_with("\n\n") {
+            new_dest.push('\n');
+        }
+        new_dest.push_str(&releveled);
+        new_dest.push_str(&dest_text[insert_at..]);
+
+        // Compute the removal before any write, then add first and
+        // remove second; a failed removal rolls the addition back
+        // (see `rollback_add_first`).
         let outcome =
             orgpaper_core::ops::archive_subtree(&src_text, src, &self.config().core, start, now)
                 .map_err(|e| e.to_string())?;
-        self.write_file(src, &outcome.remaining, Some(src_hash))
+        let written = self
+            .write_file(dest, &new_dest, Some(dest_hash))
             .map_err(|e| e.to_string())?;
+        self.write_file(src, &outcome.remaining, Some(src_hash))
+            .map_err(|e| {
+                self.rollback_add_first(
+                    dest,
+                    !dest_missing,
+                    &dest_text,
+                    written,
+                    src,
+                    &e.to_string(),
+                )
+            })?;
         Ok(())
     }
 }

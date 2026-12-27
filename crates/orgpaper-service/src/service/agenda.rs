@@ -44,7 +44,7 @@ impl OrgService {
             })
             .map(|it| {
                 let e = &entries[it.entry];
-                let category = agenda_category(e, self);
+                let category = agenda_category(e);
                 let time_label = match it.kind {
                     AgendaKind::Scheduled => e.scheduled.as_ref().and_then(fmt_ts_time),
                     AgendaKind::Deadline => e.deadline.as_ref().and_then(fmt_ts_time),
@@ -221,25 +221,19 @@ fn fmt_ts_time(ts: &orgpaper_core::model::TimestampData) -> Option<String> {
     })
 }
 
-/// Agenda category for an entry (Emacs rules): the effective
-/// `:CATEGORY:` property (own, else inherited from the deepest
-/// ancestor, else file-level defaults — all resolved by the model),
-/// else the file's indexed `#+CATEGORY:`, else the file stem. No
-/// file is re-read here: the category is indexed at upsert time.
-fn agenda_category(e: &Entry, svc: &OrgService) -> String {
-    if let Some(c) = e
-        .effective_property("CATEGORY")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-    {
-        return c;
-    }
-    if let Some(c) = svc.index.file_category(&e.file) {
-        return c;
+/// Agenda category for an entry: the value resolved once at
+/// extraction into `Entry.category` (:CATEGORY: property, else the
+/// file's #+CATEGORY:, else the file stem — see orgpaper-core's
+/// model). No file or index lookup happens here; the empty fallback
+/// only covers entries constructed without extraction.
+fn agenda_category(e: &Entry) -> String {
+    if !e.category.is_empty() {
+        return e.category.clone();
     }
     e.file
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "General".to_string())
 }
 

@@ -9,28 +9,55 @@
 //! - otherwise: temp file in the same directory + fsync + rename +
 //!   fsync(directory), preserving permissions.
 
+use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use thiserror::Error;
-
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum WriteError {
-    #[error("conflict: {path} changed on disk (expected hash {expected}, found {actual})")]
     Conflict {
         path: PathBuf,
         expected: u64,
         actual: u64,
     },
-    #[error("file is locked by Emacs ({lock})")]
-    LockedByEmacs { lock: PathBuf },
-    #[error("io error on {path}: {source}")]
+    LockedByEmacs {
+        lock: PathBuf,
+    },
     Io {
         path: PathBuf,
-        #[source]
         source: std::io::Error,
     },
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WriteError::Conflict { path, .. } => {
+                write!(f, "conflict: {} changed on disk", path.display())
+            }
+            WriteError::LockedByEmacs { lock } => {
+                write!(f, "locked by Emacs: {}", lock.display())
+            }
+            WriteError::Io { path, source } => {
+                if let Some(code) = source.raw_os_error() {
+                    // "os error 13: permission denied: /path" — code first, short.
+                    write!(f, "os error {code}: {}: {}", source.kind(), path.display())
+                } else {
+                    write!(f, "{}: {}", source, path.display())
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for WriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            WriteError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
 }
 
 pub type WriteResult<T> = Result<T, WriteError>;
@@ -144,19 +171,32 @@ fn write_via_temp_rename(path: &Path, content: &str) -> WriteResult<()> {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".orgpaper-tmp-{}-{n}", std::process::id()));
     {
+        // Errors are reported against the destination file, not the
+        // temp staging name: a read-only directory otherwise echoes
+        // ".orgpaper-tmp-<pid>-<n>: Permission denied", which names
+        // neither the file the user tried to write nor why.
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
-            .map_err(|e| io_err(&tmp, e))?;
+            .map_err(|e| io_err(path, e))?;
         f.write_all(content.as_bytes()).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            io_err(&tmp, e)
+            io_err(path, e)
         })?;
-        f.sync_all().map_err(|e| io_err(&tmp, e))?;
+        f.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            io_err(path, e)
+        })?;
     }
     if let Some(mode) = current_permissions(path) {
-        set_permissions(&tmp, mode)?;
+        if let Err(e) = set_permissions(&tmp, mode) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(match e {
+                WriteError::Io { source, .. } => io_err(path, source),
+                other => other,
+            });
+        }
     }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -236,6 +276,33 @@ mod tests {
         write_file(&p, "* Two\n", Some(h)).unwrap();
         assert_eq!(read_text(&p).unwrap(), "* Two\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_dir_error_names_the_destination_not_the_temp() {
+        // A read-only directory fails at temp creation; the error
+        // must name the file the user tried to write, with the OS
+        // reason, not the ".orgpaper-tmp-*" staging name.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir("readonly");
+        let p = dir.join("a.org");
+        write_file(&p, "* One\n", None).unwrap();
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555));
+        let probe = dir.join(".probe");
+        let blocked = std::fs::write(&probe, "").is_err();
+        let err = write_file(&p, "* Two\n", None).unwrap_err();
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&dir);
+        if !blocked {
+            return; // running as root: permissions do not block
+        }
+        let msg = err.to_string();
+        // os error code first, then the destination path (never the
+        // temp staging file name).
+        assert!(msg.contains("os error 13"), "{msg}");
+        assert!(msg.contains("a.org"), "{msg}");
+        assert!(!msg.contains(".orgpaper-tmp"), "{msg}");
     }
 
     #[test]

@@ -130,9 +130,6 @@ impl OrgService {
     ) -> Result<u64, WriteError> {
         let hash = fsio::write_file(path, text, expected_hash)?;
         let _ = self.index_text(path, text, hash);
-        if let Ok(mut dirty) = self.known_dirty.lock() {
-            dirty.remove(path);
-        }
         Ok(hash)
     }
 
