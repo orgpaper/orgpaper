@@ -422,7 +422,12 @@ impl MinibufferView {
         self.set_input(t, caret);
     }
 
-    pub(super) fn on_backspace(&mut self, _: &MbBackspace, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_backspace(
+        &mut self,
+        _: &MbBackspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // SpellLanguages: Backspace on an empty segment (input ends
         // with ", ") removes the last committed language whole.
         if self.state.mode == MiniMode::SpellLanguages
@@ -501,7 +506,12 @@ impl MinibufferView {
         cx.notify();
     }
 
-    pub(super) fn on_delete_word(&mut self, _: &MbDeleteWord, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_delete_word(
+        &mut self,
+        _: &MbDeleteWord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
         if a != b {
             self.replace(a, b, "");
@@ -522,7 +532,12 @@ impl MinibufferView {
         cx.notify();
     }
 
-    pub(super) fn on_word_right(&mut self, _: &MbWordRight, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_word_right(
+        &mut self,
+        _: &MbWordRight,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let t = crate::editor::word_forward_pos(&self.state.input, self.head);
         self.move_head(t);
         cx.notify();
@@ -580,7 +595,12 @@ impl MinibufferView {
         Some(line.closest_index_for_x(px(local.max(0.0))))
     }
 
-    pub(super) fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus_handle, cx);
         let Some(bounds) = self.last_bounds else {
             return;
@@ -644,7 +664,12 @@ impl MinibufferView {
         Some((top, len, track_h, f32::from(bounds.origin.y)))
     }
 
-    pub(super) fn on_sb_down(&mut self, ev: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_sb_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((top, len, _, track_top)) = self.sb_geo() {
             let grab = f32::from(ev.position.y) - (track_top + top);
             if (-2.0..=len + 2.0).contains(&grab) {
@@ -667,7 +692,12 @@ impl MinibufferView {
         }
     }
 
-    pub(super) fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(grab) = self.sb_drag {
             let total = self.state.filtered.len();
             if total > 8

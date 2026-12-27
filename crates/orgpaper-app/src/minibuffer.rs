@@ -306,7 +306,6 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
     Some(score)
 }
 
-
 // Single-line input view --------------------------------------------------------
 
 pub struct MinibufferView {
@@ -605,7 +604,11 @@ mod tests {
         };
         st.input = "~/org/W ".into();
         st.refilter();
-        assert!(titles(&st).contains(&"WELCOME.org".to_string()), "{:?}", titles(&st));
+        assert!(
+            titles(&st).contains(&"WELCOME.org".to_string()),
+            "{:?}",
+            titles(&st)
+        );
         st.input = "~/org/w come".into();
         st.refilter();
         assert_eq!(titles(&st), ["WELCOME.org"]);

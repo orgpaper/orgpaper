@@ -715,7 +715,11 @@ impl EditorView {
 
     /// Display size for an image path, from cached intrinsic
     /// dimensions (the header is read once, not per frame).
-    pub(super) fn image_disp_size(&mut self, path: &std::path::Path, content_w: f32) -> Option<(f32, f32)> {
+    pub(super) fn image_disp_size(
+        &mut self,
+        path: &std::path::Path,
+        content_w: f32,
+    ) -> Option<(f32, f32)> {
         if let Some(&(iw, ih)) = self.image_size_cache.get(path) {
             return Some(image_disp(iw, ih, content_w));
         }
@@ -728,7 +732,11 @@ impl EditorView {
         Some(image_disp(iw, ih, content_w))
     }
 
-    pub(super) fn compute_table_visual(&self, table_start: usize, content_w: f32) -> Option<Rc<TableVisual>> {
+    pub(super) fn compute_table_visual(
+        &self,
+        table_start: usize,
+        content_w: f32,
+    ) -> Option<Rc<TableVisual>> {
         let grid = self.table_grid(table_start)?;
         let cols = grid.cols.max(1);
         // Per all-rows-index raw content ranges per cell (None for

@@ -4,7 +4,11 @@ use super::*;
 /// Every fold's `key` is its header line's start (heading line,
 /// block `#+begin_…` line, drawer opener), so TAB toggles only
 /// from that one line — not from the body the fold hides.
-pub(super) fn fold_key_on_caret_line(folds: &[FoldRange], lines: &[LineDeco], caret: usize) -> Option<usize> {
+pub(super) fn fold_key_on_caret_line(
+    folds: &[FoldRange],
+    lines: &[LineDeco],
+    caret: usize,
+) -> Option<usize> {
     for f in folds {
         let header_line_end = lines
             .iter()
@@ -60,7 +64,11 @@ pub(super) fn fold_hidden(intervals: &[(usize, usize, usize)], src_start: usize)
 /// Identity when `pos` is already visible. This keeps Right,
 /// word/paragraph-forward and End from stranding the caret
 /// inside folded (unpainted) text.
-pub(super) fn snap_pos_forward(pos: usize, intervals: &[(usize, usize, usize)], lines: &[LineDeco]) -> usize {
+pub(super) fn snap_pos_forward(
+    pos: usize,
+    intervals: &[(usize, usize, usize)],
+    lines: &[LineDeco],
+) -> usize {
     let Some(&(_, end, _)) = intervals.iter().find(|&&(s, e, _)| pos >= s && pos < e) else {
         return pos;
     };
@@ -80,7 +88,11 @@ pub(super) fn snap_pos_forward(pos: usize, intervals: &[(usize, usize, usize)], 
 /// Snap a backward-motion landing out of a folded interval: the
 /// end of the interval's header line (the visible fold-chip
 /// boundary). Identity when `pos` is already visible.
-pub(super) fn snap_pos_backward(pos: usize, intervals: &[(usize, usize, usize)], lines: &[LineDeco]) -> usize {
+pub(super) fn snap_pos_backward(
+    pos: usize,
+    intervals: &[(usize, usize, usize)],
+    lines: &[LineDeco],
+) -> usize {
     let Some(&(_, _, key)) = intervals.iter().find(|&&(s, e, _)| pos >= s && pos < e) else {
         return pos;
     };

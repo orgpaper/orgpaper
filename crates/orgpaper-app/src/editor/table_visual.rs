@@ -122,7 +122,7 @@ pub(super) struct TextVisual {
 
 impl TextVisual {
     /// (row_idx, x, y_local) for a display byte index.
-pub(super)     fn position_for_disp(&self, disp: usize) -> (usize, f32, f32) {
+    pub(super) fn position_for_disp(&self, disp: usize) -> (usize, f32, f32) {
         if self.rows.is_empty() {
             return (0, self.base_x_offset, 0.0);
         }
@@ -165,7 +165,7 @@ pub(super)     fn position_for_disp(&self, disp: usize) -> (usize, f32, f32) {
     /// Left/backspace across the hidden spaces moves the caret
     /// (and shrinks a selection) one visible step at a time
     /// instead of teleporting to the margin on the first step.
-pub(super)     fn position_for_src(&self, src: usize) -> (usize, f32, f32) {
+    pub(super) fn position_for_src(&self, src: usize) -> (usize, f32, f32) {
         let disp = src_to_disp(self, src);
         let (row, x, y) = self.position_for_disp(disp);
         let first_src = self.disp_to_src.first().copied().unwrap_or(self.src_start);
@@ -189,7 +189,7 @@ pub(super)     fn position_for_src(&self, src: usize) -> (usize, f32, f32) {
     /// (selection, search, IME) go through here so a range
     /// starting inside the trimmed whitespace highlights the
     /// corresponding slice of the indent padding too.
-pub(super)     fn x_for_src_on_row(&self, row_idx: usize, src: usize) -> f32 {
+    pub(super) fn x_for_src_on_row(&self, row_idx: usize, src: usize) -> f32 {
         let Some(row) = self.rows.get(row_idx) else {
             return self.position_for_src(src).1;
         };
@@ -212,7 +212,7 @@ pub(super)     fn x_for_src_on_row(&self, row_idx: usize, src: usize) -> f32 {
     /// in the trimmed whitespace (the padding is synthetic, so
     /// the mapping is proportional to the trimmed length — the
     /// trimmed prefix is spaces/tabs, one byte per step).
-pub(super)     fn src_for_position(&self, x: f32, y_local: f32) -> usize {
+    pub(super) fn src_for_position(&self, x: f32, y_local: f32) -> usize {
         if self.cont_px > 0.0 {
             let first_src = self.disp_to_src.first().copied().unwrap_or(self.src_start);
             let trimmed = first_src.saturating_sub(self.src_start);
@@ -242,7 +242,7 @@ pub(super)     fn src_for_position(&self, x: f32, y_local: f32) -> usize {
     }
 
     /// Display byte index for a point in logical-line coordinates.
-pub(super)     fn disp_for_position(&self, x: f32, y_local: f32) -> usize {
+    pub(super) fn disp_for_position(&self, x: f32, y_local: f32) -> usize {
         if self.rows.is_empty() {
             return 0;
         }
@@ -1101,7 +1101,11 @@ pub(super) fn visual_line_index(ranges: &[(usize, usize)], voff: usize) -> usize
 /// `None` when already on the first/last visual line (the caller
 /// then moves to the cell above/below, preserving the whole-cell
 /// visible offset clamped to its length).
-pub(super) fn vertical_visual_target(ranges: &[(usize, usize)], voff: usize, dir: i32) -> Option<usize> {
+pub(super) fn vertical_visual_target(
+    ranges: &[(usize, usize)],
+    voff: usize,
+    dir: i32,
+) -> Option<usize> {
     let li = visual_line_index(ranges, voff);
     let (ls, le) = ranges[li];
     let intra = voff.saturating_sub(ls).min(le - ls);
@@ -1163,7 +1167,11 @@ pub(super) fn toggle_heading_in_line(line: &str, caret_off: usize) -> (String, u
 /// when inside one; the kill then stops there (nothing at the cell
 /// end). Outside a cell it kills to the end of the line, or the
 /// newline itself at line end.
-pub(super) fn kill_line_range(text: &str, caret: usize, cell_end: Option<usize>) -> Option<(usize, usize)> {
+pub(super) fn kill_line_range(
+    text: &str,
+    caret: usize,
+    cell_end: Option<usize>,
+) -> Option<(usize, usize)> {
     if let Some(end) = cell_end {
         return (caret < end).then_some((caret, end));
     }
@@ -1298,7 +1306,7 @@ pub(super) enum LayoutEntry {
 }
 
 impl LayoutEntry {
-pub(super)     fn src_range(&self) -> (usize, usize) {
+    pub(super) fn src_range(&self) -> (usize, usize) {
         match self {
             LayoutEntry::Text(t) => (t.src_start, t.src_end),
             LayoutEntry::Table(tv) => {
@@ -1324,7 +1332,7 @@ pub(super)     fn src_range(&self) -> (usize, usize) {
         }
     }
 
-pub(super)     fn height(&self, line_height_default: f32) -> f32 {
+    pub(super) fn height(&self, line_height_default: f32) -> f32 {
         match self {
             LayoutEntry::Text(t) => t.height,
             LayoutEntry::Table(tv) => tv.row_heights.iter().sum::<f32>() + 8.0,

@@ -204,14 +204,13 @@ impl MiniState {
                     .unwrap_or((0.0, 0))
             })
             .collect();
-        let by_frecency =
-            |a: &(usize, i32, u8), b: &(usize, i32, u8), hist: &Vec<(f64, i64)>| {
-                hist[b.0]
-                    .0
-                    .partial_cmp(&hist[a.0].0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| hist[b.0].1.cmp(&hist[a.0].1))
-            };
+        let by_frecency = |a: &(usize, i32, u8), b: &(usize, i32, u8), hist: &Vec<(f64, i64)>| {
+            hist[b.0]
+                .0
+                .partial_cmp(&hist[a.0].0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| hist[b.0].1.cmp(&hist[a.0].1))
+        };
         if self.is_file_mode() {
             let is_dir = |i: usize| matches!(self.candidates[i].payload, Payload::DirPath(_));
             scored.sort_by(|a, b| {

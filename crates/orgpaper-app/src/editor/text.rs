@@ -107,7 +107,11 @@ pub(super) const SPELL_QUIET: Duration = Duration::from_millis(600);
 /// Misspellings to display: while the typing quiet period runs,
 /// the one containing the caret (start..=end — caret at the word
 /// end means its last letter was just typed) is hidden.
-pub(super) fn spell_visible(spell: Vec<Misspelling>, caret: usize, quiet: bool) -> Vec<Misspelling> {
+pub(super) fn spell_visible(
+    spell: Vec<Misspelling>,
+    caret: usize,
+    quiet: bool,
+) -> Vec<Misspelling> {
     if !quiet {
         return spell;
     }
@@ -124,7 +128,10 @@ pub(super) fn spell_visible(spell: Vec<Misspelling>, caret: usize, quiet: bool) 
 /// are dropped (the post-quiet recheck re-adds them if still wrong).
 /// An insertion exactly at a word's start shifts the word (typing
 /// before it); one exactly at its end leaves it unchanged.
-pub(super) fn remap_misspellings(spell: Vec<Misspelling>, edit: (usize, usize, usize)) -> Vec<Misspelling> {
+pub(super) fn remap_misspellings(
+    spell: Vec<Misspelling>,
+    edit: (usize, usize, usize),
+) -> Vec<Misspelling> {
     let (s, oe, ne) = edit;
     let delta = ne as i64 - oe as i64;
     spell
@@ -811,7 +818,12 @@ pub(super) fn fillable_line(line: &str) -> bool {
 /// `first_prefix`, wrapped lines `cont_prefix` (equal for plain
 /// paragraphs; the bullet prefix vs. text-column spaces for a
 /// list item). A word longer than the width gets its own line.
-pub(super) fn fill_wrapped(words: &[String], first_prefix: &str, cont_prefix: &str, width: usize) -> String {
+pub(super) fn fill_wrapped(
+    words: &[String],
+    first_prefix: &str,
+    cont_prefix: &str,
+    width: usize,
+) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::from(first_prefix);
     let mut fresh = true;
@@ -1104,4 +1116,3 @@ pub fn line_range_at(text: &str, offset: usize) -> (usize, usize) {
         .unwrap_or(text.len());
     (start, end)
 }
-

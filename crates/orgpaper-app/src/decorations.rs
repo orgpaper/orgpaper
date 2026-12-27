@@ -905,7 +905,11 @@ mod tests {
         assert_eq!(dec.lines[4].block, BlockClass::TitleKeyword);
         // Display text is the raw line; the value carries the
         // heading style, the key stays muted.
-        let disp: String = dec.lines[0].segs.iter().map(|s| s.display.as_str()).collect();
+        let disp: String = dec.lines[0]
+            .segs
+            .iter()
+            .map(|s| s.display.as_str())
+            .collect();
         assert_eq!(disp, "#+title: Doc title");
         assert!(
             dec.lines[0]

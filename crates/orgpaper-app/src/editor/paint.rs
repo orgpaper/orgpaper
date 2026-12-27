@@ -93,7 +93,6 @@ impl Element for EditorElement {
     }
 }
 
-
 pub(super) fn paint_layout(
     view: &mut EditorView,
     cache: &LayoutCache,
@@ -718,7 +717,6 @@ pub(super) fn paint_layout(
         }
     }
 }
-
 
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

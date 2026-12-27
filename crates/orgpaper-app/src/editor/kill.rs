@@ -1,7 +1,12 @@
 use super::*;
 
 impl EditorView {
-    pub(super) fn on_backspace(&mut self, _: &EditorBackspace, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_backspace(
+        &mut self,
+        _: &EditorBackspace,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.last_was_kill = false;
         self.yank_span = None;
         self.mark_mode = false;
@@ -45,7 +50,12 @@ impl EditorView {
     }
 
     /// Ctrl+Delete: delete the word after the caret.
-    pub(super) fn on_delete_word(&mut self, _: &EditorDeleteWord, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_delete_word(
+        &mut self,
+        _: &EditorDeleteWord,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.yank_span = None;
         self.mark_mode = false;
         if self.buffer.anchor != self.buffer.head && self.buffer.delete_selection(Group::New) {

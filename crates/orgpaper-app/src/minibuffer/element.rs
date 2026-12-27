@@ -398,122 +398,116 @@ impl Render for MinibufferView {
                     ));
                 }
             })
-            .children(
-                candidates
-                    .into_iter()
-                    .map(|(title, ann, is_sel, _wi, is_cmd, kind, aux)| {
-                        let entity2 = entity.clone();
-                        let mut row = div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .px(px(crate::theme::space(2.0)))
-                            .py(px(3.0))
-                            .text_size(px(14.0))
-                            .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
-                                let is_spell =
-                                    entity2.read(cx).state.mode == MiniMode::SpellLanguages;
-                                let cb = entity2.read(cx).accept_callback.clone();
-                                entity2.update(cx, |view, cx| {
-                                    view.state.selected = _wi;
-                                    view.state.input_selected = false;
-                                    // SpellLanguages: clicking a row
-                                    // completes the current segment
-                                    // with it (same as Tab).
-                                    if view.state.mode == MiniMode::SpellLanguages {
-                                        view.spell_complete_selected();
-                                    }
-                                    cx.notify();
-                                });
-                                // GUI palette behavior: a click on a
-                                // candidate accepts it (Enter-equivalent),
-                                // except in the spell multi-select.
-                                if !is_spell {
-                                    if let Some(cb) = cb {
-                                        cb(window, cx);
-                                    }
+            .children(candidates.into_iter().map(
+                |(title, ann, is_sel, _wi, is_cmd, kind, aux)| {
+                    let entity2 = entity.clone();
+                    let mut row = div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .px(px(crate::theme::space(2.0)))
+                        .py(px(3.0))
+                        .text_size(px(14.0))
+                        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                            let is_spell = entity2.read(cx).state.mode == MiniMode::SpellLanguages;
+                            let cb = entity2.read(cx).accept_callback.clone();
+                            entity2.update(cx, |view, cx| {
+                                view.state.selected = _wi;
+                                view.state.input_selected = false;
+                                // SpellLanguages: clicking a row
+                                // completes the current segment
+                                // with it (same as Tab).
+                                if view.state.mode == MiniMode::SpellLanguages {
+                                    view.spell_complete_selected();
                                 }
+                                cx.notify();
                             });
-                        if is_sel {
-                            row = row.bg(t.selection).rounded_sm();
-                        }
-                        // File/dir glyphs (find-file): folder/document icons;
-                        // a directory's trailing slash renders muted.
-                        let icon = match kind {
-                            1 => Some(mb_folder_icon(t)),
-                            2 => Some(mb_document_icon(t)),
-                            _ => None,
-                        };
-                        if let Some(icon) = icon {
-                            row = row.child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .pr(px(crate::theme::space(1.5)))
-                                    .child(icon),
-                            );
-                        }
-                        let (title_main, title_slash) = if kind == 1 {
-                            match title.strip_suffix('/') {
-                                Some(stripped) => (stripped.to_string(), "/".to_string()),
-                                None => (title.clone(), String::new()),
+                            // GUI palette behavior: a click on a
+                            // candidate accepts it (Enter-equivalent),
+                            // except in the spell multi-select.
+                            if !is_spell {
+                                if let Some(cb) = cb {
+                                    cb(window, cx);
+                                }
                             }
-                        } else {
-                            (title.clone(), String::new())
-                        };
-                        // Fixed-width title column: the annotation sits in a
-                        // column right after it instead of the far edge, so
-                        // the eye reads command → description in one pass.
+                        });
+                    if is_sel {
+                        row = row.bg(t.selection).rounded_sm();
+                    }
+                    // File/dir glyphs (find-file): folder/document icons;
+                    // a directory's trailing slash renders muted.
+                    let icon = match kind {
+                        1 => Some(mb_folder_icon(t)),
+                        2 => Some(mb_document_icon(t)),
+                        _ => None,
+                    };
+                    if let Some(icon) = icon {
                         row = row.child(
                             div()
-                                .w(px(340.0))
                                 .flex_none()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .child(title_spans(title_main, is_cmd, t))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_color(t.faint)
-                                                .child(title_slash),
-                                        ),
-                                ),
+                                .flex()
+                                .items_center()
+                                .pr(px(crate::theme::space(1.5)))
+                                .child(icon),
                         );
-                        if any_aux {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .w(px(110.0))
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_color(t.muted)
-                                    .child(ann),
-                            )
+                    }
+                    let (title_main, title_slash) = if kind == 1 {
+                        match title.strip_suffix('/') {
+                            Some(stripped) => (stripped.to_string(), "/".to_string()),
+                            None => (title.clone(), String::new()),
+                        }
+                    } else {
+                        (title.clone(), String::new())
+                    };
+                    // Fixed-width title column: the annotation sits in a
+                    // column right after it instead of the far edge, so
+                    // the eye reads command → description in one pass.
+                    row = row.child(
+                        div()
+                            .w(px(340.0))
+                            .flex_none()
+                            .min_w(px(0.0))
+                            .truncate()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_color(t.muted)
-                                    .child(aux),
-                            )
-                        } else {
-                            row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_color(t.muted)
-                                    .child(ann),
-                            )
-                        }
-                    }),
-            );
+                                    .flex()
+                                    .flex_row()
+                                    .child(title_spans(title_main, is_cmd, t))
+                                    .child(
+                                        div().flex_none().text_color(t.faint).child(title_slash),
+                                    ),
+                            ),
+                    );
+                    if any_aux {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .w(px(110.0))
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_color(t.muted)
+                                .child(ann),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_color(t.muted)
+                                .child(aux),
+                        )
+                    } else {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_color(t.muted)
+                                .child(ann),
+                        )
+                    }
+                },
+            ));
         // Overlay thumb over the candidate rows (absolute within the
         // wrapper, so its top/len are relative to the rows track).
         let now = std::time::Instant::now();

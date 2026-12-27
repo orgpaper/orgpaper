@@ -104,7 +104,11 @@ impl EditorView {
     /// If the table is the last thing in the buffer (no following
     /// line), append an empty line below it and put the caret there.
     /// Returns `false` when a following line already exists.
-    pub(super) fn create_line_below_table(&mut self, table_start: usize, cx: &mut Context<Self>) -> bool {
+    pub(super) fn create_line_below_table(
+        &mut self,
+        table_start: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some((_, last_end)) = self.table_bounds(table_start) else {
             return false;
         };
@@ -124,7 +128,11 @@ impl EditorView {
     /// empty line above it and put the caret there, so Up can
     /// always leave the table upwards without source mode.
     /// Returns `false` when a line above already exists.
-    pub(super) fn create_line_above_table(&mut self, table_start: usize, cx: &mut Context<Self>) -> bool {
+    pub(super) fn create_line_above_table(
+        &mut self,
+        table_start: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if table_start != 0 {
             return false;
         }
@@ -214,7 +222,12 @@ impl EditorView {
         self.apply_edited(edited, cx);
     }
 
-    pub(super) fn table_edge_action(&mut self, ts: usize, hover: TableHover, cx: &mut Context<Self>) {
+    pub(super) fn table_edge_action(
+        &mut self,
+        ts: usize,
+        hover: TableHover,
+        cx: &mut Context<Self>,
+    ) {
         let text = self.buffer.text.clone();
         let cfg = self.core_cfg.clone();
         let res = match hover {
@@ -457,7 +470,10 @@ impl EditorView {
         self.table_grid(table_start)
     }
 
-    pub(super) fn table_grid(&self, table_start: usize) -> Option<Rc<orgpaper_core::table::TableGrid>> {
+    pub(super) fn table_grid(
+        &self,
+        table_start: usize,
+    ) -> Option<Rc<orgpaper_core::table::TableGrid>> {
         let doc = self.document.as_ref()?;
         let table = doc.tables().find(|t| {
             t.rows()
@@ -519,7 +535,13 @@ impl EditorView {
     /// Select a cell's whole content (Tab entry, Word-like) and
     /// start tracking it. Typing/backspace/paste then replace the
     /// selection through the ordinary buffer paths.
-    pub(super) fn select_cell_content(&mut self, ts: usize, row: usize, col: usize, range: (usize, usize)) {
+    pub(super) fn select_cell_content(
+        &mut self,
+        ts: usize,
+        row: usize,
+        col: usize,
+        range: (usize, usize),
+    ) {
         self.buffer.anchor = range.0;
         self.buffer.head = range.1;
         self.table_nav = Some(TableNav {
@@ -826,7 +848,10 @@ impl EditorView {
 
     /// Every data cell of a table as `(addr_row, col, raw_range)`.
     /// `addr_row` counts rule rows too (the grid's all-rows index).
-    pub(super) fn table_all_cells(&mut self, table_start: usize) -> Vec<(usize, usize, (usize, usize))> {
+    pub(super) fn table_all_cells(
+        &mut self,
+        table_start: usize,
+    ) -> Vec<(usize, usize, (usize, usize))> {
         self.ensure_decorations();
         let Some(doc) = self.document.clone() else {
             return Vec::new();

@@ -151,4 +151,3 @@ impl EntityInputHandler for MinibufferView {
         Some(to16(&self.state.input.clone(), idx))
     }
 }
-

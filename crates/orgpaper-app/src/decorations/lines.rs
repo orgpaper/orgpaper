@@ -302,12 +302,7 @@ pub(super) fn keyword_segs(
         } else {
             RunStyle::MetaMono
         };
-        segs.push(Seg::plain(
-            ls + ci + 1,
-            le,
-            &text[ci + 1..],
-            value_style,
-        ));
+        segs.push(Seg::plain(ls + ci + 1, le, &text[ci + 1..], value_style));
     }
     segs
 }
