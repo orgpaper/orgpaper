@@ -676,7 +676,7 @@ impl WorkspaceView {
                                     col,
                                 ),
                             };
-                            r.map(|e| e.text).map_err(|e| e.to_string())
+                            r.map_err(|e| e.to_string())
                         }
                         // Recalculation variants are handled above,
                         // before this structural-operations block.
@@ -700,16 +700,13 @@ impl WorkspaceView {
                                 after,
                                 vec![String::new(); cols],
                             )
-                            .map(|e| e.text)
                             .map_err(|e| e.to_string())
                         }
                         _ => orgpaper_core::table::delete_row(&text, &cfg, table_start, row)
-                            .map(|e| e.text)
                             .map_err(|e| e.to_string()),
                     };
                     match result {
-                        Ok(new_text) => {
-                            let edited = orgpaper_core::ops::Edited::from_texts(&text, new_text);
+                        Ok(edited) => {
                             ed.update(cx, |e, ecx| e.apply_core_edited(edited, ecx));
                         }
                         Err(msg) => self.set_status(msg, cx),

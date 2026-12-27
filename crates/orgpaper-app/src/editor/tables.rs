@@ -217,8 +217,11 @@ impl EditorView {
         false
     }
 
-    pub(super) fn apply_table_text(&mut self, new_text: String, cx: &mut Context<Self>) {
-        let edited = orgpaper_core::ops::Edited::from_texts(&self.buffer.text.clone(), new_text);
+    pub(super) fn apply_table_text(
+        &mut self,
+        edited: orgpaper_core::ops::Edited,
+        cx: &mut Context<Self>,
+    ) {
         self.apply_core_edited(edited, cx);
     }
 
@@ -282,7 +285,7 @@ impl EditorView {
         match res {
             // No align pass: the source stays compact (the widget
             // renders aligned widths regardless of raw padding).
-            Ok(edited) => self.apply_table_text(edited.text, cx),
+            Ok(edited) => self.apply_table_text(edited, cx),
             Err(_) => {}
         }
     }
@@ -769,8 +772,9 @@ impl EditorView {
             orgpaper_core::table::recalc_with_scope(&text, &self.core_cfg, table_start, scope)
                 .map_err(|e| e.to_string())?;
         if out.had_formulas {
-            let edited = orgpaper_core::ops::Edited::from_texts(&text, out.edited.text.clone());
-            self.apply_core_edited(edited, cx);
+            // `out` itself is returned to callers, so the applied copy
+            // is cloned; callers read only warnings/had_formulas.
+            self.apply_core_edited(out.edited.clone(), cx);
         }
         Ok(out)
     }

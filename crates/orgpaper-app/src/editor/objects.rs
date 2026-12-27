@@ -556,13 +556,17 @@ impl EditorView {
         new_sub: String,
         cx: &mut Context<Self>,
     ) {
-        let mut full = String::with_capacity(
-            self.buffer.text.len() + new_sub.len().saturating_sub(entry_end - entry_start),
-        );
-        full.push_str(&self.buffer.text[..entry_start]);
-        full.push_str(&new_sub);
-        full.push_str(&self.buffer.text[entry_end..]);
-        let edited = orgpaper_core::ops::Edited::from_texts(&self.buffer.text.clone(), full);
+        // One replacement of the subtree span; the entry offsets come
+        // from the current buffer parse, so the range is in bounds and
+        // on char boundaries by construction.
+        let ts = |n: usize| orgcst::TextSize::from(u32::try_from(n).unwrap_or(u32::MAX));
+        let edits = orgcst::EditSet::single(
+            &self.buffer.text,
+            orgcst::TextRange::new(ts(entry_start), ts(entry_end)),
+            new_sub,
+        )
+        .expect("subtree span is inside the buffer by construction");
+        let edited = orgpaper_core::ops::Edited::from_hops(&self.buffer.text, vec![edits]);
         self.apply_core_edited(edited, cx);
     }
 
@@ -621,15 +625,22 @@ impl EditorView {
         } else {
             (entries[other_idx].clone(), entries[idx].clone())
         };
-        // a = earlier sibling, b = later sibling; swap spans.
+        // a = earlier sibling, b = later sibling; swap spans. One
+        // replacement of [a.start, b.subtree_end): the caret is moved
+        // by hand below, so no finer mapping through the swap is needed.
         let text = &self.buffer.text;
-        let mut full = String::new();
-        full.push_str(&text[..a.start]);
-        full.push_str(&text[b.start..b.subtree_end]);
-        full.push_str(&text[a.subtree_end..b.start]);
-        full.push_str(&text[a.start..a.subtree_end]);
-        full.push_str(&text[b.subtree_end..]);
-        let edited = orgpaper_core::ops::Edited::from_texts(text, full);
+        let mut swapped = String::with_capacity(b.subtree_end - a.start);
+        swapped.push_str(&text[b.start..b.subtree_end]);
+        swapped.push_str(&text[a.subtree_end..b.start]);
+        swapped.push_str(&text[a.start..a.subtree_end]);
+        let ts = |n: usize| orgcst::TextSize::from(u32::try_from(n).unwrap_or(u32::MAX));
+        let edits = orgcst::EditSet::single(
+            text,
+            orgcst::TextRange::new(ts(a.start), ts(b.subtree_end)),
+            swapped,
+        )
+        .expect("sibling spans are inside the buffer by construction");
+        let edited = orgpaper_core::ops::Edited::from_hops(text, vec![edits]);
         // Keep the caret inside the moved subtree (shift by span delta).
         let caret = self.buffer.cursor();
         let (s, e) = (entry.start, entry.subtree_end);

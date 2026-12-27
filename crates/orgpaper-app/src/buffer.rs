@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use orgpaper_core::ops::{Edited, apply_edits};
+use orgpaper_core::ops::Edited;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
@@ -196,11 +196,21 @@ impl Buffer {
         self.push_undo(group);
         let new_anchor = edited.map_offset(self.anchor, true);
         let new_head = edited.map_offset(self.head, true);
+        // Sanity: replaying the hop chain over the old text must
+        // reconstruct the new text exactly.
+        debug_assert!(
+            edited.hops.is_empty() || {
+                let mut cur = self.text.clone();
+                for es in &edited.hops {
+                    cur = es.apply_to_text(&cur);
+                }
+                cur == edited.text
+            },
+            "hop chain must replay the old buffer text to the edited text"
+        );
         self.text = edited.text.clone();
         self.anchor = self.clamp_to_char_boundary(new_anchor);
         self.head = self.clamp_to_char_boundary(new_head);
-        // Sanity: applying edits to the *old* text must reconstruct.
-        debug_assert_eq!(apply_edits(&edited.text, &[]), edited.text);
     }
 
     pub fn insert_at_cursor(&mut self, s: &str, group: Group) {
