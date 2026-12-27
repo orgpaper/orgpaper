@@ -92,8 +92,7 @@ impl WorkspaceView {
                                         ws.service.now(),
                                     ) {
                                         ed.update(cx, |e2, ecx| {
-                                            e2.buffer.apply_edited(&e, crate::buffer::Group::New);
-                                            ecx.notify();
+                                            e2.apply_core_edited(e, ecx);
                                         });
                                         ws.refresh_stats(cx);
                                     }
@@ -188,11 +187,7 @@ impl WorkspaceView {
                                                 val,
                                             ) {
                                                 ed.update(cx, |e2, ecx| {
-                                                    e2.buffer.apply_edited(
-                                                        &e,
-                                                        crate::buffer::Group::New,
-                                                    );
-                                                    ecx.notify();
+                                                    e2.apply_core_edited(e, ecx);
                                                 });
                                             }
                                             ws.inspector_priority_open = false;
@@ -231,9 +226,7 @@ impl WorkspaceView {
                                             val,
                                         ) {
                                             ed.update(cx, |e2, ecx| {
-                                                e2.buffer
-                                                    .apply_edited(&e, crate::buffer::Group::New);
-                                                ecx.notify();
+                                                e2.apply_core_edited(e, ecx);
                                             });
                                         }
                                     });

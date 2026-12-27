@@ -15,7 +15,7 @@ impl EditorView {
             start,
             self.service.now(),
         ) {
-            Ok(e) => self.apply_edited(e, cx),
+            Ok(e) => self.apply_core_edited(e, cx),
             Err(_) => {}
         }
     }
@@ -30,7 +30,7 @@ impl EditorView {
         let now = self.service.now();
         match orgpaper_core::ops::clock_out(&self.buffer.text, &self.core_cfg, start, now) {
             Ok(e) if e.text != self.buffer.text => {
-                self.apply_edited(e, cx);
+                self.apply_core_edited(e, cx);
                 true
             }
             _ => false,
@@ -51,7 +51,7 @@ impl EditorView {
         let now = self.service.now();
         match orgpaper_core::ops::clock_in(&self.buffer.text, &self.core_cfg, start, now) {
             Ok(e) if e.text != self.buffer.text => {
-                self.apply_edited(e, cx);
+                self.apply_core_edited(e, cx);
                 true
             }
             _ => false,
@@ -67,7 +67,7 @@ impl EditorView {
         };
         match orgpaper_core::ops::clock_cancel(&self.buffer.text, &self.core_cfg, start) {
             Ok(e) if e.text != self.buffer.text => {
-                self.apply_edited(e, cx);
+                self.apply_core_edited(e, cx);
                 true
             }
             _ => false,
@@ -141,7 +141,7 @@ impl EditorView {
             prev.as_deref(),
             self.service.now(),
         ) {
-            Ok(e) => self.apply_edited(e, cx),
+            Ok(e) => self.apply_core_edited(e, cx),
             Err(_) => {}
         }
     }
@@ -164,7 +164,7 @@ impl EditorView {
             start,
             down,
         ) {
-            Ok(e) => self.apply_edited(e, cx),
+            Ok(e) => self.apply_core_edited(e, cx),
             Err(_) => {}
         }
     }
@@ -254,7 +254,7 @@ impl EditorView {
         };
         if let Some(e) = run(&self.buffer.text.clone(), &self.core_cfg) {
             self.arm_goggle();
-            self.apply_edited(e, cx);
+            self.apply_core_edited(e, cx);
         }
     }
 
@@ -563,7 +563,7 @@ impl EditorView {
         full.push_str(&new_sub);
         full.push_str(&self.buffer.text[entry_end..]);
         let edited = orgpaper_core::ops::Edited::from_texts(&self.buffer.text.clone(), full);
-        self.apply_edited(edited, cx);
+        self.apply_core_edited(edited, cx);
     }
 
     /// org-promote-subtree (delta=-1) / org-demote-subtree (+1):
@@ -641,7 +641,7 @@ impl EditorView {
             caret.saturating_sub(other.subtree_end - other.start)
         };
         let _ = (s, e);
-        self.apply_edited(edited, cx);
+        self.apply_core_edited(edited, cx);
         self.buffer.collapse(new_caret.min(self.buffer.text.len()));
         self.shape_cache.clear();
         cx.notify();

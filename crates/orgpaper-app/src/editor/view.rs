@@ -669,7 +669,7 @@ impl EditorView {
 
     // -- structural actions -----------------------------------------------------
 
-    pub(super) fn apply_edited(
+    fn apply_edited(
         &mut self,
         edited: orgpaper_core::ops::Edited,
         cx: &mut Context<Self>,

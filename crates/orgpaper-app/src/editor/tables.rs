@@ -219,7 +219,7 @@ impl EditorView {
 
     pub(super) fn apply_table_text(&mut self, new_text: String, cx: &mut Context<Self>) {
         let edited = orgpaper_core::ops::Edited::from_texts(&self.buffer.text.clone(), new_text);
-        self.apply_edited(edited, cx);
+        self.apply_core_edited(edited, cx);
     }
 
     pub(super) fn table_edge_action(
@@ -651,7 +651,7 @@ impl EditorView {
             empty,
         )
         .ok()?;
-        self.apply_edited(edited, cx);
+        self.apply_core_edited(edited, cx);
         // The document is stale until rebuilt: without this the
         // "new last row" below still comes from the pre-insert
         // grid, and the caller places the caret in the old last

@@ -705,8 +705,7 @@ impl WorkspaceView {
         ) {
             Ok(edited) => {
                 ed.update(cx, |e, ecx| {
-                    e.buffer.apply_edited(&edited, crate::buffer::Group::New);
-                    ecx.notify();
+                    e.apply_core_edited(edited, ecx);
                 });
                 created(self, &id, cx);
             }
