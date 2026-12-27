@@ -83,432 +83,6 @@ impl WorkspaceView {
                 ModeOutcome::Pass => {}
             }
         }
-        // Minibuffer keys first.
-        if self.minibuffer.read(cx).is_open() {
-            // Confirm prompts answer on a single keypress (y/n/r/s/d/c);
-            // C-h (Emacs) or ? (system) toggles the explanation panel.
-            if self.minibuffer.read(cx).state.mode == MiniMode::Confirm {
-                if profile.is_emacs()
-                    && ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && (ks.key == "h" || ks.key == "backspace")
-                {
-                    self.confirm_help = !self.confirm_help;
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                if profile.is_system()
-                    && !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.platform
-                    && (ks.key == "?" || ks.key_char.as_deref() == Some("?"))
-                {
-                    self.confirm_help = !self.confirm_help;
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                if !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.platform
-                    && ks.key.len() == 1
-                {
-                    let a = ks.key.to_lowercase();
-                    if ["y", "n", "r", "s", "d", "c"].contains(&a.as_str()) {
-                        self.dispatch_confirm_answer(&a, window, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-            }
-            let is_file = self.minibuffer.read(cx).state.is_file_mode();
-            let is_date_prompt = self.minibuffer.read(cx).state.date_today.is_some();
-            let is_spell_lang = self.minibuffer.read(cx).state.mode == MiniMode::SpellLanguages;
-            let move_sel = |ws: &mut Self, delta: i32, cx: &mut Context<Self>| {
-                ws.minibuffer.update(cx, |mb, mcx| {
-                    if mb.state.is_file_mode() {
-                        mb.state.move_selection_file(delta);
-                    } else {
-                        mb.state.move_selection(delta);
-                    }
-                    mcx.notify();
-                });
-            };
-            match ks.key.as_str() {
-                "escape" => {
-                    self.pending_confirm = None;
-                    self.close_minibuffer(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "enter" => {
-                    self.handle_minibuffer_accept(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "up" => {
-                    move_sel(self, -1, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "down" => {
-                    move_sel(self, 1, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                // Shift+Left/Right in a date prompt moves the date
-                // by a day (repeated presses accumulate; the chip
-                // after the input shows the result).
-                "left"
-                    if is_date_prompt
-                        && ks.modifiers.shift
-                        && !ks.modifiers.control
-                        && !ks.modifiers.alt =>
-                {
-                    self.minibuffer
-                        .update(cx, |mb, mcx| mb.shift_date_input(-1, mcx));
-                    cx.stop_propagation();
-                    return;
-                }
-                "right"
-                    if is_date_prompt
-                        && ks.modifiers.shift
-                        && !ks.modifiers.control
-                        && !ks.modifiers.alt =>
-                {
-                    self.minibuffer
-                        .update(cx, |mb, mcx| mb.shift_date_input(1, mcx));
-                    cx.stop_propagation();
-                    return;
-                }
-                // Shift+motion extends the input region from the
-                // anchor (mark), like the editor's mark mode.
-                "left"
-                    if !is_date_prompt
-                        && ks.modifiers.shift
-                        && !ks.modifiers.control
-                        && !ks.modifiers.alt =>
-                {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.extend_left();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                "right"
-                    if !is_date_prompt
-                        && ks.modifiers.shift
-                        && !ks.modifiers.control
-                        && !ks.modifiers.alt =>
-                {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.extend_right();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                "home" if ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt => {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.extend_home();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                "end" if ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt => {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.extend_end();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                "tab" if is_spell_lang && !ks.modifiers.control && !ks.modifiers.alt => {
-                    // Complete the segment being typed with the
-                    // highlighted language (RET then applies the
-                    // whole line).
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.spell_complete_selected();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                "tab" if is_file && !ks.modifiers.control && !ks.modifiers.alt => {
-                    self.find_file_tab(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "backspace"
-                    if is_file
-                        && ks.modifiers.control
-                        && !ks.modifiers.alt
-                        && !profile.is_system_mac() =>
-                {
-                    // C-Backspace is the C-w alias in find-file (on
-                    // macOS system it stays plain word deletion).
-                    self.find_file_kill_component(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-            // C-x h in the minibuffer: select the whole input.
-            // The C-x prefix was recorded on the previous
-            // keystroke (below); any other key drops it and is
-            // then processed normally.
-            if profile.is_emacs() && self.minibuffer_ctrl_x_pending {
-                self.minibuffer_ctrl_x_pending = false;
-                if ks.key == "h"
-                    && !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.platform
-                {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.select_all();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-            }
-            if let Some(chord) = normalize_for(ks, profile) {
-                // C-Space (set-mark, as in the editor): anchor the
-                // region at the caret; motion then extends it.
-                if profile.is_emacs()
-                    && ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.platform
-                    && (ks.key == "space" || ks.key == " " || ks.key == "@")
-                {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.set_mark();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                if profile.is_emacs() && chord == Chord::ctrl("x") {
-                    self.minibuffer_ctrl_x_pending = true;
-                    cx.stop_propagation();
-                    return;
-                }
-                if profile.is_emacs() && chord == Chord::ctrl("g") {
-                    self.pending_confirm = None;
-                    self.close_minibuffer(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if chord == Chord::ctrl("n") {
-                    move_sel(self, 1, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if chord == Chord::ctrl("p") {
-                    move_sel(self, -1, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                // C-a/C-e/C-b/C-f move the input caret (without
-                // these they fell through to the editor section
-                // below and moved the hidden editor caret).
-                if profile.is_emacs() && chord == Chord::ctrl("a") {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.go_to_start();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                if profile.is_emacs() && chord == Chord::ctrl("e") {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.go_to_end();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                if profile.is_emacs() && chord == Chord::ctrl("b") {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.move_left();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                if profile.is_emacs() && chord == Chord::ctrl("f") {
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        mb.move_right();
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                if is_file && chord == Chord::ctrl("w") {
-                    self.find_file_kill_component(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                // Emacs clipboard keys over the input text (the
-                // editor's M-w/C-w/C-y, via the shared kill ring +
-                // system clipboard). No platform Ctrl/Cmd-C/X/V in
-                // the Emacs profile, mirroring the editor.
-                if profile.is_emacs() && chord == Chord::alt("w") {
-                    // M-w: copy the region, then deactivate it
-                    // (collapse to the caret), like editor copy-region.
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        if let Some(text) = mb.selected_text() {
-                            crate::editor::copy_to_kill_ring(mcx, &text);
-                            mb.collapse_selection();
-                        }
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                if profile.is_emacs() && chord == Chord::ctrl("w") {
-                    // C-w: kill the region (file modes handled above).
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        if let Some(killed) = mb.cut_selection(window) {
-                            crate::editor::copy_to_kill_ring(mcx, &killed);
-                        }
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                if profile.is_emacs() && chord == Chord::ctrl("y") {
-                    // C-y: yank the kill-ring head (synced from the
-                    // system clipboard), replacing the region.
-                    self.minibuffer.update(cx, |mb, mcx| {
-                        if let Some(text) = crate::editor::yank_head(mcx) {
-                            mb.paste_text(window, &text);
-                        }
-                        mcx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                // System profile clipboard/caret keys over the input
-                // text: primary (Cmd macOS / Ctrl elsewhere) + A/C/X/V,
-                // Cmd+Left/Right to the line ends on macOS, and
-                // words via Option (macOS) / Alt. C-n/C-p above keep
-                // working in every profile, alongside Up/Down.
-                if profile.is_system() {
-                    let mac = profile.is_system_mac();
-                    let primary = if mac { chord.cmd } else { chord.ctrl };
-                    let handled = if primary && !chord.alt && !chord.shift {
-                        match chord.key.as_str() {
-                            "a" => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    mb.select_all();
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "c" => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    if let Some(text) = mb.selected_text() {
-                                        crate::editor::copy_to_kill_ring(mcx, &text);
-                                    }
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "x" => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    if let Some(killed) = mb.cut_selection(window) {
-                                        crate::editor::copy_to_kill_ring(mcx, &killed);
-                                    }
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "v" => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    if let Some(text) = crate::editor::yank_head(mcx) {
-                                        mb.paste_text(window, &text);
-                                    }
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "left" if mac => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    mb.go_to_start();
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "right" if mac => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    mb.go_to_end();
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            _ => false,
-                        }
-                    } else if chord.alt && !chord.ctrl && !chord.cmd {
-                        match chord.key.as_str() {
-                            "left" if mac && chord.shift => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    mb.extend_word_left();
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "right" if mac && chord.shift => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    mb.extend_word_right();
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "left" if mac => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    mb.move_word_left();
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "right" if mac => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    mb.move_word_right();
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "backspace" => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    mb.delete_word_backward(window);
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            "delete" => {
-                                self.minibuffer.update(cx, |mb, mcx| {
-                                    mb.delete_word_forward(window);
-                                    mcx.notify();
-                                });
-                                true
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    };
-                    if handled {
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-            }
-            return;
-        }
 
         // Incremental search inside the agenda panel consumes
         // keys while active (C-s / C-r), ahead of the panel map.
@@ -1206,6 +780,7 @@ impl WorkspaceView {
         match mode {
             Mode::AgendaDispatcher => self.mode_agenda_dispatcher(ks, window, cx),
             Mode::ContextMenu => self.mode_context_menu(ks, window, cx),
+            Mode::Minibuffer => self.mode_minibuffer(ks, window, cx),
             // The remaining modes are still the flat chain below the
             // loop; they move into mode handlers one commit at a time.
             _ => ModeOutcome::Pass,
@@ -1243,6 +818,445 @@ impl WorkspaceView {
         } else {
             ModeOutcome::Pass
         }
+    }
+
+    /// The minibuffer prompt is open and owns every keystroke while
+    /// open: confirm prompts answer on a single keypress (y/n/r/s/d/c;
+    /// C-h in the Emacs profile or ? in the system profile toggles the
+    /// explanation panel), and the input text takes the Emacs and
+    /// system editing chords. Keys the prompt does not handle stop
+    /// dispatch here without consuming them, so they reach the view
+    /// hierarchy rather than the editor behind the prompt.
+    fn mode_minibuffer(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ModeOutcome {
+        if !self.minibuffer.read(cx).is_open() {
+            return ModeOutcome::Pass;
+        }
+        let profile = self.keymap.profile();
+        // Confirm prompts answer on a single keypress (y/n/r/s/d/c);
+        // C-h (Emacs) or ? (system) toggles the explanation panel.
+        if self.minibuffer.read(cx).state.mode == MiniMode::Confirm {
+            if profile.is_emacs()
+                && ks.modifiers.control
+                && !ks.modifiers.alt
+                && (ks.key == "h" || ks.key == "backspace")
+            {
+                self.confirm_help = !self.confirm_help;
+                cx.stop_propagation();
+                cx.notify();
+                return ModeOutcome::Consumed;
+            }
+            if profile.is_system()
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && (ks.key == "?" || ks.key_char.as_deref() == Some("?"))
+            {
+                self.confirm_help = !self.confirm_help;
+                cx.stop_propagation();
+                cx.notify();
+                return ModeOutcome::Consumed;
+            }
+            if !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && ks.key.len() == 1
+            {
+                let a = ks.key.to_lowercase();
+                if ["y", "n", "r", "s", "d", "c"].contains(&a.as_str()) {
+                    self.dispatch_confirm_answer(&a, window, cx);
+                    cx.stop_propagation();
+                    return ModeOutcome::Consumed;
+                }
+            }
+        }
+        let is_file = self.minibuffer.read(cx).state.is_file_mode();
+        let is_date_prompt = self.minibuffer.read(cx).state.date_today.is_some();
+        let is_spell_lang = self.minibuffer.read(cx).state.mode == MiniMode::SpellLanguages;
+        let move_sel = |ws: &mut Self, delta: i32, cx: &mut Context<Self>| {
+            ws.minibuffer.update(cx, |mb, mcx| {
+                if mb.state.is_file_mode() {
+                    mb.state.move_selection_file(delta);
+                } else {
+                    mb.state.move_selection(delta);
+                }
+                mcx.notify();
+            });
+        };
+        match ks.key.as_str() {
+            "escape" => {
+                self.pending_confirm = None;
+                self.close_minibuffer(window, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "enter" => {
+                self.handle_minibuffer_accept(window, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "up" => {
+                move_sel(self, -1, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "down" => {
+                move_sel(self, 1, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            // Shift+Left/Right in a date prompt moves the date
+            // by a day (repeated presses accumulate; the chip
+            // after the input shows the result).
+            "left"
+                if is_date_prompt
+                    && ks.modifiers.shift
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt =>
+            {
+                self.minibuffer
+                    .update(cx, |mb, mcx| mb.shift_date_input(-1, mcx));
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "right"
+                if is_date_prompt
+                    && ks.modifiers.shift
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt =>
+            {
+                self.minibuffer
+                    .update(cx, |mb, mcx| mb.shift_date_input(1, mcx));
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            // Shift+motion extends the input region from the
+            // anchor (mark), like the editor's mark mode.
+            "left"
+                if !is_date_prompt
+                    && ks.modifiers.shift
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt =>
+            {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.extend_left();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "right"
+                if !is_date_prompt
+                    && ks.modifiers.shift
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt =>
+            {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.extend_right();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "home" if ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt => {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.extend_home();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "end" if ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.alt => {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.extend_end();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "tab" if is_spell_lang && !ks.modifiers.control && !ks.modifiers.alt => {
+                // Complete the segment being typed with the
+                // highlighted language (RET then applies the
+                // whole line).
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.spell_complete_selected();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "tab" if is_file && !ks.modifiers.control && !ks.modifiers.alt => {
+                self.find_file_tab(cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            "backspace"
+                if is_file
+                    && ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !profile.is_system_mac() =>
+            {
+                // C-Backspace is the C-w alias in find-file (on
+                // macOS system it stays plain word deletion).
+                self.find_file_kill_component(cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            _ => {}
+        }
+        // C-x h in the minibuffer: select the whole input.
+        // The C-x prefix was recorded on the previous
+        // keystroke (below); any other key drops it and is
+        // then processed normally.
+        if profile.is_emacs() && self.minibuffer_ctrl_x_pending {
+            self.minibuffer_ctrl_x_pending = false;
+            if ks.key == "h" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+            {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.select_all();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+        }
+        if let Some(chord) = normalize_for(ks, profile) {
+            // C-Space (set-mark, as in the editor): anchor the
+            // region at the caret; motion then extends it.
+            if profile.is_emacs()
+                && ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && (ks.key == "space" || ks.key == " " || ks.key == "@")
+            {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.set_mark();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if profile.is_emacs() && chord == Chord::ctrl("x") {
+                self.minibuffer_ctrl_x_pending = true;
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if profile.is_emacs() && chord == Chord::ctrl("g") {
+                self.pending_confirm = None;
+                self.close_minibuffer(window, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if chord == Chord::ctrl("n") {
+                move_sel(self, 1, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if chord == Chord::ctrl("p") {
+                move_sel(self, -1, cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            // C-a/C-e/C-b/C-f move the input caret (without
+            // these they fell through to the editor section
+            // below and moved the hidden editor caret).
+            if profile.is_emacs() && chord == Chord::ctrl("a") {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.go_to_start();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if profile.is_emacs() && chord == Chord::ctrl("e") {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.go_to_end();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if profile.is_emacs() && chord == Chord::ctrl("b") {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.move_left();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if profile.is_emacs() && chord == Chord::ctrl("f") {
+                self.minibuffer.update(cx, |mb, mcx| {
+                    mb.move_right();
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if is_file && chord == Chord::ctrl("w") {
+                self.find_file_kill_component(cx);
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            // Emacs clipboard keys over the input text (the
+            // editor's M-w/C-w/C-y, via the shared kill ring +
+            // system clipboard). No platform Ctrl/Cmd-C/X/V in
+            // the Emacs profile, mirroring the editor.
+            if profile.is_emacs() && chord == Chord::alt("w") {
+                // M-w: copy the region, then deactivate it
+                // (collapse to the caret), like editor copy-region.
+                self.minibuffer.update(cx, |mb, mcx| {
+                    if let Some(text) = mb.selected_text() {
+                        crate::editor::copy_to_kill_ring(mcx, &text);
+                        mb.collapse_selection();
+                    }
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if profile.is_emacs() && chord == Chord::ctrl("w") {
+                // C-w: kill the region (file modes handled above).
+                self.minibuffer.update(cx, |mb, mcx| {
+                    if let Some(killed) = mb.cut_selection(window) {
+                        crate::editor::copy_to_kill_ring(mcx, &killed);
+                    }
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            if profile.is_emacs() && chord == Chord::ctrl("y") {
+                // C-y: yank the kill-ring head (synced from the
+                // system clipboard), replacing the region.
+                self.minibuffer.update(cx, |mb, mcx| {
+                    if let Some(text) = crate::editor::yank_head(mcx) {
+                        mb.paste_text(window, &text);
+                    }
+                    mcx.notify();
+                });
+                cx.stop_propagation();
+                return ModeOutcome::Consumed;
+            }
+            // System profile clipboard/caret keys over the input
+            // text: primary (Cmd macOS / Ctrl elsewhere) + A/C/X/V,
+            // Cmd+Left/Right to the line ends on macOS, and
+            // words via Option (macOS) / Alt. C-n/C-p above keep
+            // working in every profile, alongside Up/Down.
+            if profile.is_system() {
+                let mac = profile.is_system_mac();
+                let primary = if mac { chord.cmd } else { chord.ctrl };
+                let handled = if primary && !chord.alt && !chord.shift {
+                    match chord.key.as_str() {
+                        "a" => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                mb.select_all();
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "c" => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                if let Some(text) = mb.selected_text() {
+                                    crate::editor::copy_to_kill_ring(mcx, &text);
+                                }
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "x" => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                if let Some(killed) = mb.cut_selection(window) {
+                                    crate::editor::copy_to_kill_ring(mcx, &killed);
+                                }
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "v" => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                if let Some(text) = crate::editor::yank_head(mcx) {
+                                    mb.paste_text(window, &text);
+                                }
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "left" if mac => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                mb.go_to_start();
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "right" if mac => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                mb.go_to_end();
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        _ => false,
+                    }
+                } else if chord.alt && !chord.ctrl && !chord.cmd {
+                    match chord.key.as_str() {
+                        "left" if mac && chord.shift => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                mb.extend_word_left();
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "right" if mac && chord.shift => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                mb.extend_word_right();
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "left" if mac => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                mb.move_word_left();
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "right" if mac => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                mb.move_word_right();
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "backspace" => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                mb.delete_word_backward(window);
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        "delete" => {
+                            self.minibuffer.update(cx, |mb, mcx| {
+                                mb.delete_word_forward(window);
+                                mcx.notify();
+                            });
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    return ModeOutcome::Consumed;
+                }
+            }
+        }
+        ModeOutcome::Owned
     }
 
     // -- drag handling ------------------------------------------------------------
