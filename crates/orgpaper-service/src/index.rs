@@ -352,12 +352,12 @@ impl Index {
             Ok(c) => c,
             Err(_) => return std::collections::HashMap::new(),
         };
-        let Ok(mut stmt) = conn.prepare("SELECT path, doc_title FROM files WHERE doc_title IS NOT NULL") else {
+        let Ok(mut stmt) =
+            conn.prepare("SELECT path, doc_title FROM files WHERE doc_title IS NOT NULL")
+        else {
             return std::collections::HashMap::new();
         };
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        });
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
         match rows {
             Ok(rows) => rows
                 .filter_map(|r| r.ok())
@@ -435,12 +435,12 @@ impl Index {
             let file_path = e.file.display().to_string().to_lowercase();
             let in_heading = |t: &str| {
                 title.contains(t)
-                    || e.tags_all
-                        .iter()
-                        .any(|tag| tag.to_lowercase().contains(t))
+                    || e.tags_all.iter().any(|tag| tag.to_lowercase().contains(t))
                     || file_path.contains(t)
             };
-            let matched = terms.iter().all(|t| in_heading(t) || doc_title.contains(t.as_str()));
+            let matched = terms
+                .iter()
+                .all(|t| in_heading(t) || doc_title.contains(t.as_str()));
             if matched {
                 let tier = if terms.iter().all(|t| in_heading(t)) {
                     0

@@ -483,7 +483,9 @@ impl EditorView {
                 .map(|i| last_start + i)
                 .unwrap_or(text.len());
             let cells = self.table_all_cells(tstart);
-            let in_cell = cells.iter().any(|(_, _, (rs, re))| caret >= *rs && caret <= *re);
+            let in_cell = cells
+                .iter()
+                .any(|(_, _, (rs, re))| caret >= *rs && caret <= *re);
             // Caret exactly at table_end is the first byte of the line after
             // the table (trailing blank lines are part of the table's span);
             // treat it as outside so vertical motion from there proceeds
@@ -503,25 +505,21 @@ impl EditorView {
                         .find('\n')
                         .map(|i| caret + i)
                         .unwrap_or(text.len());
-                    let line_is_blank =
-                        text[line_start..line_end].trim().is_empty();
+                    let line_is_blank = text[line_start..line_end].trim().is_empty();
                     let caret_on_table_row = table.rows().any(|r| {
                         let rstart = u32::from(r.range().start()) as usize;
                         let rend = u32::from(r.range().end()) as usize;
                         caret >= rstart && caret < rend
                     });
-                    let should_enter_table =
-                        caret_on_table_row || !line_is_blank;
+                    let should_enter_table = caret_on_table_row || !line_is_blank;
                     if should_enter_table {
                         let rows = self.table_data_rows(tstart);
                         if let Some(&(addr_row, cell_count)) = rows.last() {
                             if cell_count > 0 {
                                 let col = 0;
-                                if let Some((rs, _re)) =
-                                    self.table_cell_raw(tstart, addr_row, col)
+                                if let Some((rs, _re)) = self.table_cell_raw(tstart, addr_row, col)
                                 {
-                                    let off =
-                                        crate::buffer::clamp_boundary(&text, rs);
+                                    let off = crate::buffer::clamp_boundary(&text, rs);
                                     self.table_nav = None;
                                     self.goal_x = None;
                                     self.buffer.collapse(off);
@@ -553,8 +551,7 @@ impl EditorView {
                         .find('\n')
                         .map(|i| caret + i + 1)
                         .unwrap_or(text.len());
-                    let off =
-                        crate::buffer::clamp_boundary(&text, line_end);
+                    let off = crate::buffer::clamp_boundary(&text, line_end);
                     self.table_nav = None;
                     self.goal_x = None;
                     self.buffer.collapse(off);
@@ -581,11 +578,8 @@ impl EditorView {
                 continue;
             }
             let rows = self.table_data_rows(tstart);
-            let Some(&(addr_row, cell_count)) = (if dir < 0 {
-                rows.last()
-            } else {
-                rows.first()
-            }) else {
+            let Some(&(addr_row, cell_count)) = (if dir < 0 { rows.last() } else { rows.first() })
+            else {
                 continue;
             };
             if cell_count == 0 {

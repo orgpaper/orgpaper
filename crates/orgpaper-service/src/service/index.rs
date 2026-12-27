@@ -181,7 +181,6 @@ impl OrgService {
         }
         events
     }
-
 }
 
 /// The entry's own-section-plus-subtree text between the heading
