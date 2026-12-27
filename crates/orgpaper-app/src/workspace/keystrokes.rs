@@ -84,53 +84,6 @@ impl WorkspaceView {
             }
         }
 
-        // Emacs repeat-mode with repeat MAPS (not just the last key):
-        // after any resize command, ^ } { - v all resize; after
-        // other-window, o/O cycle. Any other key exits repeat-mode
-        // and is processed normally. System-profile commands repeat
-        // by simply pressing their chord again, so stale repeat
-        // state (set by exec_command) is dropped here.
-        if !profile.is_emacs() && self.repeat_mode {
-            self.repeat_mode = false;
-            self.repeat_cmd = None;
-            self.repeat_kind = None;
-        }
-        if profile.is_emacs() && self.repeat_mode && self.keymap.pending_len() == 0 {
-            let raw = crate::keymap::raw_chord(ks);
-            let repeated = if !raw.ctrl && !raw.alt {
-                match self.repeat_kind {
-                    Some(RepeatKind::Resize) => match raw.key.as_str() {
-                        "^" => Some(Cmd::EnlargeWindow),
-                        "-" => Some(Cmd::ShrinkWindow),
-                        "v" => Some(Cmd::ShrinkWindow),
-                        "}" => Some(Cmd::EnlargeWindowHorizontally),
-                        "{" => Some(Cmd::ShrinkWindowHorizontally),
-                        _ => None,
-                    },
-                    Some(RepeatKind::OtherWindow) => {
-                        if raw.key == "o" && raw.shift {
-                            Some(Cmd::PrevWindow)
-                        } else if raw.key == "o" {
-                            Some(Cmd::OtherWindow)
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                }
-            } else {
-                None
-            };
-            if let Some(cmd) = repeated {
-                self.exec_command(cmd, window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            self.repeat_mode = false;
-            self.repeat_cmd = None;
-            self.repeat_kind = None;
-        }
-
         // which-key paging: while a prefix is pending and the popup
         // is up, C-h n / C-h p turn its pages (the prefix stays live).
         if self.keymap.pending_len() > 0 {
@@ -715,6 +668,7 @@ impl WorkspaceView {
             Mode::AgendaSearch => self.mode_agenda_search(ks, window, cx),
             Mode::Search => self.mode_search(ks, window, cx),
             Mode::AgendaPanel => self.mode_agenda_panel(ks, window, cx),
+            Mode::Repeat => self.mode_repeat(ks, window, cx),
             // The remaining modes are still the flat chain below the
             // loop; they move into mode handlers one commit at a time.
             _ => ModeOutcome::Pass,
@@ -1298,6 +1252,69 @@ impl WorkspaceView {
                 ))
     }
 
+    /// Emacs repeat-mode with repeat MAPS (not just the last key):
+    /// after any resize command, ^ } { - v all resize; after
+    /// other-window, o/O cycle. Any other key exits repeat-mode and is
+    /// processed normally. System-profile commands repeat by simply
+    /// pressing their chord again, so stale repeat state (set by
+    /// exec_command) is dropped here.
+    fn mode_repeat(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ModeOutcome {
+        if !self.keymap.profile().is_emacs() {
+            self.clear_repeat();
+            return ModeOutcome::Pass;
+        }
+        if !self.repeat_mode || self.keymap.pending_len() > 0 {
+            return ModeOutcome::Pass;
+        }
+        let raw = crate::keymap::raw_chord(ks);
+        if let Some(cmd) = Self::repeat_command(raw, self.repeat_kind) {
+            self.exec_command(cmd, window, cx);
+            return ModeOutcome::Consumed;
+        }
+        // Any other key exits repeat-mode and is processed normally.
+        self.clear_repeat();
+        ModeOutcome::Pass
+    }
+
+    fn clear_repeat(&mut self) {
+        self.repeat_mode = false;
+        self.repeat_cmd = None;
+        self.repeat_kind = None;
+    }
+
+    /// The repeat map for `kind`: the bare keys that repeat the last
+    /// command (resize: ^ } { - v; other-window: o O). Chords carrying
+    /// Ctrl or Alt never repeat.
+    fn repeat_command(raw: Chord, kind: Option<RepeatKind>) -> Option<Cmd> {
+        if raw.ctrl || raw.alt {
+            return None;
+        }
+        match kind {
+            Some(RepeatKind::Resize) => match raw.key.as_str() {
+                "^" => Some(Cmd::EnlargeWindow),
+                "-" | "v" => Some(Cmd::ShrinkWindow),
+                "}" => Some(Cmd::EnlargeWindowHorizontally),
+                "{" => Some(Cmd::ShrinkWindowHorizontally),
+                _ => None,
+            },
+            Some(RepeatKind::OtherWindow) => {
+                if raw.key == "o" && raw.shift {
+                    Some(Cmd::PrevWindow)
+                } else if raw.key == "o" {
+                    Some(Cmd::OtherWindow)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
     // -- drag handling ------------------------------------------------------------
 
     /// Central Shift tracking: titlebar Undo/Redo swap plus dynamic
@@ -1407,6 +1424,63 @@ mod mode_tests {
         assert!(WorkspaceView::agenda_panel_falls_through(&modded(
             "q", platform
         )));
+    }
+
+    #[test]
+    fn repeat_maps_cover_their_bare_keys() {
+        // resize-window-repeat-map: ^ } { - v.
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::new("^"), Some(RepeatKind::Resize)),
+            Some(Cmd::EnlargeWindow)
+        );
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::new("-"), Some(RepeatKind::Resize)),
+            Some(Cmd::ShrinkWindow)
+        );
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::new("v"), Some(RepeatKind::Resize)),
+            Some(Cmd::ShrinkWindow)
+        );
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::new("}"), Some(RepeatKind::Resize)),
+            Some(Cmd::EnlargeWindowHorizontally)
+        );
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::new("{"), Some(RepeatKind::Resize)),
+            Some(Cmd::ShrinkWindowHorizontally)
+        );
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::new("x"), Some(RepeatKind::Resize)),
+            None
+        );
+        // other-window-repeat-map: o O.
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::new("o"), Some(RepeatKind::OtherWindow)),
+            Some(Cmd::OtherWindow)
+        );
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::shift("o"), Some(RepeatKind::OtherWindow)),
+            Some(Cmd::PrevWindow)
+        );
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::new("x"), Some(RepeatKind::OtherWindow)),
+            None
+        );
+        // No repeat map: nothing repeats.
+        assert_eq!(WorkspaceView::repeat_command(Chord::new("^"), None), None);
+    }
+
+    #[test]
+    fn repeat_maps_ignore_modified_chords() {
+        // A modified chord is a new command, not a repeat.
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::ctrl("v"), Some(RepeatKind::Resize)),
+            None
+        );
+        assert_eq!(
+            WorkspaceView::repeat_command(Chord::alt("o"), Some(RepeatKind::OtherWindow)),
+            None
+        );
     }
 
     #[test]
