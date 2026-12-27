@@ -84,62 +84,6 @@ impl WorkspaceView {
             }
         }
 
-        // Agenda-focused keys (read-only panel, Emacs
-        // `org-agenda-mode-map`): letter commands, digit argument,
-        // C-u, pending prefixes (`v`, `B`). View selection lives in
-        // the dispatcher, not the panel, so `a`/`t`/`n` are commands.
-        // A pending global prefix (C-c …, C-x …) takes precedence:
-        // the next chord belongs to the trie below (C-c a is the
-        // dispatcher, not archive), so the panel only sees plain
-        // keys when explicitly pressed with no prefix pending.
-        if self.agenda.focused && self.agenda.open && self.keymap.pending_len() == 0 {
-            if let Some(cmd) = self.agenda_key_command(ks) {
-                // Agenda commands run ahead of the global key trie;
-                // drop any global prefix (e.g. the `C-c` of
-                // `C-c C-w`) so which-key does not linger.
-                self.keymap.reset();
-                self.clear_which_state();
-                // A second key completes (and clears) any panel
-                // pending prefix; the command that sets a fresh
-                // pending (`v`, `B`) runs with `pending == None`.
-                self.agenda.pending = None;
-                self.exec_agenda_command(cmd, window, cx);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
-            let falls_through = ks.modifiers.platform
-                || (ks.modifiers.alt && ks.key != "m")
-                || (ks.modifiers.control
-                    && matches!(
-                        ks.key.as_str(),
-                        "c" | "x"
-                            | "s"
-                            | "w"
-                            | "f"
-                            | "g"
-                            | "h"
-                            | "e"
-                            | "d"
-                            | "l"
-                            | "a"
-                            | "_"
-                            | "/"
-                            | "?"
-                            | "t"
-                    ));
-            if !falls_through && plain && ks.key.len() == 1 {
-                // Read-only buffer: swallow plain typing.
-                cx.stop_propagation();
-                return;
-            }
-            if !falls_through && ks.key.len() == 1 {
-                cx.stop_propagation();
-                return;
-            }
-        }
-
         // Emacs repeat-mode with repeat MAPS (not just the last key):
         // after any resize command, ^ } { - v all resize; after
         // other-window, o/O cycle. Any other key exits repeat-mode
@@ -770,6 +714,7 @@ impl WorkspaceView {
             Mode::Minibuffer => self.mode_minibuffer(ks, window, cx),
             Mode::AgendaSearch => self.mode_agenda_search(ks, window, cx),
             Mode::Search => self.mode_search(ks, window, cx),
+            Mode::AgendaPanel => self.mode_agenda_panel(ks, window, cx),
             // The remaining modes are still the flat chain below the
             // loop; they move into mode handlers one commit at a time.
             _ => ModeOutcome::Pass,
@@ -1278,6 +1223,81 @@ impl WorkspaceView {
         }
     }
 
+    /// The focused agenda panel is a read-only buffer with the Emacs
+    /// `org-agenda-mode-map`: letter commands, digit argument, C-u and
+    /// pending prefixes (`v`, `B`). View selection lives in the
+    /// dispatcher, not the panel, so `a`/`t`/`n` are commands. A
+    /// pending global prefix (C-c …, C-x …) takes precedence: the next
+    /// chord belongs to the key trie (C-c a is the dispatcher, not
+    /// archive), so the panel only sees keys when no prefix is
+    /// pending.
+    fn mode_agenda_panel(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ModeOutcome {
+        if !(self.agenda.focused && self.agenda.open && self.keymap.pending_len() == 0) {
+            return ModeOutcome::Pass;
+        }
+        if let Some(cmd) = self.agenda_key_command(ks) {
+            // Agenda commands run ahead of the global key trie;
+            // drop any global prefix (e.g. the `C-c` of
+            // `C-c C-w`) so which-key does not linger.
+            self.keymap.reset();
+            self.clear_which_state();
+            // A second key completes (and clears) any panel
+            // pending prefix; the command that sets a fresh
+            // pending (`v`, `B`) runs with `pending == None`.
+            self.agenda.pending = None;
+            self.exec_agenda_command(cmd, window, cx);
+            cx.notify();
+            return ModeOutcome::Consumed;
+        }
+        // Read-only buffer: swallow the single-character keys the
+        // panel map does not command, so typing never reaches the
+        // editor behind it; the chords the panel does not own fall
+        // through to the global layers.
+        if Self::agenda_panel_swallows(ks) {
+            return ModeOutcome::Consumed;
+        }
+        ModeOutcome::Pass
+    }
+
+    /// Whether the focused agenda panel swallows the keystroke: a
+    /// single-character key the panel map does not command (a read-only
+    /// buffer — typing must not reach the editor behind it).
+    fn agenda_panel_swallows(ks: &gpui::Keystroke) -> bool {
+        !Self::agenda_panel_falls_through(ks) && ks.key.len() == 1
+    }
+
+    /// Whether the agenda panel lets the keystroke fall through to the
+    /// global layers: platform keys, Alt chords (except M-m), and the
+    /// Emacs chords the panel does not own (the C-c/C-x prefixes,
+    /// C-s search, …).
+    fn agenda_panel_falls_through(ks: &gpui::Keystroke) -> bool {
+        ks.modifiers.platform
+            || (ks.modifiers.alt && ks.key != "m")
+            || (ks.modifiers.control
+                && matches!(
+                    ks.key.as_str(),
+                    "c" | "x"
+                        | "s"
+                        | "w"
+                        | "f"
+                        | "g"
+                        | "h"
+                        | "e"
+                        | "d"
+                        | "l"
+                        | "a"
+                        | "_"
+                        | "/"
+                        | "?"
+                        | "t"
+                ))
+    }
+
     // -- drag handling ------------------------------------------------------------
 
     /// Central Shift tracking: titlebar Undo/Redo swap plus dynamic
@@ -1309,5 +1329,101 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.set_shift_held(ev.modifiers.shift, cx);
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use gpui::{Keystroke, Modifiers};
+
+    fn ks(key: &str) -> Keystroke {
+        Keystroke {
+            key: key.to_string(),
+            key_char: None,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn modded(key: &str, m: Modifiers) -> Keystroke {
+        Keystroke {
+            key: key.to_string(),
+            key_char: None,
+            modifiers: m,
+        }
+    }
+
+    // The agenda panel is a read-only buffer: single-character keys it
+    // does not command are swallowed, while the Emacs chords it does not
+    // own fall through to the global layers. These pure rules pin that
+    // split, which the mode-stack refactor must not change.
+
+    #[test]
+    fn panel_swallows_plain_typing() {
+        assert!(WorkspaceView::agenda_panel_swallows(&ks("a")));
+        assert!(WorkspaceView::agenda_panel_swallows(&ks("z")));
+        assert!(WorkspaceView::agenda_panel_swallows(&ks("1")));
+    }
+
+    #[test]
+    fn panel_lets_named_and_multichar_keys_through() {
+        // Named keys are multi-character: never swallowed.
+        assert!(!WorkspaceView::agenda_panel_swallows(&ks("escape")));
+        assert!(!WorkspaceView::agenda_panel_swallows(&ks("enter")));
+        assert!(!WorkspaceView::agenda_panel_swallows(&ks("up")));
+    }
+
+    #[test]
+    fn panel_falls_through_on_unowned_chords() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let platform = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        // The C-c/C-x prefixes and the chords the panel does not own.
+        assert!(WorkspaceView::agenda_panel_falls_through(&modded(
+            "c", ctrl
+        )));
+        assert!(WorkspaceView::agenda_panel_falls_through(&modded(
+            "x", ctrl
+        )));
+        assert!(WorkspaceView::agenda_panel_falls_through(&modded(
+            "s", ctrl
+        )));
+        // Alt chords other than M-m fall through.
+        assert!(WorkspaceView::agenda_panel_falls_through(&modded("x", alt)));
+        // M-m is the panel's own meta key: it does not fall through.
+        assert!(!WorkspaceView::agenda_panel_falls_through(&modded(
+            "m", alt
+        )));
+        // Platform (Cmd/Super) keys always fall through.
+        assert!(WorkspaceView::agenda_panel_falls_through(&modded(
+            "q", platform
+        )));
+    }
+
+    #[test]
+    fn panel_swallows_only_unowned_single_chars() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        // A C-c chord falls through, so it is never swallowed even
+        // though its key is a single character.
+        assert!(!WorkspaceView::agenda_panel_swallows(&modded("c", ctrl)));
+        // M-m does not fall through and is a single character: the
+        // panel keeps it.
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(WorkspaceView::agenda_panel_swallows(&modded("m", alt)));
     }
 }
