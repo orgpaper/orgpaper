@@ -83,11 +83,6 @@ impl WorkspaceView {
                 ModeOutcome::Pass => {}
             }
         }
-        // In-window fallback context menus capture the arrow keys
-        // (the native popup window handles its own keys).
-        if self.handle_context_menu_key(ks, window, cx) {
-            return;
-        }
         // Minibuffer keys first.
         if self.minibuffer.read(cx).is_open() {
             // Confirm prompts answer on a single keypress (y/n/r/s/d/c);
@@ -1210,6 +1205,7 @@ impl WorkspaceView {
     ) -> ModeOutcome {
         match mode {
             Mode::AgendaDispatcher => self.mode_agenda_dispatcher(ks, window, cx),
+            Mode::ContextMenu => self.mode_context_menu(ks, window, cx),
             // The remaining modes are still the flat chain below the
             // loop; they move into mode handlers one commit at a time.
             _ => ModeOutcome::Pass,
@@ -1228,6 +1224,21 @@ impl WorkspaceView {
             return ModeOutcome::Pass;
         }
         if self.handle_agenda_dispatcher_key(ks, window, cx) {
+            ModeOutcome::Consumed
+        } else {
+            ModeOutcome::Pass
+        }
+    }
+
+    /// In-window fallback context menus capture the arrow keys (the
+    /// native popup window handles its own keys).
+    fn mode_context_menu(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ModeOutcome {
+        if self.handle_context_menu_key(ks, window, cx) {
             ModeOutcome::Consumed
         } else {
             ModeOutcome::Pass
