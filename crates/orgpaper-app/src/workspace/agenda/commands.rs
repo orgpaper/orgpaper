@@ -123,7 +123,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             AgendaCommand::Redo => {
-                self.refresh_stats();
+                self.refresh_stats(cx);
                 cx.notify();
             }
             AgendaCommand::Todo => {
@@ -133,10 +133,14 @@ impl WorkspaceView {
             }
             AgendaCommand::ClockIn => {
                 if let Some(h) = hit {
+                    let entry_ref = h.entry_ref.clone();
                     let now = self.service.now();
-                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                    let ok = self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
                         svc.op_clock_in(path, s, now)
                     });
+                    if ok {
+                        self.last_clocked = Some(entry_ref);
+                    }
                 }
             }
             AgendaCommand::ClockOut => {
@@ -454,7 +458,7 @@ impl WorkspaceView {
                         }
                     }
                 }
-                self.refresh_stats();
+                self.refresh_stats(cx);
                 cx.notify();
             }
             AgendaCommand::Quit => {
@@ -1273,7 +1277,7 @@ impl WorkspaceView {
                         None,
                         now,
                     ) {
-                        self.set_status(e, cx);
+                        self.set_status_error(e, cx);
                         break;
                     }
                     moved += 1;
@@ -1290,6 +1294,8 @@ impl WorkspaceView {
                 }
                 let dest_abs = canon_or(dest.clone());
                 self.reload_buffers_of(&dest_abs, cx);
+                // The destination file may have just been created.
+                self.refresh_files();
                 self.agenda.marks.clear();
                 self.refresh_agenda_hits();
                 cx.notify();

@@ -42,7 +42,12 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =org-todo=                 | =C-c C-t=       | =Shift+Left/Right= on a heading (see below) | =Shift+Left/Right= on a heading |
 | =org-schedule=             | =C-c C-s=       | - (Inspector, palette) | - (Inspector, palette) |
 | =org-deadline=             | =C-c C-d=       | - (Inspector, palette) | - (Inspector, palette) |
-| =org-clock-in-out=         | =C-c C-x C-i=   | -                  | -                     |
+| =org-clock-in=             | =C-c C-x C-i=   | -                  | -                     |
+| =org-clock-out=            | =C-c C-x C-o=   | -                  | -                     |
+| =org-clock-in-last=        | =C-c C-x C-x=   | -                  | -                     |
+| =org-clock-cancel=         | =C-c C-x C-q=   | -                  | -                     |
+| =org-clock-goto=           | =C-c C-x C-j=   | -                  | -                     |
+| =org-clock-in-out=         | -               | -                  | -                     |
 | =org-refile=               | =C-c C-w=       | -                  | -                     |
 | =org-archive-subtree=      | -               | -                  | -                     |
 | =org-capture=              | - (button, palette) | - (button, palette) | - (button, palette) |
@@ -66,6 +71,7 @@ Commands without a key in either profile, run from the palette (or from the plac
 |--------------------------------+-------------------------------------+------------------------------------------------------------------|
 | =org-capture=                  | modeline Capture button             | capture pipeline; no default key by design                        |
 | =org-archive-subtree=          | editor context menu                 | archive the subtree at point                                      |
+| =org-clock-in-out=             | inspector clock button              | toggle clocking in/out on the entry at point; no keybinding, as in Emacs |
 | =org-agenda-list=              | modeline Agenda button (right-click)| open the agenda panel with the week view                          |
 | =search-entries=               | titlebar Search button                                   | standalone entry search; =b:= prefix searches bodies (FTS)        |
 | =rename-file=                  | Files sidebar context menu          | rename the current file or a sidebar entry                        |

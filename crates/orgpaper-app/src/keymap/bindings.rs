@@ -13,9 +13,25 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         (vec![C::ctrl("c"), C::ctrl("t")], Cmd::CycleTodo),
         (vec![C::ctrl("c"), C::ctrl("s")], Cmd::InspectorScheduled),
         (vec![C::ctrl("c"), C::ctrl("d")], Cmd::InspectorDeadline),
+        // Emacs clocking keys (Org Manual 8.4.1). org-clock-in-out
+        // (the toggle) keeps its palette entry and inspector button
+        // but has no keybinding; Emacs has none for a toggle.
+        (vec![C::ctrl("c"), C::ctrl("x"), C::ctrl("i")], Cmd::ClockIn),
         (
-            vec![C::ctrl("c"), C::ctrl("x"), C::ctrl("i")],
-            Cmd::ClockToggle,
+            vec![C::ctrl("c"), C::ctrl("x"), C::ctrl("o")],
+            Cmd::ClockOut,
+        ),
+        (
+            vec![C::ctrl("c"), C::ctrl("x"), C::ctrl("x")],
+            Cmd::ClockInLast,
+        ),
+        (
+            vec![C::ctrl("c"), C::ctrl("x"), C::ctrl("q")],
+            Cmd::ClockCancel,
+        ),
+        (
+            vec![C::ctrl("c"), C::ctrl("x"), C::ctrl("j")],
+            Cmd::ClockGoto,
         ),
         // No global C-c C-c: that chord is the contextual
         // org-ctrl-c-ctrl-c, intercepted in the workspace before

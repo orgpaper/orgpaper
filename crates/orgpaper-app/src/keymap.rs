@@ -191,6 +191,11 @@ pub enum Cmd {
     CommandPalette,
     CycleTodo,
     ClockToggle,
+    ClockIn,
+    ClockOut,
+    ClockInLast,
+    ClockCancel,
+    ClockGoto,
     InspectorScheduled,
     InspectorDeadline,
     /// `M-x org-agenda`: open the agenda dispatcher picker (choose a
@@ -488,12 +493,37 @@ mod tests {
             km.feed(Chord::ctrl("t")),
             KeyOutcome::Command(Cmd::CycleTodo)
         );
-        // Clock: C-c C-x C-i
+        // Clock in: C-c C-x C-i (Emacs org-clock-in).
+        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
+        assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
+        assert_eq!(km.feed(Chord::ctrl("i")), KeyOutcome::Command(Cmd::ClockIn));
+        // Clock out: C-c C-x C-o (Emacs org-clock-out).
         assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
         assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
         assert_eq!(
-            km.feed(Chord::ctrl("i")),
-            KeyOutcome::Command(Cmd::ClockToggle)
+            km.feed(Chord::ctrl("o")),
+            KeyOutcome::Command(Cmd::ClockOut)
+        );
+        // Clock in to last task: C-c C-x C-x.
+        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
+        assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
+        assert_eq!(
+            km.feed(Chord::ctrl("x")),
+            KeyOutcome::Command(Cmd::ClockInLast)
+        );
+        // Clock cancel: C-c C-x C-q.
+        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
+        assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
+        assert_eq!(
+            km.feed(Chord::ctrl("q")),
+            KeyOutcome::Command(Cmd::ClockCancel)
+        );
+        // Clock goto: C-c C-x C-j.
+        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
+        assert_eq!(km.feed(Chord::ctrl("x")), KeyOutcome::Pending);
+        assert_eq!(
+            km.feed(Chord::ctrl("j")),
+            KeyOutcome::Command(Cmd::ClockGoto)
         );
         // Unknown chord unhandled.
         assert_eq!(km.feed(Chord::ctrl("z")), KeyOutcome::Unhandled);
