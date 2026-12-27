@@ -1,10 +1,31 @@
 use super::*;
 
+// Count graphemes from `line_start` to `pos` in `text`.
+fn graphemes_between(text: &str, line_start: usize, pos: usize) -> usize {
+    text.get(line_start..pos.min(text.len()))
+        .unwrap_or("")
+        .graphemes(true)
+        .count()
+}
+
+/// Advance `n` graphemes from `line_start` in `text`, returning the byte
+/// offset after those graphemes (start of the (n+1)th grapheme, or end of
+/// line when `n` equals or exceeds the grapheme count).
+fn advance_graphemes(text: &str, line_start: usize, n: usize) -> usize {
+    let slice = text.get(line_start..).unwrap_or("");
+    slice
+        .grapheme_indices(true)
+        .nth(n)
+        .map(|(i, _)| line_start + i)
+        .unwrap_or(line_start + slice.len())
+}
+
 impl EditorView {
     // -- movement ---------------------------------------------------------------
 
     pub(super) fn move_left(&mut self, cx: &mut Context<Self>) {
         self.goal_x = None;
+        self.goal_column = None;
         self.yank_span = None;
         self.ensure_decorations();
         if self.buffer.anchor != self.buffer.head {
@@ -21,6 +42,7 @@ impl EditorView {
 
     pub(super) fn move_right(&mut self, cx: &mut Context<Self>) {
         self.goal_x = None;
+        self.goal_column = None;
         self.yank_span = None;
         self.ensure_decorations();
         if self.buffer.anchor != self.buffer.head {
@@ -123,6 +145,16 @@ impl EditorView {
         };
         let x = self.goal_x.unwrap_or(cur_x);
         self.goal_x = Some(x);
+        if self.goal_column.is_none() {
+            let line_start = self
+                .buffer
+                .text
+                .get(..caret.min(self.buffer.text.len()))
+                .and_then(|t| t.rfind('\n'))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            self.goal_column = Some(graphemes_between(&self.buffer.text, line_start, caret));
+        }
         let target_y = y + dir as f32 * step;
         // Hard clamps: above the first line -> buffer start; below the
         // last line -> buffer end.
@@ -155,22 +187,26 @@ impl EditorView {
             cx.notify();
             return;
         }
-        // Find target entry by y (clamped to first/last).
-        let mut target_entry = cache.entries.len().saturating_sub(1);
-        for (ei, entry) in cache.entries.iter().enumerate() {
-            let top = cache.y_tops[ei];
-            if target_y >= top && target_y < top + entry.height(28.0) {
-                target_entry = ei;
-                break;
-            }
-            if top > target_y {
-                target_entry = ei.saturating_sub(1);
-                break;
-            }
-        }
+        // Find target entry by physical line order (Emacs C-p/C-n): the
+        // entry containing the caret, then offset by dir. The y-mapping
+        // below is only used to pick the x position within the target
+        // line — it must not decide *which* line we land on, because
+        // overlapping visual ranges would skip lines.
+        let current_entry_idx = cache
+            .entries
+            .iter()
+            .position(|e| {
+                let (s, e_end) = e.src_range();
+                caret >= s && caret <= e_end
+            })
+            .unwrap_or(cache.entries.len().saturating_sub(1));
+        let target_entry = if dir < 0 {
+            current_entry_idx.saturating_sub(1)
+        } else {
+            (current_entry_idx + 1).min(cache.entries.len().saturating_sub(1))
+        };
         let top = cache.y_tops.get(target_entry).copied().unwrap_or(0.0);
-        let mut entered_nav: Option<TableNav> = None;
-        let new_offset = match cache.entries.get(target_entry) {
+        let mut new_offset = match cache.entries.get(target_entry) {
             Some(LayoutEntry::Text(t)) => {
                 let mut off = t.src_for_position(x, (target_y - top).max(0.0));
                 if off == caret {
@@ -239,7 +275,7 @@ impl EditorView {
                     }
                 }
                 match chosen {
-                    Some((row, col, cx0, _cy0, _cw, (crs, cre))) => {
+                    Some((_row, _col, cx0, _cy0, _cw, (crs, cre))) => {
                         let raw = &self.buffer.text[crs..cre];
                         let run = TextRun {
                             len: raw.len(),
@@ -257,11 +293,6 @@ impl EditorView {
                         );
                         let local_x = (x - cx0 - 8.0).max(0.0);
                         let local = shaped.closest_index_for_x(px(local_x)).min(cre - crs);
-                        entered_nav = Some(TableNav {
-                            table_start: tv.table_start,
-                            row,
-                            col,
-                        });
                         crs + local
                     }
                     None => tv.grid.rows.first().map(|r| r.range.0).unwrap_or(caret),
@@ -270,15 +301,96 @@ impl EditorView {
             Some(entry) => entry.src_range().0,
             None => caret,
         };
+        // Landing in the blank-line gap below the target entry: the
+        // empty separator line between blocks has no layout entry of
+        // its own, so the y-target falls between entries and the
+        // inverse mapping clamps to the entry's last line, skipping
+        // the blank line entirely (Up from a heading jumped over it
+        // to the line above). Stop on the blank line instead: the
+        // target entry's end offset is the start of the following
+        // line, which is empty exactly in the separator case.
+        if let Some(entry) = cache.entries.get(target_entry) {
+            if target_y >= top + entry.height(28.0) {
+                let end = entry.src_range().1.min(self.buffer.text.len());
+                let on_empty_line =
+                    end == self.buffer.text.len() || self.buffer.text[end..].starts_with('\n');
+                if on_empty_line && end != caret {
+                    new_offset = end;
+                }
+            }
+        }
+        // Stall net: the inverse mapping (and the in-entry walk
+        // above) can still return the caret itself at an entry
+        // boundary — e.g. starting from the blank-line stop, where
+        // the entry above owns the offset. Step one grapheme in the
+        // move direction (snapped out of folds) so vertical motion
+        // always progresses inside the buffer.
+        if new_offset == caret {
+            let stepped = if dir > 0 {
+                next_grapheme_boundary(&self.buffer.text, caret)
+            } else {
+                prev_grapheme_boundary(&self.buffer.text, caret)
+            };
+            let snapped = if dir > 0 {
+                self.snap_forward(stepped)
+            } else {
+                self.snap_backward(stepped)
+            };
+            if snapped != caret {
+                new_offset = snapped;
+            }
+        }
+        // Emacs goal column: clamp the mapped offset to the target
+        // line length at the remembered symbolic column. This keeps
+        // consecutive Up/Down on one visual column and prevents the
+        // cursor from drifting left when crossing short/empty lines
+        // (the blank separator between preamble keywords and the first
+        // heading has no layout entry, so the y-mapping can land past
+        // it).
+        //
+        // target_line is computed from target_entry's own source range
+        // (not from the possibly-modified new_offset), so it always
+        // corresponds to the entry we're moving to.
+        let entry_range = cache.entries.get(target_entry).map(|e| e.src_range());
+        let target_line_start = entry_range
+            .map(|(s, _)| {
+                self.buffer
+                    .text
+                    .get(..s.min(self.buffer.text.len()))
+                    .and_then(|t| t.rfind('\n'))
+                    .map(|i| i + 1)
+                    .unwrap_or(0)
+            })
+            .unwrap_or_else(|| {
+                self.buffer
+                    .text
+                    .get(..new_offset.min(self.buffer.text.len()))
+                    .and_then(|t| t.rfind('\n'))
+                    .map(|i| i + 1)
+                    .unwrap_or(0)
+            });
+        let target_line_end = self.buffer.text[target_line_start..]
+            .find('\n')
+            .map(|i| target_line_start + i)
+            .unwrap_or(self.buffer.text.len());
+        // Goal column is a grapheme count from line start, not a byte offset.
+        // This keeps consecutive Up/Down on one visual column even when
+        // crossing lines with multi-byte (e.g. Cyrillic) characters: column 1
+        // after `:` stays column 1 after `:` regardless of character width.
+        let target_line_len_graphemes = self.buffer.text[target_line_start..target_line_end]
+            .graphemes(true)
+            .count();
+        // desired_col can equal grapheme count → end of line (Emacs: column N
+        // means after N characters, so column == line length = end of line).
+        let desired_col = self
+            .goal_column
+            .map(|g| g.min(target_line_len_graphemes))
+            .unwrap_or(0);
+        new_offset = advance_graphemes(&self.buffer.text, target_line_start, desired_col);
         if extend {
             self.buffer.set_head(new_offset);
         } else {
             self.buffer.collapse(new_offset);
-            if let Some(nav) = entered_nav {
-                if !self.source_mode {
-                    self.table_nav = Some(nav);
-                }
-            }
         }
         cx.notify();
     }
@@ -288,11 +400,21 @@ impl EditorView {
         cx.notify();
     }
 
-    pub(super) fn on_word_left(&mut self, _: &EditorWordLeft, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_word_left(
+        &mut self,
+        _: &EditorWordLeft,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.move_word_extend(false, false, cx);
     }
 
-    pub(super) fn on_word_right(&mut self, _: &EditorWordRight, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_word_right(
+        &mut self,
+        _: &EditorWordRight,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.move_word_extend(true, false, cx);
     }
 
@@ -484,19 +606,39 @@ impl EditorView {
         self.move_vertical(1, false, w, cx);
     }
 
-    pub(super) fn on_select_left(&mut self, _: &EditorSelectLeft, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_select_left(
+        &mut self,
+        _: &EditorSelectLeft,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_left(cx);
     }
 
-    pub(super) fn on_select_right(&mut self, _: &EditorSelectRight, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_select_right(
+        &mut self,
+        _: &EditorSelectRight,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_right(cx);
     }
 
-    pub(super) fn on_select_up(&mut self, _: &EditorSelectUp, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_select_up(
+        &mut self,
+        _: &EditorSelectUp,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.move_vertical(-1, true, w, cx);
     }
 
-    pub(super) fn on_select_down(&mut self, _: &EditorSelectDown, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_select_down(
+        &mut self,
+        _: &EditorSelectDown,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.move_vertical(1, true, w, cx);
     }
 
@@ -513,6 +655,10 @@ impl EditorView {
         } else {
             self.buffer.collapse(col_start);
         }
+        // C-a / Home explicitly moves to line start: reset goal column
+        // so subsequent Up/Down use column 0 (Emacs behavior).
+        self.goal_x = None;
+        self.goal_column = None;
         self.yank_span = None;
         cx.notify();
     }
@@ -530,11 +676,20 @@ impl EditorView {
         } else {
             self.buffer.collapse(end);
         }
+        // C-e / End explicitly moves to line end: reset goal column
+        // so subsequent Up/Down use the end column.
+        self.goal_x = None;
+        self.goal_column = None;
         self.yank_span = None;
         cx.notify();
     }
 
-    pub(super) fn on_select_all(&mut self, _: &EditorSelectAll, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_select_all(
+        &mut self,
+        _: &EditorSelectAll,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.buffer.anchor = 0;
         self.buffer.head = self.buffer.text.len();
         cx.notify();
@@ -823,7 +978,12 @@ impl EditorView {
         }
     }
 
-    pub(super) fn on_newline(&mut self, _: &EditorNewline, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_newline(
+        &mut self,
+        _: &EditorNewline,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.newline_impl(cx);
     }
 

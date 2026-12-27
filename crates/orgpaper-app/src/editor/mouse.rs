@@ -3,7 +3,11 @@ use super::*;
 impl EditorView {
     // -- mouse ----------------------------------------------------------------------
 
-    pub(super) fn offset_for_point(&self, pos: Point<Pixels>, window: &mut Window) -> Option<usize> {
+    pub(super) fn offset_for_point(
+        &self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+    ) -> Option<usize> {
         let cache = self.last_layout.as_ref()?;
         let cx_rel = f32::from(pos.x) - f32::from(cache.bounds.left()) - cache.content_x;
         let cy = f32::from(pos.y) - f32::from(cache.bounds.top()) + self.scroll_y;
@@ -350,11 +354,21 @@ impl EditorView {
         }
     }
 
-    pub(super) fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.sb_drag.is_some() {
             cx.stop_propagation();
             return;
         }
+        // Mouse click explicitly repositions the caret: reset goal column
+        // so subsequent Up/Down start from the clicked line/column rather
+        // than a stale value from a previous keyboard navigation.
+        self.goal_x = None;
+        self.goal_column = None;
         self.hover_pointer = false;
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
@@ -541,7 +555,12 @@ impl EditorView {
             && y <= track_top + top + len
     }
 
-    pub(super) fn refresh_hover_pointer(&mut self, follow: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_hover_pointer(
+        &mut self,
+        follow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ptr = follow
             && self
                 .last_mouse_pos
@@ -564,7 +583,12 @@ impl EditorView {
         self.refresh_hover_pointer(follow_modifiers(&ev.modifiers), window, cx);
     }
 
-    pub(super) fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.last_mouse_pos = Some(ev.position);
         if let Some(grab) = self.sb_drag {
             if let Some((_, len, vp, total, track_top)) = self.sb_geo() {
@@ -615,11 +639,19 @@ impl EditorView {
             } else {
                 self.buffer.head = off;
             }
+            // Mouse drag moves the caret: reset goal column like a click.
+            self.goal_x = None;
+            self.goal_column = None;
             cx.notify();
         }
     }
 
-    pub(super) fn on_mouse_up(&mut self, _: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.sb_drag.is_some() {
             self.sb_drag = None;
             self.sb_vis.set_dragging(false);
@@ -754,7 +786,12 @@ impl EditorView {
         ))
     }
 
-    pub(super) fn on_sb_down(&mut self, ev: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_sb_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((top, len, _, _, track_top)) = self.sb_geo() {
             let grab = f32::from(ev.position.y) - (track_top + top);
             if (-2.0..=len + 2.0).contains(&grab) {

@@ -61,6 +61,7 @@ impl EditorView {
             last_sel: (usize::MAX, usize::MAX),
             last_click: None,
             goal_x: None,
+            goal_column: None,
             last_visible_caret: usize::MAX,
             context_menu_target: None,
         }
@@ -356,7 +357,10 @@ impl EditorView {
     /// and cold-parse otherwise (first build, config invalidation
     /// sentinel, or any mismatch — the applied source must equal the
     /// buffer text exactly or the result is discarded).
-    pub(super) fn incremental_document(&self, edit_range: Option<(usize, usize, usize)>) -> Rc<Document> {
+    pub(super) fn incremental_document(
+        &self,
+        edit_range: Option<(usize, usize, usize)>,
+    ) -> Rc<Document> {
         let text = self.buffer.text.as_str();
         if let Some(prev) = &self.document {
             if prev.source() == text {
@@ -653,7 +657,11 @@ impl EditorView {
 
     // -- structural actions -----------------------------------------------------
 
-    pub(super) fn apply_edited(&mut self, edited: orgpaper_core::ops::Edited, cx: &mut Context<Self>) {
+    pub(super) fn apply_edited(
+        &mut self,
+        edited: orgpaper_core::ops::Edited,
+        cx: &mut Context<Self>,
+    ) {
         self.buffer.apply_edited(&edited, Group::New);
         self.after_text_change(cx);
     }

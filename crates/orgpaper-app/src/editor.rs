@@ -26,6 +26,7 @@ use orgpaper_core::config::CoreConfig;
 use orgpaper_core::date::Date;
 use orgpaper_core::spell::{LanguageId, Misspelling};
 use orgpaper_service::OrgService;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::buffer::{Buffer, Group, next_grapheme_boundary, prev_grapheme_boundary};
@@ -139,15 +140,14 @@ const CHEVRON_W: f32 = 8.0;
 /// whether line numbers are shown or not.
 const GUTTER_GAP: f32 = 8.0;
 
-
 mod layout;
 use layout::*;
 mod paint;
 mod paint_table;
 use paint_table::*;
 mod table_visual;
-pub use table_visual::{TableContext, TableNav};
 use table_visual::*;
+pub use table_visual::{TableContext, TableNav};
 mod text;
 pub use text::*;
 
@@ -209,6 +209,10 @@ pub struct EditorView {
     last_sel: (usize, usize),
     last_click: Option<(Instant, usize, u8)>,
     goal_x: Option<f32>,
+    /// Symbolic column (grapheme count from line start) for vertical
+    /// motion; preserved across consecutive Up/Down like Emacs goal
+    /// column, only reset by horizontal moves and edits.
+    goal_column: Option<usize>,
     last_visible_caret: usize,
     pub context_menu_target: Option<WeakEntity<crate::workspace::WorkspaceView>>,
     pub scroll_y: f32,
@@ -272,7 +276,6 @@ pub struct EditorView {
     /// programmatic scroll changes (caret reveal, PageUp/Down).
     sb_seen_scroll: f32,
 }
-
 
 #[cfg(test)]
 mod tests {

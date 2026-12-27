@@ -20,21 +20,57 @@ impl EditorView {
         }
     }
 
-    pub fn clock_toggle_at_caret(&mut self, cx: &mut Context<Self>) {
+    /// Clock out of the entry at the caret (`org-clock-out`): closes
+    /// its running clock when one runs. Returns whether the text
+    /// changed, so callers can say so when nothing was running.
+    pub fn clock_out_at_caret(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
-            return;
+            return false;
         };
         let now = self.service.now();
-        let res = orgpaper_core::ops::clock_out(&self.buffer.text, &self.core_cfg, start, now)
-            .and_then(|e| {
-                if e.text != self.buffer.text {
-                    Ok(e)
-                } else {
-                    orgpaper_core::ops::clock_in(&self.buffer.text, &self.core_cfg, start, now)
-                }
-            });
-        if let Ok(e) = res {
-            self.apply_edited(e, cx);
+        match orgpaper_core::ops::clock_out(&self.buffer.text, &self.core_cfg, start, now) {
+            Ok(e) if e.text != self.buffer.text => {
+                self.apply_edited(e, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Clock in on the entry at the caret (`org-clock-in`): closes
+    /// any other running clock first (core `clock_in`). Returns
+    /// whether the text changed; already running here is a no-op,
+    /// as in Emacs.
+    pub fn clock_in_at_caret(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
+            return false;
+        };
+        if orgpaper_core::ops::has_running_clock(&self.buffer.text, &self.core_cfg, start) {
+            return false;
+        }
+        let now = self.service.now();
+        match orgpaper_core::ops::clock_in(&self.buffer.text, &self.core_cfg, start, now) {
+            Ok(e) if e.text != self.buffer.text => {
+                self.apply_edited(e, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Cancel the entry's running clock (`org-clock-cancel`): deletes
+    /// the open `CLOCK:` line without stamping a duration. Returns
+    /// whether the text changed.
+    pub fn clock_cancel_at_caret(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
+            return false;
+        };
+        match orgpaper_core::ops::clock_cancel(&self.buffer.text, &self.core_cfg, start) {
+            Ok(e) if e.text != self.buffer.text => {
+                self.apply_edited(e, cx);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -147,7 +183,12 @@ impl EditorView {
         current
     }
 
-    pub(super) fn widget_action(&mut self, widget: &WidgetKind, shift: bool, cx: &mut Context<Self>) {
+    pub(super) fn widget_action(
+        &mut self,
+        widget: &WidgetKind,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
         // The `#+TBLFM:` button: same single recalculation path as the
         // keyboard/context-menu/M-x entry points, with its outcome
         // reported in the workspace echo area.
