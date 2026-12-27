@@ -573,6 +573,7 @@ impl EditorView {
     }
 
     pub(super) fn on_up(&mut self, _: &EditorUp, w: &mut Window, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
         if self.mark_mode {
             self.yank_span = None;
             self.move_vertical(-1, true, w, cx);
@@ -593,6 +594,7 @@ impl EditorView {
     }
 
     pub(super) fn on_down(&mut self, _: &EditorDown, w: &mut Window, cx: &mut Context<Self>) {
+        let caret = self.buffer.cursor();
         if self.mark_mode {
             self.yank_span = None;
             self.move_vertical(1, true, w, cx);

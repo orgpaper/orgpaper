@@ -486,6 +486,10 @@ impl EditorView {
             let in_cell = cells.iter().any(|(_, _, (rs, re))| caret >= *rs && caret <= *re);
             let in_table_range = caret >= tstart && caret <= table_end;
 
+                caret, dir, tstart, table_end, last_end, in_cell, in_table_range,
+                last_end < text.len() && line_start == last_end + 1,
+                tstart > 0 && text.as_bytes().get(tstart - 1) == Some(&b'\n') && caret < tstart && text[caret..tstart].ends_with('\n'));
+
             // Leaving the table from outside any cell (`#+TBLFM:` line,
             // rule row, blank line): move in the direction of travel.
             if in_table_range && !in_cell {
@@ -505,20 +509,18 @@ impl EditorView {
                     let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
                     crate::buffer::clamp_boundary(&text, prev_start)
                 } else {
-                    // Down: below the table (below the whole table span,
-                    // including any #+TBLFM: lines).
+                    // Down: below the current line (the #+TBLFM: line or
+                    // whatever non-cell line we are on), i.e. onto the
+                    // line below the table's span.
                     if self.create_line_below_table(tstart, cx) {
                         return true;
                     }
                     let text = self.buffer.text.clone();
-                    let line_start2 =
-                        if table_end < text.len() && text.as_bytes().get(table_end) == Some(&b'\n')
-                        {
-                            table_end + 1
-                        } else {
-                            table_end
-                        };
-                    crate::buffer::clamp_boundary(&text, line_start2)
+                    let line_end = text[caret..]
+                        .find('\n')
+                        .map(|i| caret + i + 1)
+                        .unwrap_or(text.len());
+                    crate::buffer::clamp_boundary(&text, line_end)
                 };
                 self.table_nav = None;
                 self.goal_x = None;
