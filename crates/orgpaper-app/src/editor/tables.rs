@@ -486,10 +486,6 @@ impl EditorView {
             let in_cell = cells.iter().any(|(_, _, (rs, re))| caret >= *rs && caret <= *re);
             let in_table_range = caret >= tstart && caret <= table_end;
 
-                caret, dir, tstart, table_end, last_end, in_cell, in_table_range,
-                last_end < text.len() && line_start == last_end + 1,
-                tstart > 0 && text.as_bytes().get(tstart - 1) == Some(&b'\n') && caret < tstart && text[caret..tstart].ends_with('\n'));
-
             // Leaving the table from outside any cell (`#+TBLFM:` line,
             // rule row, blank line): move in the direction of travel.
             if in_table_range && !in_cell {
