@@ -84,35 +84,6 @@ impl WorkspaceView {
             }
         }
 
-        // which-key paging: while a prefix is pending and the popup
-        // is up, C-h n / C-h p turn its pages (the prefix stays live).
-        if self.keymap.pending_len() > 0 {
-            let raw = crate::keymap::raw_chord(ks);
-            if self.which_wait {
-                if !raw.ctrl && !raw.alt && (raw.key == "n" || raw.key == "p") {
-                    let prefix = self.keymap.pending_chords();
-                    let total = self.keymap.completions(&prefix).len()
-                        + self.contextual_completions(&prefix, cx).len();
-                    let pages = total.div_ceil(12).max(1);
-                    if raw.key == "n" {
-                        self.which_page = (self.which_page + 1).min(pages - 1);
-                    } else {
-                        self.which_page = self.which_page.saturating_sub(1);
-                    }
-                    self.which_wait = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                self.which_wait = false;
-            } else if profile.is_emacs() && raw == Chord::ctrl("h") {
-                self.which_wait = true;
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-        }
-
         // Emacs single-chord editor keys. Skipped while a C-x/C-c
         // prefix is pending (those sequences belong to the keymap
         // trie below — e.g. C-x C-s is Save, not search).
@@ -669,6 +640,7 @@ impl WorkspaceView {
             Mode::Search => self.mode_search(ks, window, cx),
             Mode::AgendaPanel => self.mode_agenda_panel(ks, window, cx),
             Mode::Repeat => self.mode_repeat(ks, window, cx),
+            Mode::WhichKey => self.mode_which_key(ks, cx),
             // The remaining modes are still the flat chain below the
             // loop; they move into mode handlers one commit at a time.
             _ => ModeOutcome::Pass,
@@ -1313,6 +1285,41 @@ impl WorkspaceView {
             }
             None => None,
         }
+    }
+
+    /// which-key paging: while a prefix is pending and the popup is
+    /// up, C-h n / C-h p turn its pages (the prefix stays live). Any
+    /// other key leaves the popup state and is offered to the next
+    /// mode.
+    fn mode_which_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> ModeOutcome {
+        if self.keymap.pending_len() == 0 {
+            return ModeOutcome::Pass;
+        }
+        let raw = crate::keymap::raw_chord(ks);
+        if self.which_wait {
+            if !raw.ctrl && !raw.alt && (raw.key == "n" || raw.key == "p") {
+                let prefix = self.keymap.pending_chords();
+                let total = self.keymap.completions(&prefix).len()
+                    + self.contextual_completions(&prefix, cx).len();
+                let pages = total.div_ceil(12).max(1);
+                if raw.key == "n" {
+                    self.which_page = (self.which_page + 1).min(pages - 1);
+                } else {
+                    self.which_page = self.which_page.saturating_sub(1);
+                }
+                self.which_wait = false;
+                cx.notify();
+                return ModeOutcome::Consumed;
+            }
+            self.which_wait = false;
+            return ModeOutcome::Pass;
+        }
+        if self.keymap.profile().is_emacs() && raw == Chord::ctrl("h") {
+            self.which_wait = true;
+            cx.notify();
+            return ModeOutcome::Consumed;
+        }
+        ModeOutcome::Pass
     }
 
     // -- drag handling ------------------------------------------------------------
