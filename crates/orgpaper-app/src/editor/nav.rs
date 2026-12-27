@@ -581,6 +581,9 @@ impl EditorView {
         if self.buffer.anchor == self.buffer.head && self.table_vertical(-1, cx) {
             return;
         }
+        if self.buffer.anchor == self.buffer.head && self.enter_table_vertical(-1, cx) {
+            return;
+        }
         if self.buffer.cursor() == 0 {
             self.echo("Beginning of buffer", cx);
             cx.notify();
@@ -596,6 +599,9 @@ impl EditorView {
             return;
         }
         if self.buffer.anchor == self.buffer.head && self.table_vertical(1, cx) {
+            return;
+        }
+        if self.buffer.anchor == self.buffer.head && self.enter_table_vertical(1, cx) {
             return;
         }
         if self.buffer.cursor() >= self.buffer.text.len() {

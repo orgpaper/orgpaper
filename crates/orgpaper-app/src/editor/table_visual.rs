@@ -1146,6 +1146,22 @@ pub(super) fn neighbor_in_rows(
     }
 }
 
+/// Column whose span contains content-relative `x`: the last column
+/// starting at or before `x` (0 when `x` is left of every column).
+/// Pure core of entering a table vertically from an adjacent line,
+/// where the caret's x on that line picks the entry column.
+pub(super) fn column_for_x(col_x: &[f32], x: f32) -> usize {
+    let mut col = 0usize;
+    for (i, &cx) in col_x.iter().enumerate() {
+        if x >= cx {
+            col = i;
+        } else {
+            break;
+        }
+    }
+    col
+}
+
 /// Pure core of `toggle_heading_at_caret`: given one line (no
 /// newline) and the caret's byte offset in it, return the toggled
 /// line and the caret's new offset in it. A heading (`*`s + space)

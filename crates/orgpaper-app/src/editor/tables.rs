@@ -439,6 +439,111 @@ impl EditorView {
         true
     }
 
+    /// Up/Down from the line directly below/above a table: enter the
+    /// nearest edge row instead of letting `move_vertical` treat the
+    /// whole table widget as one layout step (which jumped over it).
+    /// The entry column follows the caret's x (or the preserved goal
+    /// x), clamped to the edge row's cells; the intra-cell offset
+    /// carries over from the caret's distance into its line, clamped
+    /// to the target cell — the round trip of leaving a cell downward
+    /// and coming back up lands where it left. Subsequent Up/Down go
+    /// through `table_vertical` cell by cell. Returns `true` when the
+    /// keystroke was consumed.
+    pub(super) fn enter_table_vertical(&mut self, dir: i32, cx: &mut Context<Self>) -> bool {
+        if self.source_mode {
+            return false;
+        }
+        self.ensure_decorations();
+        let caret = self.buffer.cursor();
+        let text = self.buffer.text.clone();
+        let Some(doc) = self.document.clone() else {
+            return false;
+        };
+        let line_start = text[..caret.min(text.len())]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        for table in doc.tables() {
+            let Some(first_row) = table.rows().next() else {
+                continue;
+            };
+            let tstart = u32::from(first_row.range().start()) as usize;
+            let Some(last_row) = table.rows().last() else {
+                continue;
+            };
+            let last_start = u32::from(last_row.range().start()) as usize;
+            let last_end = text[last_start..]
+                .find('\n')
+                .map(|i| last_start + i)
+                .unwrap_or(text.len());
+            let table_end = u32::from(table.range().end()) as usize;
+            let cells = self.table_all_cells(tstart);
+            let in_cell = cells
+                .iter()
+                .any(|(_, _, (rs, re))| caret >= *rs && caret <= *re);
+            let in_table_range = caret >= tstart && caret <= table_end;
+            // Leaving the table from its formula line (or any other
+            // part that is not a cell) works like leaving from an
+            // adjacent line: Up goes above the table, Down below it.
+            let exiting = if dir < 0 {
+                // Caret on the line directly below the table, or
+                // inside the table range heading up.
+                (last_end < text.len() && line_start == last_end + 1)
+                    || (in_table_range && !in_cell)
+            } else {
+                // Caret on the line directly above the table, or
+                // inside the table range heading down.
+                (tstart > 0
+                    && text.as_bytes().get(tstart - 1) == Some(&b'\n')
+                    && caret < tstart
+                    && text[caret..].find('\n').map(|i| caret + i) == Some(tstart - 1))
+                    || (in_table_range && !in_cell)
+            };
+            if !exiting {
+                continue;
+            }
+            if dir < 0 {
+                // Leave upwards: above the table (creating the line
+                // first when the table touches the buffer top).
+                if self.create_line_above_table(tstart, cx) {
+                    return true;
+                }
+                let text = self.buffer.text.clone();
+                let prev_end = if tstart > 0 && text.as_bytes().get(tstart - 1) == Some(&b'\n') {
+                    tstart - 1
+                } else {
+                    tstart
+                };
+                let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                let off = crate::buffer::clamp_boundary(&text, prev_start);
+                self.table_nav = None;
+                self.goal_x = None;
+                self.buffer.collapse(off);
+                cx.notify();
+                return true;
+            }
+            // Leave downwards: below the table (creating the line
+            // first when the table ends the buffer).
+            if self.create_line_below_table(tstart, cx) {
+                return true;
+            }
+            let text = self.buffer.text.clone();
+            let line_start2 =
+                if last_end < text.len() && text.as_bytes().get(last_end) == Some(&b'\n') {
+                    last_end + 1
+                } else {
+                    last_end
+                };
+            let off = crate::buffer::clamp_boundary(&text, line_start2);
+            self.table_nav = None;
+            self.goal_x = None;
+            self.buffer.collapse(off);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     /// Home/End inside a live table cell (Word-like): start/end of
     /// the current visual line of the wrapped cell; pressing again
     /// when already there goes to the cell's start/end. Returns

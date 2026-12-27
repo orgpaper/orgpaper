@@ -920,6 +920,18 @@ mod tests {
     }
 
     #[test]
+    fn column_for_x_picks_the_column_under_the_caret() {
+        let col_x = [0.0, 120.0, 240.0];
+        assert_eq!(column_for_x(&col_x, 0.0), 0);
+        assert_eq!(column_for_x(&col_x, 119.9), 0);
+        assert_eq!(column_for_x(&col_x, 120.0), 1);
+        assert_eq!(column_for_x(&col_x, 200.0), 1);
+        assert_eq!(column_for_x(&col_x, 999.0), 2);
+        assert_eq!(column_for_x(&col_x, -1.0), 0); // left of the grid
+        assert_eq!(column_for_x(&[], 10.0), 0);
+    }
+
+    #[test]
     fn vertical_target_moves_by_visual_line() {
         // Wrapped cell: "alpha beta" / "gamma delta" / "epsilon".
         let text = "alpha beta gamma delta epsilon";
