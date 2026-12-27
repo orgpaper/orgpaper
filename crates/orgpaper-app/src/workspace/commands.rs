@@ -566,8 +566,15 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         // Emacs command names (see `cmd_info` in keymap) plus legacy
-        // palette ids as aliases.
-        let cmd = match name {
+        // palette ids as aliases. Simple name->Cmd lookups go through
+        // the single command registry in keymap/commands.rs; commands
+        // with custom handling stay below.
+        if let Some(cmd) = crate::keymap::cmd_by_name(name) {
+            self.exec_command(cmd, window, cx);
+            return;
+        }
+        // Commands with custom handling (not a plain exec_command):
+        match name {
             "find-file" | "open-file" => Some(Cmd::OpenFile),
             "dired" => Some(Cmd::OpenDirectory),
             "switch-to-buffer" | "switch-buffer" => Some(Cmd::SwitchBuffer),
@@ -963,9 +970,6 @@ impl WorkspaceView {
             }
             _ => None,
         };
-        if let Some(c) = cmd {
-            self.exec_command(c, window, cx);
-        }
     }
 }
 
