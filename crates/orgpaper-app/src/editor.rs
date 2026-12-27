@@ -160,12 +160,62 @@ mod tables;
 mod view;
 mod visual;
 
+/// Bitmask of caches that need rebuilding: LAYOUT, DECORATIONS, SYNTAX.
+/// Each consumer clears its own flag when it refreshes, enabling partial
+/// invalidation instead of the old "\u{0}invalidate" sentinel that forced
+/// a cold reparse of the whole document on every config change.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CacheFlags(u8);
+
+const CACHE_LAYOUT: u8 = 1 << 0;
+const CACHE_DECORATIONS: u8 = 1 << 1;
+const CACHE_SYNTAX: u8 = 1 << 2;
+
+impl CacheFlags {
+    fn all() -> Self {
+        Self(CACHE_LAYOUT | CACHE_DECORATIONS | CACHE_SYNTAX)
+    }
+
+    const fn layout() -> Self {
+        Self(CACHE_LAYOUT)
+    }
+    const fn decorations() -> Self {
+        Self(CACHE_DECORATIONS)
+    }
+    const fn syntax() -> Self {
+        Self(CACHE_SYNTAX)
+    }
+
+    fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+    fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+    fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for CacheFlags {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
 pub struct EditorView {
     focus_handle: FocusHandle,
     pub buffer: Buffer,
     service: Arc<OrgService>,
     theme: Theme,
     last_text: String,
+    /// Pending cache invalidations: LAYOUT | DECORATIONS | SYNTAX.
+    /// Each consumer clears its own flag when it refreshes.
+    pending: CacheFlags,
     decorations: Option<Rc<Decorations>>,
     document: Option<Rc<Document>>,
     /// Per-line builder context from the last full decorations

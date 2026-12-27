@@ -59,6 +59,8 @@ impl Element for EditorElement {
             view.ensure_decorations();
             let scroll = view.scroll_y;
             let cache = build_layout(view, bounds, window, ecx);
+            // Layout pass is complete: clear the LAYOUT invalidation flag.
+            view.pending.remove(CacheFlags::layout());
             (cache, scroll)
         });
         let _ = scroll;

@@ -13,6 +13,7 @@ impl EditorView {
             service,
             theme,
             last_text: String::new(),
+            pending: CacheFlags::all(),
             decorations: None,
             document: None,
             deco_store: None,
@@ -112,7 +113,10 @@ impl EditorView {
         self.core_cfg = cfg;
         // Re-seed folds under the new settings (fold_drawers etc.).
         self.folds_seeded = false;
-        self.last_text = String::from("\u{0}invalidate");
+        // Config change affects the parse config (syntax tree) and
+        // decorations that depend on core settings.
+        self.pending
+            .insert(CacheFlags::decorations() | CacheFlags::syntax());
         self.shape_cache.clear();
     }
 
@@ -125,7 +129,7 @@ impl EditorView {
             // the aliases; drop it so a language whose resolution the
             // new aliases change is recomputed.
             crate::syntax::clear_cache();
-            self.last_text = String::from("\u{0}invalidate");
+            self.pending.insert(CacheFlags::syntax());
             self.shape_cache.clear();
         }
     }
@@ -136,7 +140,9 @@ impl EditorView {
 
     pub(super) fn ensure_decorations(&mut self) {
         let (sel_now_start, sel_now_end) = self.buffer.selection_range();
-        if self.buffer.text == self.last_text
+        // Fast path: nothing changed and nothing pending — skip entirely.
+        if self.pending.is_empty()
+            && self.buffer.text == self.last_text
             && self.decorations.is_some()
             && self.last_deco_source == Some(self.source_mode)
             && self.last_caret == self.buffer.cursor()
@@ -156,8 +162,10 @@ impl EditorView {
         // since the last render, or every edit above a fold would
         // silently drop it (retain() below compares against the new
         // offsets). The same changed range drives the incremental
-        // reparse in `incremental_document`.
-        let edit_range = if text_changed && !self.last_text.starts_with('\u{0}') {
+        // reparse in `incremental_document`. When SYNTAX is pending
+        // (config or aliases changed) we cold-parse instead of
+        // incrementally patching the old tree.
+        let edit_range = if text_changed && !self.pending.contains(CacheFlags::syntax()) {
             changed_range(&self.last_text, &self.buffer.text)
         } else {
             None
@@ -346,6 +354,9 @@ impl EditorView {
         self.decorations = Some(Rc::new(dec));
         self.document = Some(doc_rc);
         self.deco_store = Some(store_rc);
+        // Decorations and syntax tree are now fresh for this text/config.
+        self.pending
+            .remove(CacheFlags::decorations() | CacheFlags::syntax());
         self.clear_stale_table_nav();
         // shape_cache entries are keyed by line/segment hash and width,
         // so unchanged lines keep hitting after a rebuild.
@@ -544,6 +555,10 @@ impl EditorView {
             self.record_goggle(cx);
         }
         self.goal_x = None;
+        // Any text change can affect layout, decorations and syntax:
+        // mark all three for rebuild on the next render pass.
+        self.pending
+            .insert(CacheFlags::layout() | CacheFlags::decorations() | CacheFlags::syntax());
         // Same-buffer splits: mirror the text into other windows
         // showing this buffer (workspace syncs the peer panes).
         // Deferred like the context-menu callback: we are inside
@@ -580,9 +595,6 @@ impl EditorView {
     /// schedule a repaint after the highlight lifetime expires.
     pub(super) fn record_goggle(&mut self, cx: &mut Context<Self>) {
         let old = self.last_text.clone();
-        if old.starts_with('\u{0}') {
-            return; // invalidation sentinel from set_core_config
-        }
         let Some((s, oe, ne)) = changed_range(&old, &self.buffer.text) else {
             return;
         };
