@@ -3743,7 +3743,7 @@ dependencies = [
 [[package]]
 name = "orgpaper-core"
 version = "0.6.0"
-source = "git+https://github.com/orgpaper/orgpaper-core?tag=v0.6.0#2686c5badcdc6f3b2430351319c844b83ecf94eb"
+source = "git+https://github.com/orgpaper/orgpaper-core?tag=v0.6.0#0effa7b658f132021df248c02728bc752a74c9f3"
 dependencies = [
  "orgcst",
  "regex",
@@ -5071,7 +5071,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
