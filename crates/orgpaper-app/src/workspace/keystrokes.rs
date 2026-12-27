@@ -69,7 +69,6 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        let profile = self.keymap.profile();
         if ks.key == "shift" {
             self.set_shift_held(true, cx);
         }
@@ -81,142 +80,6 @@ impl WorkspaceView {
                 }
                 ModeOutcome::Owned => return,
                 ModeOutcome::Pass => {}
-            }
-        }
-
-        // Contextual C-c sequences (Emacs org-ctrl-c-ctrl-c /
-        // org-ctrl-c-star): intercepted before the global trie, like
-        // the TAB/RET table keys above, because their meaning
-        // depends on the caret — they are not global bindings.
-        // Emacs profile only; system users reach the same actions
-        // from the palette and context menus.
-        if profile.is_emacs()
-            && self.keymap.pending_len() == 1
-            && self.keymap.pending_chords() == vec![Chord::ctrl("c")]
-        {
-            let raw = crate::keymap::raw_chord(ks);
-            // C-c *'s second chord is the bare `*` key (the prefix
-            // Ctrl is already released); accept a held Ctrl too,
-            // and a Shift+8 that GPUI reports as `8` with a missing
-            // shift flag (key_char still says `*`).
-            let is_star = crate::keymap::is_star_chord(&raw)
-                || (raw.key == "8" && ks.key_char.as_deref() == Some("*"));
-            let contextual = if raw == Chord::ctrl("c") {
-                Some(true)
-            } else if is_star {
-                Some(false)
-            } else {
-                None
-            };
-            if let Some(is_ctrl_c_ctrl_c) = contextual {
-                self.keymap.reset();
-                self.clear_which_state();
-                self.repeat_mode = false;
-                self.repeat_cmd = None;
-                if is_ctrl_c_ctrl_c {
-                    self.org_ctrl_c_ctrl_c(cx);
-                } else {
-                    self.org_ctrl_c_star(cx);
-                }
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-        }
-
-        // C-u universal argument (Emacs profile): consumed by the
-        // next command (org-todo note forcing, agenda repeats).
-        // Digits accumulate while it is active.
-        if profile.is_emacs()
-            && ks.modifiers.control
-            && !ks.modifiers.alt
-            && !ks.modifiers.platform
-            && ks.key == "u"
-            && self.keymap.pending_len() == 0
-        {
-            self.prefix_arg = Some(match self.prefix_arg {
-                Some(p) => p.times_four(),
-                None => PrefixArg::Universal(4),
-            });
-            self.arm_prefix_which_delay(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if profile.is_emacs()
-            && self.prefix_arg.is_some()
-            && !ks.modifiers.control
-            && !ks.modifiers.alt
-            && !ks.modifiers.platform
-            && ks.key.len() == 1
-            && ks.key.chars().all(|c| c.is_ascii_digit())
-            && self.keymap.pending_len() == 0
-        {
-            // Digit argument: the editor's own insert is swallowed
-            // (Emacs semantics); the next command consumes it.
-            if let Ok(d) = ks.key.parse::<i64>() {
-                self.prefix_arg = Some(match self.prefix_arg {
-                    Some(p) => p.push_digit(d),
-                    None => PrefixArg::Numeric(d),
-                });
-            }
-            self.arm_prefix_which_delay(cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        // When a prefix chord is pending (C-x …, C-c …), the next key
-        // must reach the trie even when it carries no modifiers
-        // (plain `b`, `1`, …) — normalize() drops those, which made
-        // every two-chord sequence unusable. Build the chord raw.
-        let chord_opt = if self.keymap.pending_len() > 0 {
-            Some(crate::keymap::raw_chord(ks))
-        } else {
-            normalize_for(ks, profile)
-        };
-        if let Some(chord) = chord_opt {
-            // M-x via bare Option-char (normalize covers alt + key_char).
-            match self.keymap.feed(chord.clone()) {
-                KeyOutcome::Command(cmd) => {
-                    self.clear_which_state();
-                    // Enter repeat-mode (with its repeat map) for
-                    // repeatable commands. exec_command also sets
-                    // this for command-palette invocations.
-                    let kind = match cmd {
-                        Cmd::EnlargeWindow
-                        | Cmd::ShrinkWindow
-                        | Cmd::EnlargeWindowHorizontally
-                        | Cmd::ShrinkWindowHorizontally => Some(RepeatKind::Resize),
-                        Cmd::OtherWindow | Cmd::PrevWindow | Cmd::NextBuffer | Cmd::PrevBuffer => {
-                            Some(RepeatKind::OtherWindow)
-                        }
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        self.repeat_mode = true;
-                        self.repeat_cmd = Some(cmd);
-                        self.repeat_kind = Some(kind);
-                    } else {
-                        self.repeat_mode = false;
-                        self.repeat_cmd = None;
-                        self.repeat_kind = None;
-                    }
-                    self.exec_command(cmd, window, cx);
-                    cx.stop_propagation();
-                }
-                KeyOutcome::Pending => {
-                    self.note_pending_started(cx);
-                    cx.stop_propagation();
-                }
-                KeyOutcome::Unhandled => {
-                    self.clear_which_state();
-                    // In the focused (read-only) agenda panel an
-                    // unbound completion must not leak into the
-                    // editor buffer behind the panel.
-                    if self.agenda.focused && self.agenda.open {
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
             }
         }
     }
@@ -920,9 +783,6 @@ impl WorkspaceView {
     /// The base text frame: editor keys, contextual C-c sequences,
     /// prefix arguments and the global key trie. The capturing modes
     /// above the stack own their keys first; this frame takes the rest.
-    /// The contextual sequences, prefix arguments and the trie are
-    /// still the flat chain below the mode loop; they move in with the
-    /// following commits.
     fn mode_text(
         &mut self,
         ks: &gpui::Keystroke,
@@ -1330,6 +1190,142 @@ impl WorkspaceView {
             // Esc does not leave focus mode — the modeline Focus
             // button (or its profile keybinding) toggles it.
             return ModeOutcome::Owned;
+        }
+
+        // Contextual C-c sequences (Emacs org-ctrl-c-ctrl-c /
+        // org-ctrl-c-star): intercepted before the global trie, like
+        // the TAB/RET table keys above, because their meaning
+        // depends on the caret — they are not global bindings.
+        // Emacs profile only; system users reach the same actions
+        // from the palette and context menus.
+        if profile.is_emacs()
+            && self.keymap.pending_len() == 1
+            && self.keymap.pending_chords() == vec![Chord::ctrl("c")]
+        {
+            let raw = crate::keymap::raw_chord(ks);
+            // C-c *'s second chord is the bare `*` key (the prefix
+            // Ctrl is already released); accept a held Ctrl too,
+            // and a Shift+8 that GPUI reports as `8` with a missing
+            // shift flag (key_char still says `*`).
+            let is_star = crate::keymap::is_star_chord(&raw)
+                || (raw.key == "8" && ks.key_char.as_deref() == Some("*"));
+            let contextual = if raw == Chord::ctrl("c") {
+                Some(true)
+            } else if is_star {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(is_ctrl_c_ctrl_c) = contextual {
+                self.keymap.reset();
+                self.clear_which_state();
+                self.repeat_mode = false;
+                self.repeat_cmd = None;
+                if is_ctrl_c_ctrl_c {
+                    self.org_ctrl_c_ctrl_c(cx);
+                } else {
+                    self.org_ctrl_c_star(cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return ModeOutcome::Consumed;
+            }
+        }
+
+        // C-u universal argument (Emacs profile): consumed by the
+        // next command (org-todo note forcing, agenda repeats).
+        // Digits accumulate while it is active.
+        if profile.is_emacs()
+            && ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && ks.key == "u"
+            && self.keymap.pending_len() == 0
+        {
+            self.prefix_arg = Some(match self.prefix_arg {
+                Some(p) => p.times_four(),
+                None => PrefixArg::Universal(4),
+            });
+            self.arm_prefix_which_delay(cx);
+            cx.stop_propagation();
+            return ModeOutcome::Consumed;
+        }
+        if profile.is_emacs()
+            && self.prefix_arg.is_some()
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && ks.key.len() == 1
+            && ks.key.chars().all(|c| c.is_ascii_digit())
+            && self.keymap.pending_len() == 0
+        {
+            // Digit argument: the editor's own insert is swallowed
+            // (Emacs semantics); the next command consumes it.
+            if let Ok(d) = ks.key.parse::<i64>() {
+                self.prefix_arg = Some(match self.prefix_arg {
+                    Some(p) => p.push_digit(d),
+                    None => PrefixArg::Numeric(d),
+                });
+            }
+            self.arm_prefix_which_delay(cx);
+            cx.stop_propagation();
+            return ModeOutcome::Consumed;
+        }
+
+        // When a prefix chord is pending (C-x …, C-c …), the next key
+        // must reach the trie even when it carries no modifiers
+        // (plain `b`, `1`, …) — normalize() drops those, which made
+        // every two-chord sequence unusable. Build the chord raw.
+        let chord_opt = if self.keymap.pending_len() > 0 {
+            Some(crate::keymap::raw_chord(ks))
+        } else {
+            normalize_for(ks, profile)
+        };
+        if let Some(chord) = chord_opt {
+            // M-x via bare Option-char (normalize covers alt + key_char).
+            match self.keymap.feed(chord.clone()) {
+                KeyOutcome::Command(cmd) => {
+                    self.clear_which_state();
+                    // Enter repeat-mode (with its repeat map) for
+                    // repeatable commands. exec_command also sets
+                    // this for command-palette invocations.
+                    let kind = match cmd {
+                        Cmd::EnlargeWindow
+                        | Cmd::ShrinkWindow
+                        | Cmd::EnlargeWindowHorizontally
+                        | Cmd::ShrinkWindowHorizontally => Some(RepeatKind::Resize),
+                        Cmd::OtherWindow | Cmd::PrevWindow | Cmd::NextBuffer | Cmd::PrevBuffer => {
+                            Some(RepeatKind::OtherWindow)
+                        }
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        self.repeat_mode = true;
+                        self.repeat_cmd = Some(cmd);
+                        self.repeat_kind = Some(kind);
+                    } else {
+                        self.repeat_mode = false;
+                        self.repeat_cmd = None;
+                        self.repeat_kind = None;
+                    }
+                    self.exec_command(cmd, window, cx);
+                    return ModeOutcome::Consumed;
+                }
+                KeyOutcome::Pending => {
+                    self.note_pending_started(cx);
+                    return ModeOutcome::Consumed;
+                }
+                KeyOutcome::Unhandled => {
+                    self.clear_which_state();
+                    // In the focused (read-only) agenda panel an
+                    // unbound completion must not leak into the
+                    // editor buffer behind the panel.
+                    if self.agenda.focused && self.agenda.open {
+                        cx.stop_propagation();
+                        return ModeOutcome::Consumed;
+                    }
+                }
+            }
         }
 
         ModeOutcome::Pass
