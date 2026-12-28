@@ -9,7 +9,9 @@ All notable changes to this project are documented in this file. The format foll
 
 The file is written in Org syntax, like the rest of the project documentation (=README.org=, =DEFERRED.org=). Each release is a second-level heading of the form =** [[compare:v<x.y.z>...v<x.y.z>][<x.y.z>]] -- date=, with the version wrapped in a =compare:= link, and =Added=, =Changed= and =Fixed= subsections. Newest releases come first; unreleased changes sit under the =Unreleased= heading.
 
-** [[compare:v0.10.0...HEAD][Unreleased]]
+** [[compare:v0.11.0...HEAD][Unreleased]]
+
+** [[compare:v0.10.0...v0.11.0][0.11.0]] -- 2026-12-28
 
 *** Added
 
@@ -41,6 +43,9 @@ The file is written in Org syntax, like the rest of the project documentation (=
 - Clocking commands follow Emacs, with the Emacs keys in the emacs profile (=org-clock-in= =C-c C-x C-i=, =org-clock-out= =C-c C-x C-o=, =org-clock-in-last= =C-c C-x C-x=, =org-clock-cancel= =C-c C-x C-q=, =org-clock-goto= =C-c C-x C-j=) and palette entries in every profile: in/out/cancel act on the entry at point (echoing when nothing is running there), in-last clocks back into the last task clocked into this session and goes to it, and goto opens the clocked task. =org-clock-in-out=, previously bound to =C-c C-x C-i=, now toggles from the palette and the inspector button only; Emacs has no toggle keybinding.
 - Write/save failures name the destination file and echo as a short error that starts with the os error (e.g. =os error 13: permission denied: /path/file.org=) instead of the temporary staging file name.
 - Up/Down now stop on the blank separator line between blocks instead of jumping over it (the gap between layout entries mapped to the previous block's last line). Vertical motion also always makes progress from a block boundary instead of stalling there.
+- Tables navigate like Emacs: Up/Down on the line next to a table steps into its nearest edge row, entering at the column under the caret; from the =#+TBLFM= line or a rule row, Up exits above the table and Down below it, instead of jumping over the whole table; Up from a blank line inside the table span lands on the table line above first.
+- Moving a subtree past the first or last sibling no longer glues the two onto one line when the buffer ends without a trailing newline.
+- Undo and redo now unfold every folded range their edit touches, so a change restored inside folded text is visible. A collapsed caret in a peer pane stays collapsed when a synced edit chain is applied.
 - The inspector's TODO and priority buttons re-resolve the entry under the caret against the live buffer when clicked, instead of applying the offset captured when the panel was last drawn. A buffer that changed between draw and click (an external reload, an edit from another pane) can no longer land the state or priority change on the wrong entry.
 - An external change to a dirty buffer now opens the changed-on-disk confirmation (yes/no/revert/help as clickable bold options) right away instead of only echoing a status line; the same options render in the save-time prompt. External changes to open files outside the agenda watcher root are also picked up by polling, so clean buffers reload without waiting for a save attempt.
 
