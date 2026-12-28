@@ -1,7 +1,13 @@
 use super::*;
-pub(crate) fn make_keymap(service: &OrgService) -> Keymap {
+/// Build the keymap for the current config: the profile defaults
+/// with the `[[keybinding]]` entries layered on top (all-or-nothing:
+/// on a validation error the result is the defaults alone and the
+/// report carries every problem for the diagnostic).
+pub(crate) fn make_keymap(service: &OrgService) -> (Keymap, KeybindingReport) {
     let cfg = service.config();
-    Keymap::new_for_profile(KeymapProfile::from_config(&cfg.keymap_profile))
+    let profile = KeymapProfile::from_config(&cfg.keymap_profile);
+    let (bindings, report) = crate::keymap::apply_user_keybindings(profile, &cfg.keybindings);
+    (Keymap::build(bindings, profile), report)
 }
 
 /// Contextual C-c sequences for which-key, by caret context, each

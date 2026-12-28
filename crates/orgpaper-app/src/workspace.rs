@@ -66,7 +66,8 @@ use crate::buffer::Buffer;
 use crate::datefmt::{DateInput, DateLocale, parse_date_input, timestamp_chip, weekday_abbr};
 use crate::editor::{EditorView, TableContext};
 use crate::keymap::{
-    Chord, Cmd, CmdArg, KeyOutcome, Keymap, KeymapProfile, chord_display_for, normalize_for,
+    Chord, Cmd, CmdArg, KeyOutcome, KeybindingReport, Keymap, KeymapProfile, chord_display_for,
+    normalize_for,
 };
 use crate::minibuffer::{Candidate, MiniMode, MinibufferView, Payload};
 use crate::scrollbar::ScrollbarVis;
@@ -430,6 +431,9 @@ impl WorkspaceView {
         });
         let minibuffer = cx.new(|mc| MinibufferView::new(theme, mc));
         let files = service.list_files();
+        // A bad [[keybinding]] entry leaves the trie on the profile
+        // defaults; the report echoes as a diagnostic below.
+        let (keymap, keybinding_report) = make_keymap(&service);
         let mut ws = WorkspaceView {
             service: service.clone(),
             theme,
@@ -504,7 +508,7 @@ impl WorkspaceView {
             focus_mode: false,
             source_mode: false,
             minibuffer,
-            keymap: make_keymap(&service),
+            keymap,
             spell_states: HashMap::new(),
             context_popup_custom: false,
             status: None,
@@ -638,6 +642,7 @@ impl WorkspaceView {
         ws.rebuild_sidebar_rows();
         ws.refresh_stats(cx);
         ws.echo_spell_diagnostics(cx);
+        ws.echo_keybinding_report(&keybinding_report, cx);
         // Service event bridge: poll the watcher on a timer.
         let svc = service.clone();
         cx.spawn(

@@ -29,6 +29,8 @@ mod display;
 pub use display::*;
 mod normalize;
 pub use normalize::*;
+mod user;
+pub use user::*;
 
 use std::collections::HashMap;
 

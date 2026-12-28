@@ -99,7 +99,14 @@ impl WorkspaceView {
                 self.pinned = self.service.pinned_docs();
                 self.line_numbers_global = cfg.line_numbers;
                 self.apply_line_numbers(cx);
-                self.keymap = make_keymap(&self.service);
+                // User keybindings are all-or-nothing: a validation
+                // error leaves the current keymap untouched and the
+                // report echoes instead.
+                let (keymap, keybinding_report) = make_keymap(&self.service);
+                let keybindings_ok = keybinding_report.is_clean();
+                if keybindings_ok {
+                    self.keymap = keymap;
+                }
                 // org_display_root is a startup-cached spelling of
                 // org_dir; when the new org_dir no longer contains
                 // it (the usual case after editing org_dir), Files
@@ -112,7 +119,10 @@ impl WorkspaceView {
                 }
                 self.refresh_files();
                 self.refresh_stats(cx);
-                self.set_status("Settings applied", cx);
+                if keybindings_ok {
+                    self.set_status("Settings applied", cx);
+                }
+                self.echo_keybinding_report(&keybinding_report, cx);
                 // New defaults/dictionaries apply to every buffer;
                 // bad spell_path entries echo in the error tone.
                 self.refresh_all_spell_states(cx);

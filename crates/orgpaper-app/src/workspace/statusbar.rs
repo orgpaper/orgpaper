@@ -85,6 +85,32 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Echo the keybinding validation report of a keymap build:
+    /// errors block the change (the keymap keeps its previous
+    /// bindings) and carry the full multi-line diagnostic as the
+    /// message tooltip, like the TOML parse failures; warnings only
+    /// inform.
+    pub(super) fn echo_keybinding_report(
+        &mut self,
+        report: &KeybindingReport,
+        cx: &mut Context<Self>,
+    ) {
+        if !report.errors.is_empty() {
+            let n = report.errors.len();
+            let detail = report.errors.join("\n");
+            self.set_status_error_with_detail(
+                format!(
+                    "Settings error: {n} keybinding {}; no user keybinding applied",
+                    if n == 1 { "error" } else { "errors" }
+                ),
+                detail,
+                cx,
+            );
+        } else if !report.warnings.is_empty() {
+            self.set_status(report.warnings.join("; "), cx);
+        }
+    }
+
     /// Echo-area error whose one-line summary is shown in the echo
     /// area and whose full text rides along as the message tooltip
     /// (settings parse failures: summary fits one line, the TOML
