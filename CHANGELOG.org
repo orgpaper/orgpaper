@@ -11,6 +11,11 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.11.0...HEAD][Unreleased]]
 
+*** Changed
+
+- The first-run =welcome.org= is written to =data_dir/orgpaper/= (=XDG_DATA_HOME/orgpaper= on Linux) instead of next to =init.org= in the configuration directory. On macOS the path is unchanged: =config_dir= and =data_dir= are both =~/Library/Application Support= there. Files generated earlier keep working; the old copy in the configuration directory is left in place (pre-v1, no migration).
+- The first run no longer opens =welcome.org= automatically: every launch starts on the scratch buffer, as before. The welcome document is still written on the first run and pinned in the sidebar, so it stays one click away without forcing itself on new users.
+
 ** [[compare:v0.10.0...v0.11.0][0.11.0]] -- 2026-12-28
 
 *** Added

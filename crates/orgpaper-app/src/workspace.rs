@@ -388,10 +388,7 @@ impl WorkspaceView {
         let core_cfg = service.core_config().clone();
         let startup_path: Option<PathBuf> = initial_file
             .clone()
-            .or_else(|| service.config().startup_doc.clone())
-            // First run (this launch created init.org): open the
-            // pinned welcome document instead of the scratch buffer.
-            .or_else(|| service.first_run_welcome());
+            .or_else(|| service.config().startup_doc.clone());
         let scratch = match &startup_path {
             Some(p) if p.is_file() => match service.read_file(p) {
                 Ok((text, hash)) => Buffer::from_file(0, canon_or(p.clone()), text, hash),

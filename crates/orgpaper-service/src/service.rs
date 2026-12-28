@@ -212,23 +212,20 @@ pub struct OrgService {
     /// browsing any directory): path -> ((mtime secs, mtime
     /// nanos, len), title). Invalidated by stamp mismatch.
     doc_title_cache: Mutex<HashMap<PathBuf, ((u64, u64, u64), Option<String>)>>,
-    /// Set only when this launch created `init.org` (first run):
-    /// the welcome document written next to it, to open at startup.
-    first_run_welcome: Option<PathBuf>,
 }
 
 impl OrgService {
     pub fn new(locations: Locations) -> Result<OrgService, String> {
         // A run that finds no init.org is the first run: load_config
-        // generates it, and we add + pin + open welcome.org next to it.
+        // generates it, and we write + pin welcome.org in the data
+        // directory. It stays pinned in the sidebar but is not opened
+        // automatically; the app starts on the scratch buffer.
         let first_run = !locations.init_file.exists();
         let config = load_config(&locations)?;
         locations.ensure_dirs()?;
-        let first_run_welcome = if first_run {
-            Some(crate::config::ensure_first_run_files(&locations, &config)?)
-        } else {
-            None
-        };
+        if first_run {
+            crate::config::ensure_first_run_files(&locations, &config)?;
+        }
         let index = Arc::new(Index::open(&locations.index_db)?);
         let platform = orgpaper_platform::platform();
         let spell = SpellService::load(
@@ -253,7 +250,6 @@ impl OrgService {
             frecency: Mutex::new(frecency),
             frecency_session: Mutex::new(HashMap::new()),
             doc_title_cache: Mutex::new(HashMap::new()),
-            first_run_welcome,
         })
     }
 
@@ -291,12 +287,6 @@ impl OrgService {
 
     pub fn locations(&self) -> &Locations {
         &self.locations
-    }
-
-    /// Welcome document to open when this launch was the first run
-    /// (it created `init.org`), else `None`.
-    pub fn first_run_welcome(&self) -> Option<PathBuf> {
-        self.first_run_welcome.clone()
     }
 
     /// Effective pinned files: `pinned_docs` from `init.org` first
@@ -619,10 +609,9 @@ mod tests {
             pinned_file: cfg_base.join("pinned.txt"),
         };
         // First run: init.org absent -> generated, welcome.org
-        // written next to it, pinned, and reported for opening.
+        // written and pinned.
         let svc = OrgService::new(loc.clone()).unwrap();
         let welcome = cfg_base.join("welcome.org");
-        assert_eq!(svc.first_run_welcome(), Some(welcome.clone()));
         assert!(welcome.exists());
         assert!(loc.init_file.exists());
         assert_eq!(svc.pinned_docs(), vec![welcome.clone()]);
@@ -644,7 +633,6 @@ mod tests {
         drop(svc);
         // Restart: no longer first run, pins still there.
         let svc = OrgService::new(loc.clone()).unwrap();
-        assert_eq!(svc.first_run_welcome(), None);
         assert_eq!(svc.pinned_docs(), vec![other]);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cfg_base);

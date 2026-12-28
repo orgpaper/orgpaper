@@ -496,8 +496,8 @@ pub struct Locations {
     /// Enchant-compatible personal dictionaries
     /// (`<config>/enchant/<Lang>.dic`), read alongside ours.
     pub enchant_dir: PathBuf,
-    /// First-run welcome document, written next to `init.org` when
-    /// `init.org` is first created (`config_dir/orgpaper/welcome.org`).
+    /// First-run welcome document, written when `init.org` is first
+    /// created (`data_dir/orgpaper/welcome.org`).
     pub welcome_file: PathBuf,
     /// Runtime-pinned files, one path per line, merged *after* the
     /// `pinned_docs` list from `init.org` (`config_dir/orgpaper/pinned.txt`).
@@ -514,7 +514,7 @@ impl Default for Locations {
             index_db: data_dir().join("index.sqlite"),
             spell_personal_dir: config_dir().join("spell"),
             enchant_dir: enchant_dir(),
-            welcome_file: config_dir().join("welcome.org"),
+            welcome_file: data_dir().join("welcome.org"),
             pinned_file: config_dir().join("pinned.txt"),
         }
     }
@@ -550,6 +550,7 @@ impl Locations {
             &self.init_file,
             &self.index_db,
             &self.spell_personal_dir,
+            &self.welcome_file,
         ] {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)
@@ -1170,9 +1171,10 @@ pub fn save_init_org(loc: &Locations) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", loc.init_file.display()))
 }
 
-/// First-run welcome document, written next to `init.org` when
-/// `init.org` is first created, pinned (in `pinned.txt`), and opened
-/// as the startup buffer so a new user lands on a guided tour.
+/// First-run welcome document, written to the data directory when
+/// `init.org` is first created and pinned (in `pinned.txt`) so a new
+/// user finds a guided tour in the sidebar. It is not opened
+/// automatically: the app starts on the scratch buffer.
 pub fn welcome_org() -> String {
     render_embedded(
         WELCOME_ORG_TEMPLATE,
@@ -1181,10 +1183,8 @@ pub fn welcome_org() -> String {
 }
 
 /// First-run companion to a freshly generated `init.org`: write
-/// `welcome.org` next to it (never overwriting an existing file)
-/// and pin it in `pinned.txt`. Returns the welcome path. Callers
-/// treat a run that created `init.org` as the first run and open
-/// the welcome document.
+/// `welcome.org` to the data directory (never overwriting an existing
+/// file) and pin it in `pinned.txt`. Returns the welcome path.
 pub fn ensure_first_run_files(loc: &Locations, cfg: &AppConfig) -> Result<PathBuf, String> {
     loc.ensure_dirs()?;
     if !loc.welcome_file.exists() {
