@@ -50,11 +50,23 @@ recent_files = {{ recent_files }}
 
 The keymap profile determines the keyboard shortcuts. =emacs= (the default) uses Emacs-style keys. =system= uses the platform convention: Cmd on macOS, Ctrl elsewhere. See the repository's =docs/keybindings.org= for the full table of both profiles.
 
-=sidebar_key= toggles the Files sidebar. =inspector_key= toggles the inspector. =agenda_key= opens the agenda dispatcher. None of them has a keybinding unless you set one here explicitly. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere).
+Custom keys go in =[[keybinding]]= tables: each table binds one registry command to one or more key sequences. =keys= takes a single sequence (=C-c C-t=) or a list of them (=["C-x C-s", "M-s"]=). Notation is Emacs (=C-c C-t=, =M-x=) or system (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere). =override = true= makes an entry authoritative for its command: every key the command has is replaced by the ones listed here. A TOML table must follow every bare key, so the active tables are written at the end of this file; do not uncomment the examples below here, or they would swallow the bare keys of the sections after them:
 
 #+begin_src toml
 keymap_profile = "{{ keymap_profile }}"
-{{ sidebar_key }}{{ inspector_key }}{{ agenda_key }}#+end_src
+# [[keybinding]]
+# command = "org-todo"
+# keys = "C-c C-t"
+#
+# [[keybinding]]
+# command = "save-buffer"
+# keys = ["C-x C-s", "M-s"]
+#
+# [[keybinding]]
+# command = "toggle-sidebar"
+# keys = "C-c s"
+# override = true
+#+end_src
 
 Save the file to apply changes. The save key follows the profile: =C-x C-s= (press =Crtl-X= and then =Ctrl-S=) in the Emacs profile, =Cmd+S= / =Ctrl+S= in the system profile. Once the profile is set, the rest of this file is edited with the keys of that profile.
 
@@ -202,6 +214,15 @@ TOML root keys must come before any table, so every bare key is above and the ta
 
 #+begin_src toml
 {{ agenda_commands }}#+end_src
+{% endif %}
+{% if keybindings %}
+
+* User keybindings
+
+Your =[[keybinding]]= tables, as written. Editing here edits the config.
+
+#+begin_src toml
+{{ keybindings }}#+end_src
 {% endif %}
 
 * Syntax highlighting

@@ -356,40 +356,14 @@ impl Keymap {
         self.profile
     }
 
-    /// Keymap for `profile`, plus the opt-in toggle sequences from
-    /// config — the agenda/sidebar/inspector keys bind *only* when
-    /// the user set them explicitly in `init.org` (`agenda_key` /
-    /// `sidebar_key` / `inspector_key`). With no explicit setting
-    /// there is no keybinding at all (the toggles remain available
-    /// from the modeline and the command palette).
-    pub fn new_for_profile(
-        profile: KeymapProfile,
-        agenda_seq: Option<Vec<Chord>>,
-        sidebar_seq: Option<Vec<Chord>>,
-        inspector_seq: Option<Vec<Chord>>,
-    ) -> Keymap {
-        let mut bindings: Vec<(Vec<Chord>, Cmd)> = bindings_for_profile(profile)
-            .into_iter()
-            .filter(|(_, cmd)| {
-                !matches!(
-                    cmd,
-                    Cmd::AgendaDispatch | Cmd::SidebarToggle | Cmd::InspectorToggle
-                )
-            })
-            .collect();
-        if let Some(seq) = agenda_seq {
-            bindings.push((seq, Cmd::AgendaDispatch));
-        }
-        if let Some(seq) = sidebar_seq {
-            bindings.push((seq, Cmd::SidebarToggle));
-        }
-        if let Some(seq) = inspector_seq {
-            bindings.push((seq, Cmd::InspectorToggle));
-        }
-        Keymap::build(bindings, profile)
+    /// Keymap for `profile`: the profile defaults only. User
+    /// keybindings from `[[keybinding]]` config entries are layered
+    /// on top by [`apply_user_keybindings`] before the build.
+    pub fn new_for_profile(profile: KeymapProfile) -> Keymap {
+        Keymap::build(bindings_for_profile(profile), profile)
     }
 
-    fn build(all: Vec<(Vec<Chord>, Cmd)>, profile: KeymapProfile) -> Keymap {
+    pub(crate) fn build(all: Vec<(Vec<Chord>, Cmd)>, profile: KeymapProfile) -> Keymap {
         let mut bindings = HashMap::new();
         let mut prefixes = HashMap::new();
         for (seq, cmd) in all {
@@ -571,21 +545,15 @@ mod tests {
     }
 
     #[test]
-    fn toggle_keys_bound_only_when_explicit() {
-        // No explicit config: C-c a/s/i must not toggle anything.
-        let mut km = Keymap::new_for_profile(KeymapProfile::Emacs, None, None, None);
-        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
-        assert_eq!(km.feed(Chord::new("s")), KeyOutcome::Unhandled);
-        // Explicit sidebar key binds; the others stay unbound.
-        let mut km =
-            Keymap::new_for_profile(KeymapProfile::Emacs, None, parse_key_seq("C-c s"), None);
-        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
-        assert_eq!(
-            km.feed(Chord::new("s")),
-            KeyOutcome::Command(Cmd::SidebarToggle)
-        );
-        assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
-        assert_eq!(km.feed(Chord::new("a")), KeyOutcome::Unhandled);
+    fn toggle_commands_have_no_profile_default_key() {
+        // The agenda/sidebar/inspector toggles bind exclusively
+        // through [[keybinding]] config entries: C-c a/s/i must not
+        // toggle anything in the profile defaults.
+        let mut km = Keymap::new_for_profile(KeymapProfile::Emacs);
+        for key in ["a", "s", "i"] {
+            assert_eq!(km.feed(Chord::ctrl("c")), KeyOutcome::Pending);
+            assert_eq!(km.feed(Chord::new(key)), KeyOutcome::Unhandled);
+        }
     }
 
     #[test]
@@ -755,7 +723,7 @@ mod tests {
     fn system_profiles_bindings_and_display() {
         // macOS: Cmd is primary, Ctrl+Tab still cycles buffers,
         // focus mode has no chord.
-        let mut mac = Keymap::new_for_profile(KeymapProfile::SystemMac, None, None, None);
+        let mut mac = Keymap::new_for_profile(KeymapProfile::SystemMac);
         assert_eq!(mac.feed(Chord::cmd("s")), KeyOutcome::Command(Cmd::Save));
         assert_eq!(
             mac.feed(Chord::cmd_shift("p")),
@@ -791,7 +759,7 @@ mod tests {
         );
         // Other platforms: Ctrl is primary, F11 toggles focus mode,
         // Ctrl+Y redoes, and Super is never claimed.
-        let mut other = Keymap::new_for_profile(KeymapProfile::SystemOther, None, None, None);
+        let mut other = Keymap::new_for_profile(KeymapProfile::SystemOther);
         assert_eq!(other.feed(Chord::ctrl("s")), KeyOutcome::Command(Cmd::Save));
         assert_eq!(
             other.feed(Chord::new("f11")),
@@ -926,7 +894,7 @@ mod tests {
             Some(Chord::ctrl("\\"))
         );
         // The normalized chords drive split-below / split-right.
-        let mut other = Keymap::new_for_profile(KeymapProfile::SystemOther, None, None, None);
+        let mut other = Keymap::new_for_profile(KeymapProfile::SystemOther);
         assert_eq!(
             other.feed(Chord::ctrl_shift("|")),
             KeyOutcome::Command(Cmd::SplitWindowBelow)
@@ -935,7 +903,7 @@ mod tests {
             other.feed(Chord::ctrl("\\")),
             KeyOutcome::Command(Cmd::SplitWindowRight)
         );
-        let mut mac = Keymap::new_for_profile(KeymapProfile::SystemMac, None, None, None);
+        let mut mac = Keymap::new_for_profile(KeymapProfile::SystemMac);
         assert_eq!(
             mac.feed(Chord::cmd_shift("|")),
             KeyOutcome::Command(Cmd::SplitWindowBelow)

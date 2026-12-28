@@ -182,6 +182,45 @@ impl AgendaCommandCfg {
     }
 }
 
+/// The `keys` value of a `[[keybinding]]` table: one key sequence
+/// as a string (`"C-c C-t"`) or several as a list
+/// (`["C-x C-s", "M-s"]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum KeySeqCfg {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl KeySeqCfg {
+    /// The sequences as a slice (the string form is one element).
+    pub fn as_slice(&self) -> &[String] {
+        match self {
+            KeySeqCfg::One(s) => std::slice::from_ref(s),
+            KeySeqCfg::Many(v) => v,
+        }
+    }
+}
+
+/// One `[[keybinding]]` table: bind a command from the registry to
+/// key sequences. The service stores the raw strings only; the app
+/// side (keymap) parses the notation, resolves the command name and
+/// validates the result against the profile defaults and the
+/// reserved keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeybindingCfg {
+    /// Registry command name (`org-todo`, `save-buffer`, ...).
+    pub command: String,
+    /// One key sequence or a list of them.
+    pub keys: KeySeqCfg,
+    /// Authoritative definition of the command's bindings: applying
+    /// this entry replaces every binding the command currently has
+    /// instead of adding to them.
+    #[serde(default)]
+    pub r#override: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureTemplateCfg {
     /// Single-key selector used by the capture(minibuffer) UI.
@@ -206,16 +245,6 @@ pub struct AppConfig {
     /// buffer has no file path (e.g. *scratch*). Default `$HOME`.
     #[serde(default = "default_find_file_dir", deserialize_with = "expand_tilde")]
     pub find_file_dir: PathBuf,
-    /// Key sequence toggling the sidebar. `None` (the default) means
-    /// no keybinding at all: the sidebar still toggles from the
-    /// modeline button and `M-x toggle-sidebar`. Only an explicit
-    /// value in `init.org` binds a key.
-    #[serde(default)]
-    pub sidebar_key: Option<String>,
-    /// Key sequence toggling the inspector (same opt-in rule as
-    /// `sidebar_key`).
-    #[serde(default)]
-    pub inspector_key: Option<String>,
     #[serde(default)]
     pub theme: ThemeChoice,
     /// Keybinding profile name: `emacs` (default) or `system`
@@ -223,6 +252,12 @@ pub struct AppConfig {
     /// `docs/keybindings.org` in the repository for the full table.
     #[serde(default = "default_keymap")]
     pub keymap_profile: String,
+    /// User keybindings (`[[keybinding]]` tables): bind registry
+    /// commands to key sequences on top of the profile defaults.
+    /// The service stores the raw entries; validation and
+    /// application live on the app side (keymap).
+    #[serde(default, rename = "keybinding", alias = "keybindings")]
+    pub keybindings: Vec<KeybindingCfg>,
     /// Start with global line numbers on (global-line-number-mode).
     #[serde(default)]
     pub line_numbers: bool,
@@ -252,11 +287,6 @@ pub struct AppConfig {
         deserialize_with = "expand_tilde_list"
     )]
     pub agenda_files: Vec<PathBuf>,
-    /// Agenda toggle key sequence. `None` (the default) means no
-    /// keybinding (same opt-in rule as `sidebar_key`); the agenda
-    /// still opens from the modeline button and `M-x org-agenda`.
-    #[serde(default)]
-    pub agenda_key: Option<String>,
     #[serde(default = "default_capture_templates")]
     pub capture_templates: Vec<CaptureTemplateCfg>,
     /// Custom agenda commands (`[[agenda_command]]` tables).
@@ -422,12 +452,10 @@ impl Default for AppConfig {
             org_dir: default_org_dir(),
             startup_doc: None,
             find_file_dir: default_find_file_dir(),
-            sidebar_key: None,
-            inspector_key: None,
             theme: ThemeChoice::default(),
             keymap_profile: default_keymap(),
+            keybindings: Vec::new(),
             agenda_files: default_agenda_files(),
-            agenda_key: None,
             line_numbers: false,
             spell_languages: default_spell_languages(),
             spell_path: Default::default(),
@@ -973,17 +1001,27 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         Some(p) => format!("startup_doc = {}\n", quoted(&tilde_display(p))),
         None => "# startup_doc = \"/path/to/startup.org\"\n".to_string(),
     };
-    // Sidebar/inspector/agenda keys have no binding unless the user
-    // sets one explicitly: render the active line only for `Some`,
-    // otherwise the commented-out example.
-    let key_line = |key: &str, val: &Option<String>, example: &str| -> String {
-        let pad = " ".repeat(14usize.saturating_sub(key.len()));
-        match val {
-            Some(v) => format!("{key}{pad}= {}\n", quoted(v)),
-            None => format!("# {key}{pad}= {}\n", quoted(example)),
-        }
-    };
     let agenda_files_toml = path_list(&cfg.agenda_files);
+
+    // Active user keybindings as [[keybinding]] tables. They are
+    // written at the end of the file with the other tables: a bare
+    // root key after a [[table]] header would land inside that
+    // table.
+    let mut keybindings_toml = String::new();
+    for kb in &cfg.keybindings {
+        keybindings_toml.push_str("\n[[keybinding]]\n");
+        keybindings_toml.push_str(&format!("command = {}\n", quoted(&kb.command)));
+        match &kb.keys {
+            KeySeqCfg::One(s) => keybindings_toml.push_str(&format!("keys = {}\n", quoted(s))),
+            KeySeqCfg::Many(v) => {
+                let items: Vec<String> = v.iter().map(|s| quoted(s)).collect();
+                keybindings_toml.push_str(&format!("keys = [{}]\n", items.join(", ")));
+            }
+        }
+        if kb.r#override {
+            keybindings_toml.push_str("override = true\n");
+        }
+    }
 
     // TODO block: the priority default is a bare root key, written
     // with the other bare keys; the [[todo]] tables go at the end
@@ -1127,18 +1165,6 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         capture_toml.push_str(&format!("template = {:?}\n\n", t.template));
     }
 
-    // Sidebar/inspector/agenda key examples follow the active profile:
-    // system notation on `system`, Emacs notation otherwise.
-    let (sidebar_ex, inspector_ex, agenda_ex) = if cfg.keymap_profile == "system" {
-        if cfg!(target_os = "macos") {
-            ("Cmd-B", "Cmd-I", "Cmd-Shift-A")
-        } else {
-            ("Ctrl-B", "Ctrl-I", "Ctrl-Shift-A")
-        }
-    } else {
-        ("C-c s", "C-c i", "C-c a")
-    };
-
     // Syntax-highlighting aliases: a `[syntax_aliases]` table at the end
     // (with the other tables, so every root key still precedes it), one
     // `"org-language" = "grammar"` line per entry so the map is easy to
@@ -1166,9 +1192,7 @@ pub fn render_init_org(cfg: &AppConfig) -> String {
         pinned_docs => path_list(&cfg.pinned_docs),
         recent_files => path_list(&cfg.recent_files),
         keymap_profile => cfg.keymap_profile.clone(),
-        sidebar_key => key_line("sidebar_key", &cfg.sidebar_key, sidebar_ex),
-        inspector_key => key_line("inspector_key", &cfg.inspector_key, inspector_ex),
-        agenda_key => key_line("agenda_key", &cfg.agenda_key, agenda_ex),
+        keybindings => keybindings_toml,
         spell_languages => one("spell_languages", &cfg.spell_languages),
         spell_path => one("spell_path", &cfg.spell_path),
         spell_save_languages => one("spell_save_languages", &cfg.spell_save_languages),
@@ -1557,11 +1581,10 @@ mod tests {
         // Home-relative defaults render with ~, not a baked $HOME.
         assert!(rendered.contains("org_dir = \"~/org\""), "{rendered}");
         assert!(rendered.contains("find_file_dir = \"~/\""), "{rendered}");
-        // Sidebar/inspector/agenda keys are opt-in: commented out by
-        // default, and parse back as None.
-        assert!(rendered.contains("# sidebar_key"), "{rendered}");
-        assert!(rendered.contains("# inspector_key"), "{rendered}");
-        assert!(rendered.contains("# agenda_key"), "{rendered}");
+        // User keybindings are opt-in: the template documents them
+        // with commented examples, and no active table is rendered
+        // for the default config.
+        assert!(rendered.contains("# [[keybinding]]"), "{rendered}");
         assert!(
             rendered.contains(
                 "Save the file to apply changes. The save key follows the profile: =C-x C-s="
@@ -1570,9 +1593,7 @@ mod tests {
         );
         let merged = merge_org_toml_blocks(&rendered);
         let reparsed: AppConfig = toml::from_str(&merged).unwrap();
-        assert_eq!(reparsed.sidebar_key, None);
-        assert_eq!(reparsed.inspector_key, None);
-        assert_eq!(reparsed.agenda_key, None);
+        assert!(reparsed.keybindings.is_empty());
         assert_eq!(reparsed.org_dir, AppConfig::default().org_dir);
         assert_eq!(reparsed.find_file_dir, AppConfig::default().find_file_dir);
         assert_eq!(reparsed.core.todo.len(), 1);
@@ -1580,16 +1601,57 @@ mod tests {
         assert_eq!(reparsed.core.priority_default, 'B');
         assert_eq!(reparsed.core.deadline_warning_days, 14);
         assert!(reparsed.spell_path.is_empty());
-        // Explicit keys render active and parse back.
+        // User keybindings render as [[keybinding]] tables at the
+        // end of the file (string and list keys, override) and
+        // parse back unchanged.
         let mut cfg = AppConfig::default();
-        cfg.sidebar_key = Some("C-c s".to_string());
+        cfg.keybindings = vec![
+            KeybindingCfg {
+                command: "org-todo".to_string(),
+                keys: KeySeqCfg::One("C-c C-t".to_string()),
+                r#override: false,
+            },
+            KeybindingCfg {
+                command: "save-buffer".to_string(),
+                keys: KeySeqCfg::Many(vec!["C-x C-s".to_string(), "M-s".to_string()]),
+                r#override: true,
+            },
+        ];
         let rendered2 = render_init_org(&cfg);
-        assert!(
-            rendered2.contains("sidebar_key   = \"C-c s\""),
-            "{rendered2}"
-        );
+        assert!(rendered2.contains("[[keybinding]]"), "{rendered2}");
+        assert!(rendered2.contains("* User keybindings"), "{rendered2}");
         let reparsed2: AppConfig = toml::from_str(&merge_org_toml_blocks(&rendered2)).unwrap();
-        assert_eq!(reparsed2.sidebar_key.as_deref(), Some("C-c s"));
+        assert_eq!(reparsed2.keybindings.len(), 2);
+        assert_eq!(reparsed2.keybindings[0].command, "org-todo");
+        assert_eq!(reparsed2.keybindings[0].keys.as_slice(), ["C-c C-t"]);
+        assert!(!reparsed2.keybindings[0].r#override);
+        assert_eq!(reparsed2.keybindings[1].command, "save-buffer");
+        assert_eq!(reparsed2.keybindings[1].keys.as_slice(), ["C-x C-s", "M-s"]);
+        assert!(reparsed2.keybindings[1].r#override);
+    }
+
+    #[test]
+    fn keybinding_tables_parse_string_and_list_keys() {
+        let cfg: AppConfig = toml::from_str(
+            "[[keybinding]]\ncommand = \"org-todo\"\nkeys = \"C-c C-t\"\n\n[[keybinding]]\ncommand = \"save-buffer\"\nkeys = [\"C-x C-s\", \"M-s\"]\n\n[[keybinding]]\ncommand = \"toggle-sidebar\"\nkeys = \"C-c s\"\noverride = true\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.keybindings.len(), 3);
+        assert_eq!(cfg.keybindings[0].command, "org-todo");
+        assert_eq!(cfg.keybindings[0].keys.as_slice(), ["C-c C-t"]);
+        assert!(!cfg.keybindings[0].r#override);
+        assert_eq!(cfg.keybindings[1].keys.as_slice(), ["C-x C-s", "M-s"]);
+        assert_eq!(cfg.keybindings[2].command, "toggle-sidebar");
+        assert!(cfg.keybindings[2].r#override);
+        // The plural alias works too, and an unknown field is an
+        // error (the table is strict, like the other [[...]] tables).
+        let aliased: AppConfig =
+            toml::from_str("[[keybindings]]\ncommand = \"undo\"\nkeys = \"C-x u\"\n").unwrap();
+        assert_eq!(aliased.keybindings.len(), 1);
+        let bad = toml::from_str::<AppConfig>(
+            "[[keybinding]]\ncommand = \"undo\"\nkeys = \"C-x u\"\nnope = true\n",
+        );
+        assert!(bad.is_err());
     }
 
     #[test]
@@ -1720,7 +1782,7 @@ mod tests {
 
     #[test]
     fn agenda_commands_parse_block_and_upcoming() {
-        let text = "#+begin_src toml\norg_dir = \"/tmp/opencode/agenda-manual-test/org\"\nagenda_files = [\"inbox.org\", \"projects.org\"]\nagenda_span = \"week\"\nagenda_key = \"C-c a\"\n\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
+        let text = "#+begin_src toml\norg_dir = \"/tmp/opencode/agenda-manual-test/org\"\nagenda_files = [\"inbox.org\", \"projects.org\"]\nagenda_span = \"week\"\n\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
         let merged = merge_org_toml_blocks(text);
         let cfg: AppConfig = toml::from_str(&merged).unwrap();
         let keys: Vec<&str> = cfg.agenda_commands.iter().map(|c| c.key.as_str()).collect();

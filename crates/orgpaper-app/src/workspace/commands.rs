@@ -1,20 +1,7 @@
 use super::*;
 pub(crate) fn make_keymap(service: &OrgService) -> Keymap {
     let cfg = service.config();
-    // Opt-in keys only: an unset sidebar/inspector/agenda key means
-    // no keybinding (modeline buttons and the palette still work).
-    Keymap::new_for_profile(
-        KeymapProfile::from_config(&cfg.keymap_profile),
-        cfg.agenda_key
-            .as_deref()
-            .and_then(crate::keymap::parse_key_seq),
-        cfg.sidebar_key
-            .as_deref()
-            .and_then(crate::keymap::parse_key_seq),
-        cfg.inspector_key
-            .as_deref()
-            .and_then(crate::keymap::parse_key_seq),
-    )
+    Keymap::new_for_profile(KeymapProfile::from_config(&cfg.keymap_profile))
 }
 
 /// Contextual C-c sequences for which-key, by caret context, each
@@ -48,9 +35,9 @@ pub(crate) fn contextual_c_c_completions(ctx: Option<TableContext>) -> Vec<(Vec<
 
 /// Commands that always appear in the command palette even when
 /// they have no keybinding (the line-number toggles never do; the
-/// agenda/sidebar/inspector toggles only when explicitly configured
-/// — in that case they already appear from the bindings list, with
-/// their keys, and are filtered out here by `seen`). Archive has no
+/// agenda/sidebar/inspector toggles only through a [[keybinding]]
+/// entry — in that case they already appear from the bindings list,
+/// with their keys, and are filtered out here by `seen`). Archive has no
 /// chord in either profile, so it comes from here. In the system
 /// profile the Emacs-only chords (schedule/deadline/clock/refile,
 /// mark exchange, window resizing, ...) are unbound, so they are
@@ -1120,7 +1107,7 @@ mod contextual_completions_tests {
 
     #[test]
     pub(crate) fn palette_always_lists_unbound_toggles() {
-        // Nothing bound (no explicit *_key in init.org): all three
+        // Nothing bound (no [[keybinding]] entries): all three
         // toggles still listed in the palette, without a keybinding.
         let cmds = palette_always_commands(&[], KeymapProfile::Emacs);
         for cmd in [

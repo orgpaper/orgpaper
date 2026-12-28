@@ -88,12 +88,10 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
         ),
         (vec![C::ctrl("x"), C::new("v")], Cmd::ShrinkWindow),
         (vec![C::ctrl("x"), C::shift("+")], Cmd::BalanceWindows),
-        // Agenda/sidebar/inspector keys for Keymap::new(); the
-        // workspace builds via new_for_profile, which binds these
-        // only when explicitly set in config.
-        (vec![C::ctrl("c"), C::new("a")], Cmd::AgendaDispatch),
-        (vec![C::ctrl("c"), C::new("s")], Cmd::SidebarToggle),
-        (vec![C::ctrl("c"), C::new("i")], Cmd::InspectorToggle),
+        // The agenda/sidebar/inspector toggles have no profile
+        // default: they are bound exclusively through [[keybinding]]
+        // config entries (and stay reachable from the modeline and
+        // the command palette without one).
     ]
 }
 

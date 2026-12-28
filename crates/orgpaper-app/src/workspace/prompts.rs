@@ -242,10 +242,9 @@ impl WorkspaceView {
         ));
         // Commands with no keybinding still belong in M-x: the
         // line-number toggles never have one, and the
-        // agenda/sidebar/inspector toggles have one only when the
-        // user set agenda_key/sidebar_key/inspector_key explicitly
-        // (then they already appear above, with their keys, and are
-        // not duplicated here).
+        // agenda/sidebar/inspector toggles have one only through a
+        // [[keybinding]] entry (then they already appear above,
+        // with their keys, and are not duplicated here).
         for cmd in palette_always_commands(&seen, profile) {
             let (name, desc) = cmd_info(cmd);
             cands.push(Candidate::new(
