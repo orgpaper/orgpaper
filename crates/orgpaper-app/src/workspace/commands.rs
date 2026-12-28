@@ -160,7 +160,7 @@ impl WorkspaceView {
         let ed = self.focused_editor();
         let (path, text, caret) = {
             let b = &ed.read(cx).buffer;
-            (b.path.clone(), b.text.clone(), b.cursor())
+            (b.path.clone(), b.snapshot(), b.cursor())
         };
         let path = path.unwrap_or_else(|| PathBuf::from("scratch.org"));
         let cfg = self.service.core_config();
@@ -181,12 +181,12 @@ impl WorkspaceView {
     ) {
         self.open_file(&r.file, None, cx);
         let ed = self.focused_editor();
-        let text = ed.read(cx).buffer.text.clone();
+        let text = ed.read(cx).buffer.snapshot();
         let cfg = self.service.effective_core_config(&r.file, &text);
         let entries = orgpaper_core::model::parse_entries(&text, &r.file, &cfg);
         let start = r.resolve(&entries).map(|e| e.start).unwrap_or(r.start);
         ed.update(cx, |e, ecx| {
-            e.buffer.collapse(start.min(e.buffer.text.len()));
+            e.buffer.collapse(start.min(e.buffer.len()));
             ecx.notify();
         });
         self.focus_editor_view(window, cx);
@@ -276,20 +276,28 @@ impl WorkspaceView {
                 match target {
                     None => self.set_status("No last clocked task", cx),
                     Some(r) => {
+                        let _ = self.save_first_buffers_of(&r.file, cx);
                         let resolved =
                             self.service.read_file(&r.file).ok().and_then(|(text, _)| {
+                                let before = text.clone();
                                 let cfg = self.service.effective_core_config(&r.file, &text);
                                 let entries =
                                     orgpaper_core::model::parse_entries(&text, &r.file, &cfg);
-                                r.resolve(&entries).map(|e| e.start)
+                                r.resolve(&entries).map(|e| (e.start, before))
                             });
                         match resolved {
-                            Some(start) => {
+                            Some((start, before)) => {
                                 let now = self.service.now();
                                 match self.service.op_clock_in(&r.file, start, now) {
-                                    Ok(_) => {
+                                    Ok(edited) => {
                                         self.last_clocked = Some(r.clone());
-                                        self.reload_buffers_of(&r.file, cx);
+                                        self.record_and_apply_service_edit(
+                                            &r.file,
+                                            &before,
+                                            &edited,
+                                            "clock change",
+                                            cx,
+                                        );
                                         self.refresh_running_clocks(cx);
                                         self.goto_entry_ref(&r, window, cx);
                                         self.set_status(
@@ -600,7 +608,7 @@ impl WorkspaceView {
         let (text, path) = {
             let b = &ed.read(cx).buffer;
             (
-                b.text.clone(),
+                b.snapshot(),
                 b.path
                     .clone()
                     .unwrap_or_else(|| PathBuf::from("scratch.org")),

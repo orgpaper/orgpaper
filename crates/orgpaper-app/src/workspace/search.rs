@@ -107,7 +107,7 @@ impl WorkspaceView {
             return;
         }
         let ed = self.focused_editor();
-        let text = ed.read(cx).buffer.text.clone();
+        let text = ed.read(cx).buffer.snapshot();
         let found = find_search_match(
             &text,
             &query,
@@ -221,12 +221,12 @@ impl WorkspaceView {
     pub(super) fn jump_to_search(&mut self, search: &Option<SearchOption>, cx: &mut Context<Self>) {
         let target = match search {
             Some(SearchOption::Heading(h)) if !h.is_empty() => {
-                let text = self.focused_editor().read(cx).buffer.text.clone();
+                let text = self.focused_editor().read(cx).buffer.snapshot();
                 let doc = orgcst::parse_with(&text, &self.service.config().core.parse_config());
                 orgpaper_core::link::find_heading(&doc, h)
             }
             Some(s) => {
-                let text = self.focused_editor().read(cx).buffer.text.clone();
+                let text = self.focused_editor().read(cx).buffer.snapshot();
                 let doc = orgcst::parse_with(&text, &self.service.config().core.parse_config());
                 orgpaper_core::link::find_by_search(&doc, s)
             }

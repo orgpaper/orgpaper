@@ -6,6 +6,7 @@ impl WorkspaceView {
         hit: &AgendaHit,
         window: &mut Window,
         cx: &mut Context<Self>,
+        label: &str,
         f: F,
     ) -> bool
     where
@@ -15,16 +16,9 @@ impl WorkspaceView {
         // the on-disk op sees the buffer's text (archive/refile
         // precedent in this workspace).
         let file = hit.entry_ref.file.clone();
-        for ed in self.editors.clone() {
-            if ed.read(cx).buffer.path.as_deref() == Some(file.as_path())
-                && ed.read(cx).buffer.is_dirty()
-            {
-                if let Err(e) = ed.update(cx, |e2, _| e2.save()) {
-                    self.set_status(e, cx);
-                    return false;
-                }
-                self.sync_buffer_saved(ed.read(cx).buffer.id, 0, cx);
-            }
+        if let Err(e) = self.save_first_buffers_of(&file, cx) {
+            self.set_status(e, cx);
+            return false;
         }
         let before = match self.service.read_file(&file) {
             Ok((t, _)) => t,
@@ -53,15 +47,8 @@ impl WorkspaceView {
         let ok = match f(&self.service, &file, resolved_start) {
             Ok(edited) => {
                 if edited.text != before {
-                    self.agenda
-                        .undo_stack
-                        .push((file.clone(), before, edited.text.clone()));
-                    if self.agenda.undo_stack.len() > 32 {
-                        self.agenda.undo_stack.remove(0);
-                    }
+                    self.record_and_apply_service_edit(&file, &before, &edited, label, cx);
                 }
-                // Reload open buffers of the file.
-                self.reload_buffers_of(&file, cx);
                 self.refresh_agenda_hits_inner(Some(mark));
                 // Clock in/out/cancel change the running-clock set:
                 // refresh it now so the modeline chip appears or
@@ -146,7 +133,7 @@ impl WorkspaceView {
             None => {
                 let now = self.service.now();
                 let st = state.clone();
-                self.agenda_apply_op(hit, window, cx, move |svc, path, s| {
+                self.agenda_apply_op(hit, window, cx, "TODO change", move |svc, path, s| {
                     svc.op_set_todo_with_note(path, s, st.as_deref(), None, now)
                 });
             }
@@ -588,13 +575,8 @@ impl WorkspaceView {
         let now = self.service.now();
         // Save-first any open dirty buffers in the target files.
         let files: HashSet<PathBuf> = hits.iter().map(|h| h.entry_ref.file.clone()).collect();
-        for ed in self.editors.clone() {
-            let p = ed.read(cx).buffer.path.clone();
-            if let Some(p) = &p {
-                if files.contains(p) && ed.read(cx).buffer.is_dirty() {
-                    let _ = ed.update(cx, |e, _| e.save());
-                }
-            }
+        for f in &files {
+            let _ = self.save_first_buffers_of(f, cx);
         }
         // Descending order per file so offsets stay valid while we
         // rewrite each file from its latest text.
@@ -632,6 +614,7 @@ impl WorkspaceView {
                 })
                 .collect();
             resolved.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
+            let mut all_hops: Vec<orgcst::EditSet> = Vec::new();
             for (_h, start) in &resolved {
                 match orgpaper_core::ops::set_todo_with_note(
                     &text,
@@ -642,7 +625,10 @@ impl WorkspaceView {
                     None,
                     now,
                 ) {
-                    Ok(e) => text = e.text,
+                    Ok(e) => {
+                        all_hops.extend(e.hops);
+                        text = e.text;
+                    }
                     Err(_) => failures += 1,
                 }
             }
@@ -650,26 +636,20 @@ impl WorkspaceView {
                 if let Ok((cur, hash)) = self.service.read_file(&file) {
                     if cur == before_file {
                         let _ = self.service.write_file(&file, &text, Some(hash));
-                        self.agenda
-                            .undo_stack
-                            .push((file.clone(), before_file, text.clone()));
+                        let edited = orgpaper_core::ops::Edited {
+                            hops: all_hops,
+                            text: text.clone(),
+                        };
+                        self.record_and_apply_service_edit(
+                            &file,
+                            &before_file,
+                            &edited,
+                            "bulk TODO change",
+                            cx,
+                        );
                     }
                 }
             }
-        }
-        self.reload_buffers_of(
-            &hits
-                .first()
-                .map(|h| h.entry_ref.file.clone())
-                .unwrap_or_default(),
-            cx,
-        );
-        for f in hits
-            .iter()
-            .map(|h| h.entry_ref.file.clone())
-            .collect::<HashSet<_>>()
-        {
-            self.reload_buffers_of(&f, cx);
         }
         self.refresh_agenda_hits();
         if failures > 0 {
@@ -682,7 +662,6 @@ impl WorkspaceView {
     }
 
     pub(crate) fn agenda_bulk_archive(&mut self, hits: &[AgendaHit], cx: &mut Context<Self>) {
-        let mut last_file: Option<PathBuf> = None;
         let mut archived = 0usize;
         for h in hits {
             let file = h.entry_ref.file.clone();
@@ -698,18 +677,19 @@ impl WorkspaceView {
                 Ok(_) => {
                     archived += 1;
                     if let Ok((after, _)) = self.service.read_file(&file) {
-                        self.agenda.undo_stack.push((file.clone(), before, after));
+                        self.record_snapshot(
+                            vec![(file.clone(), before, after)],
+                            "archive entry",
+                            &file,
+                            cx,
+                        );
                     }
-                    last_file = Some(file);
                 }
                 Err(e) => {
                     self.set_status(e, cx);
                     break;
                 }
             }
-        }
-        if let Some(f) = &last_file {
-            self.reload_buffers_of(f, cx);
         }
         self.refresh_agenda_hits();
         if archived > 0 && archived == hits.len() {

@@ -156,14 +156,24 @@ impl WorkspaceView {
                 }
                 ConfirmKind::AgendaKill { hit } => {
                     if yes {
-                        self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
-                            svc.op_kill_entry(path, s)
-                        });
+                        self.agenda_apply_op(
+                            &hit,
+                            window,
+                            cx,
+                            "kill entry",
+                            move |svc, path, s| svc.op_kill_entry(path, s),
+                        );
                     }
                 }
                 ConfirmKind::AgendaArchive { hit } => {
                     if yes {
                         let file = hit.entry_ref.file.clone();
+                        let _ = self.save_first_buffers_of(&file, cx);
+                        let before = self
+                            .service
+                            .read_file(&file)
+                            .map(|(t, _)| t)
+                            .unwrap_or_default();
                         match self.service.archive_entry(
                             &file,
                             hit.entry_ref.start,
@@ -171,7 +181,14 @@ impl WorkspaceView {
                         ) {
                             Ok(p) => {
                                 self.set_status(format!("Archived to {}", p.display()), cx);
-                                self.reload_buffers_of(&file, cx);
+                                if let Ok((after, _)) = self.service.read_file(&file) {
+                                    self.record_snapshot(
+                                        vec![(file.clone(), before, after)],
+                                        "archive entry",
+                                        &file,
+                                        cx,
+                                    );
+                                }
                                 self.refresh_agenda_hits();
                             }
                             Err(e) => self.set_status(e, cx),

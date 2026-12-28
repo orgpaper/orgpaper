@@ -85,14 +85,18 @@ impl EditorView {
             return;
         }
         let caret = self.buffer.cursor();
-        let line_start = self.buffer.text[..caret]
+        let line_start = self
+            .buffer
+            .slice_to_string(..caret)
             .rfind('\n')
             .map(|i| i + 1)
             .unwrap_or(0);
-        let line_end = self.buffer.text[caret..]
+        let line_end = self
+            .buffer
+            .slice_to_string(caret..)
             .find('\n')
             .map(|i| caret + i)
-            .unwrap_or(self.buffer.text.len());
+            .unwrap_or(self.buffer.len());
         if line_start < line_end {
             self.kill_range(line_start, line_end, cx);
         } else {
@@ -106,7 +110,7 @@ impl EditorView {
         if end <= start {
             return;
         }
-        let killed = self.buffer.text[start..end].to_string();
+        let killed = self.buffer.slice_to_string(start..end);
         let append = self.last_was_kill;
         self.arm_goggle();
         self.buffer.replace_range(start, end, "", Group::New);
@@ -126,7 +130,7 @@ impl EditorView {
     pub fn kill_line(&mut self, cx: &mut Context<Self>) {
         let caret = self.buffer.cursor();
         let cell_end = self.table_cell_at_caret().map(|(_, _, _, (_, end))| end);
-        if let Some((start, end)) = kill_line_range(&self.buffer.text, caret, cell_end) {
+        if let Some((start, end)) = kill_line_range(&self.buffer.snapshot(), caret, cell_end) {
             self.kill_range(start, end, cx);
         }
     }
@@ -134,10 +138,10 @@ impl EditorView {
     pub fn kill_word(&mut self, forward: bool, cx: &mut Context<Self>) {
         let caret = self.buffer.cursor();
         if forward {
-            let end = word_forward_pos(&self.buffer.text, caret);
+            let end = word_forward_pos(&self.buffer.snapshot(), caret);
             self.kill_range(caret, end, cx);
         } else {
-            let start = word_backward_pos(&self.buffer.text, caret);
+            let start = word_backward_pos(&self.buffer.snapshot(), caret);
             self.kill_range(start, caret, cx);
         }
     }
@@ -155,7 +159,7 @@ impl EditorView {
     pub fn copy_region(&mut self, cx: &mut Context<Self>) {
         let (a, b) = self.buffer.selection_range();
         if a < b {
-            let text = self.buffer.text[a..b].to_string();
+            let text = self.buffer.slice_to_string(a..b);
             ring_push(text.clone(), false);
             set_clipboard(cx, &text);
             self.last_was_kill = false;
@@ -214,7 +218,7 @@ impl EditorView {
         // line it swaps the last two characters of the line; at the
         // start of a line it swaps the first two characters.
         let caret = self.buffer.cursor();
-        let text = &self.buffer.text;
+        let text = self.buffer.snapshot();
         if text.is_empty() {
             return;
         }
@@ -228,27 +232,27 @@ impl EditorView {
             if caret == line_start {
                 return;
             }
-            let p1 = prev_grapheme_boundary(text, caret);
+            let p1 = prev_grapheme_boundary(&text, caret);
             if p1 <= line_start {
                 return;
             }
-            let p2 = prev_grapheme_boundary(text, p1);
+            let p2 = prev_grapheme_boundary(&text, p1);
             if p2 < line_start {
                 return;
             }
             (p2, p1, caret)
         } else if caret <= line_start {
             // Start of line: swap the first two graphemes.
-            let n1 = next_grapheme_boundary(text, caret);
+            let n1 = next_grapheme_boundary(&text, caret);
             if n1 >= line_end {
                 return;
             }
-            let n2 = next_grapheme_boundary(text, n1);
+            let n2 = next_grapheme_boundary(&text, n1);
             (caret, n1, n2)
         } else {
             // Middle of line: swap grapheme before and after point.
-            let p1 = prev_grapheme_boundary(text, caret);
-            let n1 = next_grapheme_boundary(text, caret);
+            let p1 = prev_grapheme_boundary(&text, caret);
+            let n1 = next_grapheme_boundary(&text, caret);
             if n1 > line_end {
                 return;
             }
@@ -272,7 +276,7 @@ impl EditorView {
     /// M-t: transpose the words before/after point.
     pub fn transpose_words(&mut self, cx: &mut Context<Self>) {
         let caret = self.buffer.cursor();
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         // Emacs: with no word after point (end of line/buffer), the
         // last two words of the line/buffer are transposed.
         let Some((ws, we)) = word_range_after(&text, caret).or_else(|| {
@@ -310,7 +314,7 @@ impl EditorView {
     /// text. Headings/tables/src blocks stay untouched.
     pub fn fill_paragraph(&mut self, cx: &mut Context<Self>) {
         let caret = self.buffer.cursor();
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let (line_start, line_end) = line_range_at(&text, caret);
         // Never rewrap inside a src/example block.
         {

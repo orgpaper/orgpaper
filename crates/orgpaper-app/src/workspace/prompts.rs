@@ -57,7 +57,7 @@ impl WorkspaceView {
         let (text, caret, path) = {
             let e = ed.read(cx);
             (
-                e.buffer.text.clone(),
+                e.buffer.snapshot(),
                 e.buffer.cursor(),
                 e.buffer
                     .path
@@ -275,7 +275,8 @@ impl WorkspaceView {
                     Payload::BufferId(b.id),
                 )
                 .with_aux(
-                    orgpaper_service::config::doc_title_from_text(&b.text).unwrap_or_default(),
+                    orgpaper_service::config::doc_title_from_text(&b.snapshot())
+                        .unwrap_or_default(),
                 )
             })
             .collect();
@@ -820,7 +821,7 @@ impl WorkspaceView {
                 self.open_file(&file, None, cx);
                 let ed = self.focused_editor();
                 ed.update(cx, |e, ecx| {
-                    e.buffer.collapse(start.min(e.buffer.text.len()));
+                    e.buffer.collapse(start.min(e.buffer.len()));
                     ecx.notify();
                 });
                 self.focus_editor_view(window, cx);

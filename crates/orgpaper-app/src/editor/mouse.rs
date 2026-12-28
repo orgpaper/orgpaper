@@ -26,7 +26,7 @@ impl EditorView {
                     LayoutEntry::Text(t) => {
                         let y_in_line = cy - top;
                         Some(crate::buffer::clamp_boundary(
-                            &self.buffer.text,
+                            &self.buffer.snapshot(),
                             t.src_for_position(cx_rel, y_in_line),
                         ))
                     }
@@ -66,7 +66,7 @@ impl EditorView {
                                                 ranges.get(col.min(ranges.len().saturating_sub(1)))
                                             {
                                                 return Some(crate::buffer::clamp_boundary(
-                                                    &self.buffer.text,
+                                                    &self.buffer.snapshot(),
                                                     *rs,
                                                 ));
                                             }
@@ -92,7 +92,7 @@ impl EditorView {
                                     // visible text would shift the
                                     // caret by the marker widths.
                                     {
-                                        let text = &self.buffer.text;
+                                        let text = self.buffer.snapshot();
                                         let s0 = text[..rs].rfind('|').map(|i| i + 1).unwrap_or(rs);
                                         let e0 = text[re..].find('|').map(|i| re + i).unwrap_or(re);
                                         let caret_now = self.buffer.cursor();
@@ -104,7 +104,7 @@ impl EditorView {
                                             // click maps through the
                                             // text as laid out.
                                             let (ds, de) = active_cell_range(
-                                                text,
+                                                &text,
                                                 (s0, e0),
                                                 (rs, re),
                                                 rs,
@@ -142,7 +142,7 @@ impl EditorView {
                                                     .closest_index_for_x(px(local_x))
                                                     .min(le - ls);
                                                 return Some(crate::buffer::clamp_boundary(
-                                                    &self.buffer.text,
+                                                    &self.buffer.snapshot(),
                                                     ds + ls + local,
                                                 ));
                                             }
@@ -166,7 +166,7 @@ impl EditorView {
                                                 .closest_index_for_x(px(local_x))
                                                 .min(de - ds);
                                             return Some(crate::buffer::clamp_boundary(
-                                                &self.buffer.text,
+                                                &self.buffer.snapshot(),
                                                 ds + local,
                                             ));
                                         }
@@ -175,12 +175,13 @@ impl EditorView {
                                     // (markup markers hidden, as
                                     // painted) and the visual line
                                     // under the click.
-                                    let cell_text =
-                                        row.cells.get(col).cloned().unwrap_or_else(|| {
-                                            self.buffer.text[rs..re].to_string()
-                                        });
+                                    let cell_text = row
+                                        .cells
+                                        .get(col)
+                                        .cloned()
+                                        .unwrap_or_else(|| self.buffer.slice_to_string(rs..re));
                                     let (segs, _) = cell_styled_segments(
-                                        &self.buffer.text,
+                                        &self.buffer.snapshot(),
                                         Some((rs, re)),
                                         &cell_text,
                                         &tv.markups,
@@ -238,7 +239,7 @@ impl EditorView {
                                     let src =
                                         cell_visible_to_src(&segs, ls + local).min(re).max(rs);
                                     return Some(crate::buffer::clamp_boundary(
-                                        &self.buffer.text,
+                                        &self.buffer.snapshot(),
                                         src,
                                     ));
                                 }
@@ -258,7 +259,7 @@ impl EditorView {
                                     .and_then(|v| v.as_ref())
                                     .and_then(|ranges| ranges.last())
                             })
-                            .map(|(_, re)| crate::buffer::clamp_boundary(&self.buffer.text, *re))
+                            .map(|(_, re)| self.buffer.clamp_boundary(*re))
                             .or_else(|| Some(tv.grid.rows.first().map(|r| r.range.0).unwrap_or(0)))
                     }
                     LayoutEntry::Image { src_line_start, .. } => Some(*src_line_start),
@@ -267,7 +268,7 @@ impl EditorView {
         }
         // Below the end: end of buffer (snapped out of a trailing
         // fold whose last lines have no entries).
-        Some(self.snap_forward(self.buffer.text.len()))
+        Some(self.snap_forward(self.buffer.len()))
     }
 
     pub(super) fn fold_at(&self, pos: Point<Pixels>) -> Option<usize> {
@@ -337,8 +338,8 @@ impl EditorView {
     /// logical line when the offset is not inside any cell.
     pub(super) fn click_unit_range(&self, unit: ClickDragUnit, off: usize) -> (usize, usize) {
         match unit {
-            ClickDragUnit::Word => word_range_at(&self.buffer.text, off),
-            ClickDragUnit::Line => line_range_at(&self.buffer.text, off),
+            ClickDragUnit::Word => word_range_at(&self.buffer.snapshot(), off),
+            ClickDragUnit::Line => line_range_at(&self.buffer.snapshot(), off),
             ClickDragUnit::Cell => {
                 if let Some(cache) = self.last_layout.as_ref() {
                     // Cells are disjoint and roughly ordered; pick
@@ -349,7 +350,7 @@ impl EditorView {
                         }
                     }
                 }
-                line_range_at(&self.buffer.text, off)
+                line_range_at(&self.buffer.snapshot(), off)
             }
         }
     }
@@ -455,7 +456,7 @@ impl EditorView {
                 } else {
                     match self.register_click(off) {
                         2 => {
-                            let (ws, we) = word_range_at(&self.buffer.text, off);
+                            let (ws, we) = word_range_at(&self.buffer.snapshot(), off);
                             self.buffer.anchor = ws;
                             self.buffer.head = we;
                             self.click_drag = Some((ClickDragUnit::Word, ws, we));
@@ -492,7 +493,7 @@ impl EditorView {
         if !ev.modifiers.shift {
             match self.register_click(off) {
                 2 => {
-                    let (ws, we) = word_range_at(&self.buffer.text, off);
+                    let (ws, we) = word_range_at(&self.buffer.snapshot(), off);
                     self.buffer.anchor = ws;
                     self.buffer.head = we;
                     self.click_drag = Some((ClickDragUnit::Word, ws, we));
@@ -501,7 +502,7 @@ impl EditorView {
                     return;
                 }
                 3 => {
-                    let (ls, le) = line_range_at(&self.buffer.text, off);
+                    let (ls, le) = line_range_at(&self.buffer.snapshot(), off);
                     self.buffer.anchor = ls;
                     self.buffer.head = le;
                     self.click_drag = Some((ClickDragUnit::Line, ls, le));

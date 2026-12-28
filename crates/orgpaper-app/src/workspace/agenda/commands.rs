@@ -135,9 +135,13 @@ impl WorkspaceView {
                 if let Some(h) = hit {
                     let entry_ref = h.entry_ref.clone();
                     let now = self.service.now();
-                    let ok = self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
-                        svc.op_clock_in(path, s, now)
-                    });
+                    let ok = self.agenda_apply_op(
+                        &h,
+                        window,
+                        cx,
+                        "clock change",
+                        move |svc, path, s| svc.op_clock_in(path, s, now),
+                    );
                     if ok {
                         self.last_clocked = Some(entry_ref);
                     }
@@ -146,14 +150,14 @@ impl WorkspaceView {
             AgendaCommand::ClockOut => {
                 if let Some(h) = hit {
                     let now = self.service.now();
-                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                    self.agenda_apply_op(&h, window, cx, "clock change", move |svc, path, s| {
                         svc.op_clock_out(path, s, now)
                     });
                 }
             }
             AgendaCommand::ClockCancel => {
                 if let Some(h) = hit {
-                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                    self.agenda_apply_op(&h, window, cx, "clock change", move |svc, path, s| {
                         svc.op_clock_cancel(path, s)
                     });
                 }
@@ -250,9 +254,13 @@ impl WorkspaceView {
                         _ => base,
                     };
                     let shifted = base.add_days(d);
-                    let ok = self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
-                        svc.op_shift_planning(path, s, slot, d)
-                    });
+                    let ok = self.agenda_apply_op(
+                        &h,
+                        window,
+                        cx,
+                        "schedule change",
+                        move |svc, path, s| svc.op_shift_planning(path, s, slot, d),
+                    );
                     if ok {
                         self.agenda.shift_base =
                             Some((h.entry_ref.file.clone(), h.entry_ref.start, origin));
@@ -268,14 +276,14 @@ impl WorkspaceView {
             }
             AgendaCommand::PriorityUp => {
                 if let Some(h) = hit {
-                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                    self.agenda_apply_op(&h, window, cx, "priority change", move |svc, path, s| {
                         svc.op_cycle_priority(path, s, false)
                     });
                 }
             }
             AgendaCommand::PriorityDown => {
                 if let Some(h) = hit {
-                    self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                    self.agenda_apply_op(&h, window, cx, "priority change", move |svc, path, s| {
                         svc.op_cycle_priority(path, s, true)
                     });
                 }
@@ -497,23 +505,10 @@ impl WorkspaceView {
                 }
             }
             AgendaCommand::Undo => {
-                if let Some((file, before, _after)) = self.agenda.undo_stack.pop() {
-                    match self.service.read_file(&file) {
-                        Ok((_, hash)) => {
-                            match self.service.write_file(&file, &before, Some(hash)) {
-                                Ok(_) => {
-                                    self.reload_buffers_of(&file, cx);
-                                    self.refresh_agenda_hits();
-                                }
-                                Err(e) => self.set_status(e.to_string(), cx),
-                            }
-                        }
-                        Err(e) => self.set_status(e, cx),
-                    }
-                } else {
-                    self.set_status("Nothing to undo in agenda", cx);
-                }
-                cx.notify();
+                self.agenda_history_undo(cx);
+            }
+            AgendaCommand::HistoryRedo => {
+                self.agenda_history_redo(cx);
             }
             AgendaCommand::Motion(_)
             | AgendaCommand::Digit(_)
@@ -665,7 +660,7 @@ impl WorkspaceView {
                 }
                 let id = OrgService::new_uuid();
                 let id_for_op = id.clone();
-                if self.agenda_apply_op(&h, window, cx, move |svc, path, s| {
+                if self.agenda_apply_op(&h, window, cx, "property change", move |svc, path, s| {
                     svc.op_set_property(path, s, "ID", Some(&id_for_op))
                 }) {
                     created(self, &id, cx);
@@ -681,7 +676,7 @@ impl WorkspaceView {
                 return;
             }
         };
-        let text = ed.read(cx).buffer.text.clone();
+        let text = ed.read(cx).buffer.snapshot();
         let caret = ed.read(cx).buffer.cursor();
         let entries =
             orgpaper_core::model::parse_entries(&text, &path, &self.service.core_config());
@@ -781,6 +776,11 @@ impl WorkspaceView {
             if let Ok(d) = key.parse::<i64>() {
                 return Some(AgendaCommand::Digit(d));
             }
+        }
+        // C-? history redo (Ctrl+Shift+/ arrives as "?" or as
+        // shifted "/"); must win over the C-_ arm below.
+        if m.control && !m.alt && !m.platform && (key == "?" || (key == "/" && m.shift)) {
+            return Some(AgendaCommand::HistoryRedo);
         }
         // C-_ undo (in the panel; falls through otherwise so the
         // editor's own undo keeps working outside).
@@ -979,7 +979,7 @@ impl WorkspaceView {
                             let start = entry.start;
                             let ed = self.focused_editor();
                             ed.update(cx, |e, ecx| {
-                                e.buffer.collapse(start.min(e.buffer.text.len()));
+                                e.buffer.collapse(start.min(e.buffer.len()));
                                 ecx.notify();
                             });
                             self.agenda.focused = false;
@@ -1119,7 +1119,7 @@ impl WorkspaceView {
                 };
                 let now = self.service.now();
                 let st = state.clone();
-                self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                self.agenda_apply_op(&hit, window, cx, "TODO change", move |svc, path, s| {
                     svc.op_set_todo_with_note(path, s, st.as_deref(), note.as_deref(), now)
                 });
             }
@@ -1127,14 +1127,22 @@ impl WorkspaceView {
                 match parse_date_input(text, self.service.today()) {
                     DateInput::Date(d) => {
                         let _ = d;
-                        self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
-                            svc.op_set_planning_date(path, s, slot, Some(d))
-                        });
+                        self.agenda_apply_op(
+                            &hit,
+                            window,
+                            cx,
+                            "schedule change",
+                            move |svc, path, s| svc.op_set_planning_date(path, s, slot, Some(d)),
+                        );
                     }
                     DateInput::Clear => {
-                        self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
-                            svc.op_set_planning_date(path, s, slot, None)
-                        });
+                        self.agenda_apply_op(
+                            &hit,
+                            window,
+                            cx,
+                            "schedule change",
+                            move |svc, path, s| svc.op_set_planning_date(path, s, slot, None),
+                        );
                     }
                     DateInput::Invalid => {
                         self.set_status(format!("Cannot parse date {text:?}"), cx)
@@ -1148,9 +1156,13 @@ impl WorkspaceView {
                 };
                 match parse_date_input(text, self.service.today()) {
                     DateInput::Date(d) => {
-                        self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
-                            svc.op_set_planning_date(path, s, slot, Some(d))
-                        });
+                        self.agenda_apply_op(
+                            &hit,
+                            window,
+                            cx,
+                            "schedule change",
+                            move |svc, path, s| svc.op_set_planning_date(path, s, slot, Some(d)),
+                        );
                     }
                     DateInput::Clear => {
                         self.set_status("Timestamp kept (empty answer)", cx);
@@ -1172,7 +1184,7 @@ impl WorkspaceView {
                         }
                     }
                 };
-                self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                self.agenda_apply_op(&hit, window, cx, "priority change", move |svc, path, s| {
                     svc.op_set_priority(path, s, value)
                 });
             }
@@ -1182,7 +1194,7 @@ impl WorkspaceView {
                     .map(|t| t.trim_matches(':').to_string())
                     .filter(|t| !t.is_empty())
                     .collect();
-                self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                self.agenda_apply_op(&hit, window, cx, "tags change", move |svc, path, s| {
                     svc.op_set_tags(path, s, &tags)
                 });
             }
@@ -1192,7 +1204,7 @@ impl WorkspaceView {
                 } else {
                     Some(text.to_string())
                 };
-                self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                self.agenda_apply_op(&hit, window, cx, "Effort change", move |svc, path, s| {
                     svc.op_set_property(path, s, "Effort", value.as_deref())
                 });
             }
@@ -1202,7 +1214,7 @@ impl WorkspaceView {
                 } else {
                     let now = self.service.now();
                     let note = text.to_string();
-                    self.agenda_apply_op(&hit, window, cx, move |svc, path, s| {
+                    self.agenda_apply_op(&hit, window, cx, "note", move |svc, path, s| {
                         svc.op_add_note(path, s, &note, now)
                     });
                 }
@@ -1230,14 +1242,33 @@ impl WorkspaceView {
                         };
                         let now = self.service.now();
                         let _ = now;
+                        for f in hits
+                            .iter()
+                            .map(|h| h.entry_ref.file.clone())
+                            .collect::<HashSet<_>>()
+                        {
+                            let _ = self.save_first_buffers_of(&f, cx);
+                        }
                         for h in &hits {
-                            let _ = self.service.op_set_planning_date(
+                            let before = self
+                                .service
+                                .read_file(&h.entry_ref.file)
+                                .map(|(t, _)| t)
+                                .unwrap_or_default();
+                            if let Ok(edited) = self.service.op_set_planning_date(
                                 &h.entry_ref.file,
                                 h.entry_ref.start,
                                 slot,
                                 Some(d),
-                            );
-                            self.reload_buffers_of(&h.entry_ref.file.clone(), cx);
+                            ) {
+                                self.record_and_apply_service_edit(
+                                    &h.entry_ref.file,
+                                    &before,
+                                    &edited,
+                                    "schedule change",
+                                    cx,
+                                );
+                            }
                         }
                         self.agenda.marks.clear();
                         self.refresh_agenda_hits();
@@ -1267,8 +1298,20 @@ impl WorkspaceView {
                         .cmp(&b.entry_ref.file)
                         .then_with(|| b.entry_ref.start.cmp(&a.entry_ref.start))
                 });
+                let _ = self.save_first_buffers_of(&dest, cx);
                 let mut moved = 0usize;
                 for h in &ordered {
+                    let _ = self.save_first_buffers_of(&h.entry_ref.file, cx);
+                    let src_before = self
+                        .service
+                        .read_file(&h.entry_ref.file)
+                        .map(|(t, _)| t)
+                        .unwrap_or_default();
+                    let dest_before = self
+                        .service
+                        .read_file(&dest)
+                        .map(|(t, _)| t)
+                        .unwrap_or_default();
                     if let Err(e) = self.service.refile_entry(
                         &h.entry_ref.file,
                         h.entry_ref.start,
@@ -1280,19 +1323,29 @@ impl WorkspaceView {
                         break;
                     }
                     moved += 1;
+                    let src_after = self
+                        .service
+                        .read_file(&h.entry_ref.file)
+                        .map(|(t, _)| t)
+                        .unwrap_or_default();
+                    let dest_after = self
+                        .service
+                        .read_file(&dest)
+                        .map(|(t, _)| t)
+                        .unwrap_or_default();
+                    self.record_snapshot(
+                        vec![
+                            (h.entry_ref.file.clone(), src_before, src_after),
+                            (dest.clone(), dest_before, dest_after),
+                        ],
+                        "refile entry",
+                        &h.entry_ref.file,
+                        cx,
+                    );
                 }
                 if moved == ordered.len() && moved > 0 {
                     self.set_status(format!("Bulk: {moved} entries refiled"), cx);
                 }
-                for f in hits
-                    .iter()
-                    .map(|h| h.entry_ref.file.clone())
-                    .collect::<HashSet<_>>()
-                {
-                    self.reload_buffers_of(&f, cx);
-                }
-                let dest_abs = canon_or(dest.clone());
-                self.reload_buffers_of(&dest_abs, cx);
                 // The destination file may have just been created.
                 self.refresh_files();
                 self.agenda.marks.clear();

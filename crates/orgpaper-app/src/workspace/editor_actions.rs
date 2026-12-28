@@ -20,7 +20,7 @@ impl WorkspaceView {
             // Caret on a footnote reference/definition jumps between them.
             if let Some(target) = ed.update(cx, |e, _| e.footnote_target_at_caret()) {
                 ed.update(cx, |e, ecx| {
-                    e.buffer.collapse(target.min(e.buffer.text.len()));
+                    e.buffer.collapse(target.min(e.buffer.len()));
                     ecx.notify();
                 });
                 if let Some(w) = window.as_deref_mut() {
@@ -32,7 +32,7 @@ impl WorkspaceView {
             // first occurrence (Emacs org-open-at-point semantics).
             if let Some(target) = ed.update(cx, |e, _| e.radio_target_at_caret()) {
                 ed.update(cx, |e, ecx| {
-                    e.buffer.collapse(target.min(e.buffer.text.len()));
+                    e.buffer.collapse(target.min(e.buffer.len()));
                     ecx.notify();
                 });
                 if let Some(w) = window.as_deref_mut() {
@@ -77,7 +77,7 @@ impl WorkspaceView {
                     let ed2 = self.focused_editor();
                     let start = entry.start;
                     ed2.update(cx, |e, ecx| {
-                        e.buffer.collapse(start.min(e.buffer.text.len()));
+                        e.buffer.collapse(start.min(e.buffer.len()));
                         ecx.notify();
                     });
                     if let Some(w) = window.as_deref_mut() {
@@ -87,7 +87,7 @@ impl WorkspaceView {
                 None => self.set_status(format!("No entry with ID {id}"), cx),
             },
             orgpaper_core::link::Resolution::Fuzzy(heading) => {
-                let text = ed.read(cx).buffer.text.clone();
+                let text = ed.read(cx).buffer.snapshot();
                 let doc = orgcst::parse_with(&text, &self.service.config().core.parse_config());
                 match orgpaper_core::link::find_heading(&doc, &heading) {
                     Some(off) => {
@@ -122,7 +122,7 @@ impl WorkspaceView {
                             for cand in &self.editors {
                                 let (btext, bpath) = {
                                     let b = &cand.read(cx).buffer;
-                                    (b.text.clone(), b.path.clone())
+                                    (b.snapshot(), b.path.clone())
                                 };
                                 let Some(bpath) = bpath else { continue };
                                 let bdoc = orgcst::parse_with(
@@ -142,7 +142,7 @@ impl WorkspaceView {
                                     let ed2 = self.focused_editor();
                                     ed2.update(cx, |e, ecx| {
                                         e.reveal_offset(off);
-                                        e.buffer.collapse(off.min(e.buffer.text.len()));
+                                        e.buffer.collapse(off.min(e.buffer.len()));
                                         ecx.notify();
                                     });
                                     if let Some(w) = window.as_deref_mut() {
@@ -158,7 +158,7 @@ impl WorkspaceView {
                             let ed2 = self.focused_editor();
                             let start = first.start;
                             ed2.update(cx, |e, ecx| {
-                                e.buffer.collapse(start.min(e.buffer.text.len()));
+                                e.buffer.collapse(start.min(e.buffer.len()));
                                 ecx.notify();
                             });
                             if let Some(w) = window.as_deref_mut() {
@@ -175,7 +175,7 @@ impl WorkspaceView {
                 }
             }
             orgpaper_core::link::Resolution::CustomId(id) => {
-                let text = ed.read(cx).buffer.text.clone();
+                let text = ed.read(cx).buffer.snapshot();
                 let doc = orgcst::parse_with(&text, &self.service.config().core.parse_config());
                 match orgpaper_core::link::find_custom_id(&doc, &id) {
                     Some(off) => {
@@ -191,7 +191,7 @@ impl WorkspaceView {
                 }
             }
             orgpaper_core::link::Resolution::Coderef(label) => {
-                let text = ed.read(cx).buffer.text.clone();
+                let text = ed.read(cx).buffer.snapshot();
                 // Skip the coderef link's own "(label)" spelling:
                 // a bare find would land on the link itself and the
                 // jump would look like nothing happened.
@@ -405,7 +405,7 @@ impl WorkspaceView {
                 ed.update(cx, |e, ecx| {
                     let (a, b) = e.buffer.selection_range();
                     if a < b {
-                        let text = e.buffer.text.clone();
+                        let text = e.buffer.snapshot();
                         let sel = text[a..b].to_string();
                         let ml = m.len();
                         // Already emphasized? Unwrap instead of doubling.
@@ -455,7 +455,8 @@ impl WorkspaceView {
                 ed.update(cx, |e, ecx| {
                     let (a, b) = e.buffer.selection_range();
                     let caret = e.buffer.cursor();
-                    let at_line_start = e.buffer.text[..caret].ends_with('\n') || caret == 0;
+                    let at_line_start =
+                        e.buffer.slice_to_string(..caret).ends_with('\n') || caret == 0;
                     let insert = |e: &mut EditorView,
                                   text: &str,
                                   caret_after: usize,
@@ -509,7 +510,8 @@ impl WorkspaceView {
                                 // char) and escape pipes in the
                                 // description. Caret lands after
                                 // `file:` for typing the path.
-                                let escaped = e.buffer.text[a..b].replace('|', "\\vert{}");
+                                let escaped =
+                                    e.buffer.slice_to_string(a..b).replace('|', "\\vert{}");
                                 if a < b {
                                     insert(
                                         e,
@@ -523,7 +525,7 @@ impl WorkspaceView {
                             } else if a < b {
                                 // Selected text becomes the description;
                                 // caret lands inside the target brackets.
-                                let sel = e.buffer.text[a..b].to_string();
+                                let sel = e.buffer.slice_to_string(a..b);
                                 insert(e, &format!("[[|{sel}]]"), 2, crate::buffer::Group::New);
                             } else {
                                 insert(e, "[[]]", 2, crate::buffer::Group::New);
@@ -571,7 +573,7 @@ impl WorkspaceView {
                             );
                         }
                         EditorMenuAction::InsertTable => {
-                            let sel_text = e.buffer.text[a..b].to_string();
+                            let sel_text = e.buffer.slice_to_string(a..b);
                             if sel_text.contains('\n') && !sel_text.trim().is_empty() {
                                 // org-table-create-or-convert-from-region:
                                 // whitespace-separated columns per line.
@@ -643,7 +645,7 @@ impl WorkspaceView {
                 let found = ed.update(cx, |e, _| e.table_at_caret());
                 if let Some((table_start, row)) = found {
                     let cfg = self.service.core_config().clone();
-                    let text = ed.read(cx).buffer.text.clone();
+                    let text = ed.read(cx).buffer.snapshot();
                     let result = match action {
                         EditorMenuAction::TableInsertColumn
                         | EditorMenuAction::TableInsertColumnLeft

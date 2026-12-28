@@ -11,7 +11,7 @@ impl WorkspaceView {
     pub(super) fn capture_ctx(&self, cx: &mut Context<Self>) -> CaptureCtx {
         let ed = self.focused_editor();
         let (a, b) = ed.read(cx).buffer.selection_range();
-        let initial = ed.read(cx).buffer.text[a..b].to_string();
+        let initial = ed.read(cx).buffer.snapshot()[a..b].to_string();
         let file = ed.read(cx).buffer.path.clone();
         let base_dir = file
             .as_ref()
@@ -47,7 +47,7 @@ impl WorkspaceView {
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         // Property names in this buffer, for `%^{PROP}p` completions.
         let mut property_completions: Vec<String> = Vec::new();
-        for line in ed.read(cx).buffer.text.lines() {
+        for line in ed.read(cx).buffer.snapshot().lines() {
             let t = line.trim_start();
             if let Some(rest) = t.strip_prefix(':') {
                 if let Some(key) = rest.split(':').next() {
@@ -118,12 +118,15 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match self.service.capture_add(Some(key), None, None, None, ctx) {
-            Ok((path, cursor)) => {
+            Ok((path, cursor, before)) => {
+                if let Ok((after, _)) = self.service.read_file(&path) {
+                    self.record_snapshot(vec![(path.clone(), before, after)], "capture", &path, cx);
+                }
                 self.refresh_files();
                 self.open_file(&path, None, cx);
                 let ed = self.focused_editor();
                 ed.update(cx, |e, ecx| {
-                    e.buffer.collapse(cursor.min(e.buffer.text.len()));
+                    e.buffer.collapse(cursor.min(e.buffer.len()));
                     ecx.notify();
                 });
                 self.focus_editor_view(window, cx);
@@ -155,7 +158,7 @@ impl WorkspaceView {
             .cloned()
         else {
             // Fall back: parse the buffer text directly.
-            let text = ed.read(cx).buffer.text.clone();
+            let text = ed.read(cx).buffer.snapshot();
             let parsed =
                 orgpaper_core::model::parse_entries(&text, &path, &self.service.core_config());
             match parsed.iter().rfind(|e| e.start <= caret) {
@@ -170,20 +173,24 @@ impl WorkspaceView {
             self.set_status("Use a saved file buffer for archive", cx);
             return;
         };
+        let before = self
+            .service
+            .read_file(&path)
+            .map(|(t, _)| t)
+            .unwrap_or_default();
         match self
             .service
             .archive_entry(&path, entry.start, self.service.now())
         {
             Ok(archive) => {
                 self.set_status(format!("Archived to {}", archive.display()), cx);
-                if let Ok((text, hash)) = self.service.read_file(&path) {
-                    let bid = ed.read(cx).buffer.id;
-                    let text_clone = text.clone();
-                    ed.update(cx, |e, ecx| {
-                        e.buffer.reload(text, hash);
-                        ecx.notify();
-                    });
-                    self.sync_buffer_text(bid, text_clone, cx);
+                if let Ok((after, _)) = self.service.read_file(&path) {
+                    self.record_snapshot(
+                        vec![(path.clone(), before, after)],
+                        "archive entry",
+                        &path,
+                        cx,
+                    );
                 }
                 // The archive file may be open in a buffer (show the
                 // new entries there too) and may be brand new (the
@@ -204,7 +211,7 @@ impl WorkspaceView {
             return;
         };
         let caret = ed.read(cx).buffer.cursor();
-        let text = ed.read(cx).buffer.text.clone();
+        let text = ed.read(cx).buffer.snapshot();
         let parsed = orgpaper_core::model::parse_entries(&text, &path, &self.service.core_config());
         let Some(entry) = parsed.iter().rfind(|e| e.start <= caret) else {
             self.set_status("No entry at point", cx);
@@ -264,16 +271,42 @@ impl WorkspaceView {
         let Some((src, start, _)) = self.pending_refile.take() else {
             return;
         };
+        let _ = self.save_first_buffers_of(&dest, cx);
+        let src_before = self
+            .service
+            .read_file(&src)
+            .map(|(t, _)| t)
+            .unwrap_or_default();
+        let dest_before = self
+            .service
+            .read_file(&dest)
+            .map(|(t, _)| t)
+            .unwrap_or_default();
         match self
             .service
             .refile_entry(&src, start, &dest, headline.as_deref(), self.service.now())
         {
             Ok(()) => {
                 self.set_status(format!("Refiled to {}", dest.display()), cx);
-                // Reload affected buffers (skips dirty ones and warns,
-                // so unsaved edits are never discarded silently).
-                self.reload_buffers_of(&src, cx);
-                self.reload_buffers_of(&dest, cx);
+                let src_after = self
+                    .service
+                    .read_file(&src)
+                    .map(|(t, _)| t)
+                    .unwrap_or_default();
+                let dest_after = self
+                    .service
+                    .read_file(&dest)
+                    .map(|(t, _)| t)
+                    .unwrap_or_default();
+                self.record_snapshot(
+                    vec![
+                        (src.clone(), src_before, src_after),
+                        (dest.clone(), dest_before, dest_after),
+                    ],
+                    "refile entry",
+                    &src,
+                    cx,
+                );
                 // The destination file may have just been created.
                 self.refresh_files();
                 self.refresh_stats(cx);
@@ -295,7 +328,7 @@ impl WorkspaceView {
             .path
             .clone()
             .unwrap_or_else(|| PathBuf::from("scratch.org"));
-        let text = ed.read(cx).buffer.text.clone();
+        let text = ed.read(cx).buffer.snapshot();
         let caret = ed.read(cx).buffer.cursor();
         let eff_cfg = self.service.effective_core_config(&path, &text);
         let entries = orgpaper_core::model::parse_entries(&text, &path, &eff_cfg);

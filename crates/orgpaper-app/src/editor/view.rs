@@ -12,7 +12,7 @@ impl EditorView {
             buffer,
             service,
             theme,
-            last_text: String::new(),
+            last_rev: u64::MAX,
             pending: CacheFlags::all(),
             decorations: None,
             document: None,
@@ -96,16 +96,39 @@ impl EditorView {
     }
 
     pub fn do_undo(&mut self, cx: &mut Context<Self>) {
-        if self.buffer.undo() {
+        if self.buffer.undo_local() {
             self.arm_goggle();
             self.after_text_change(cx);
+        } else if self.buffer.can_undo() {
+            // Disk-backed or snapshot entry on top: the workspace
+            // executes it (disk write-through + agenda refresh).
+            self.route_history_to_workspace(cx, false);
         }
     }
 
     pub fn do_redo(&mut self, cx: &mut Context<Self>) {
-        if self.buffer.redo() {
+        if self.buffer.redo_local() {
             self.arm_goggle();
             self.after_text_change(cx);
+        } else if self.buffer.can_redo() {
+            self.route_history_to_workspace(cx, true);
+        }
+    }
+
+    /// Hand a disk-backed/snapshot history move to the workspace
+    /// (deferred: we are inside this editor's own update).
+    pub(super) fn route_history_to_workspace(&self, cx: &mut Context<Self>, redo: bool) {
+        if let Some(target) = self.context_menu_target.clone() {
+            let id = self.buffer.id;
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |ws, ecx| {
+                    if redo {
+                        ws.execute_history_redo_for_buffer(id, ecx);
+                    } else {
+                        ws.execute_history_undo_for_buffer(id, ecx);
+                    }
+                });
+            });
         }
     }
 
@@ -140,9 +163,10 @@ impl EditorView {
 
     pub(super) fn ensure_decorations(&mut self) {
         let (sel_now_start, sel_now_end) = self.buffer.selection_range();
+        let text_changed = self.buffer.rev() != self.last_rev;
         // Fast path: nothing changed and nothing pending — skip entirely.
         if self.pending.is_empty()
-            && self.buffer.text == self.last_text
+            && !text_changed
             && self.decorations.is_some()
             && self.last_deco_source == Some(self.source_mode)
             && self.last_caret == self.buffer.cursor()
@@ -153,46 +177,40 @@ impl EditorView {
         }
         let old_caret = self.last_caret;
         let old_sel = self.last_sel;
-        let text_changed = self.last_text != self.buffer.text;
         let source_changed = self.last_deco_source != Some(self.source_mode);
         self.last_caret = self.buffer.cursor();
         self.last_sel = (sel_now_start, sel_now_end);
         self.last_deco_source = Some(self.source_mode);
-        // Fold keys are byte offsets: remap them through the edit
-        // since the last render, or every edit above a fold would
-        // silently drop it (retain() below compares against the new
-        // offsets). The same changed range drives the incremental
-        // reparse in `incremental_document`. When SYNTAX is pending
-        // (config or aliases changed) we cold-parse instead of
-        // incrementally patching the old tree.
-        let edit_range = if text_changed && !self.pending.contains(CacheFlags::syntax()) {
-            changed_range(&self.last_text, &self.buffer.text)
+        // Exact edit chain since the last render, recorded by the
+        // buffer at mutation time. Fold keys and spell ranges are
+        // remapped through it; it also drives the incremental
+        // reparse. When SYNTAX is pending (config or aliases
+        // changed) or no chain was recorded (reload), cold-parse.
+        let chain = if text_changed {
+            self.buffer.take_pending_edits()
         } else {
-            None
+            Vec::new()
         };
-        if let Some((s, oe, ne)) = edit_range {
-            let delta = ne as i64 - oe as i64;
+        let edit_chain: Option<&[crate::undo::AppEditSet]> =
+            if text_changed && !chain.is_empty() && !self.pending.contains(CacheFlags::syntax()) {
+                Some(&chain)
+            } else {
+                None
+            };
+        if let Some(chain_ref) = edit_chain {
             self.folds = self
                 .folds
                 .iter()
-                .map(|&k| {
-                    if k < s {
-                        k
-                    } else if k >= oe {
-                        (k as i64 + delta).max(0) as usize
-                    } else {
-                        s
-                    }
-                })
+                .map(|&k| crate::undo::remap_through(chain_ref, k))
                 .collect();
             // Spell ranges are byte offsets into the old text too:
-            // shift them through the edit (or drop overlapped ones)
-            // so underlines track their words during the quiet
-            // period, instead of lagging until the recheck.
-            self.spell_raw = remap_misspellings(std::mem::take(&mut self.spell_raw), (s, oe, ne));
+            // shift them through the chain (or drop overlapped
+            // ones) so underlines track their words during the
+            // quiet period, instead of lagging until the recheck.
+            self.spell_raw = remap_misspellings(std::mem::take(&mut self.spell_raw), chain_ref);
         }
         if text_changed {
-            self.last_text = self.buffer.text.clone();
+            self.last_rev = self.buffer.rev();
             self.spell_stale = true;
         }
         let caret = self.buffer.cursor();
@@ -208,41 +226,42 @@ impl EditorView {
         // full rebuild.
         let mut built: Option<(Decorations, Rc<Document>, Rc<crate::decorations::DecoStore>)> =
             None;
-        if !text_changed && !source_changed {
-            if let (Some(doc_rc), Some(dec_prev), Some(store_rc)) = (
+        if !text_changed
+            && !source_changed
+            && !self.pending.contains(CacheFlags::syntax())
+            && let (Some(doc_rc), Some(dec_prev), Some(store_rc)) = (
                 self.document.clone(),
                 self.decorations.clone(),
                 self.deco_store.clone(),
-            ) {
-                if doc_rc.source() == self.buffer.text.as_str() {
-                    let affected =
-                        affected_line_indices(&dec_prev.lines, old_caret, old_sel, caret, sel);
-                    let mut lines = dec_prev.lines.clone();
-                    rebuild_affected(
-                        &store_rc,
-                        &doc_rc,
-                        &mut lines,
-                        &affected,
-                        caret,
-                        sel,
-                        today,
-                        self.source_mode,
-                    );
-                    built = Some((
-                        Decorations {
-                            lines,
-                            folds: dec_prev.folds.clone(),
-                        },
-                        doc_rc,
-                        store_rc,
-                    ));
-                }
-            }
+            )
+        {
+            // Text unchanged since the doc was built (rev match
+            // above), so the stored document is current.
+            let affected = affected_line_indices(&dec_prev.lines, old_caret, old_sel, caret, sel);
+            let mut lines = dec_prev.lines.clone();
+            rebuild_affected(
+                &store_rc,
+                &doc_rc,
+                &mut lines,
+                &affected,
+                caret,
+                sel,
+                today,
+                self.source_mode,
+            );
+            built = Some((
+                Decorations {
+                    lines,
+                    folds: dec_prev.folds.clone(),
+                },
+                doc_rc,
+                store_rc,
+            ));
         }
         let (dec, doc_rc, store_rc) = match built {
             Some(b) => b,
             None => {
-                let doc_rc = self.incremental_document(edit_range);
+                let doc_rc = self.incremental_document(edit_chain);
                 let (dec, store) = build_with_doc(
                     &doc_rc,
                     caret,
@@ -335,11 +354,10 @@ impl EditorView {
             // re-run until typing pauses (the SPELL_QUIET timer sets
             // spell_force, which lands here with the quiet period
             // expired) instead of rechecking every keystroke.
-            self.spell_raw = self.service.spellcheck_document(
-                &self.buffer.text,
-                &doc_rc,
-                &self.spell_languages.clone(),
-            );
+            let snap = self.buffer.snapshot();
+            self.spell_raw =
+                self.service
+                    .spellcheck_document(&snap, &doc_rc, &self.spell_languages.clone());
             self.spell_stale = false;
         }
         self.spell = if self.spell_enabled {
@@ -362,39 +380,38 @@ impl EditorView {
         // so unchanged lines keep hitting after a rebuild.
     }
 
-    /// Document for the current text: reuse the previous one when the
-    /// text is unchanged, apply the single changed range to it (orgcst
-    /// reuses the untouched green tree) when it changed by one edit,
-    /// and cold-parse otherwise (first build, config invalidation
-    /// sentinel, or any mismatch — the applied source must equal the
-    /// buffer text exactly or the result is discarded).
+    /// Document for the current text: reuse the previous one when
+    /// the revision is unchanged, apply the exact recorded edit
+    /// chain hop by hop when present (orgcst reuses the untouched
+    /// green tree segments), and cold-parse otherwise (first build,
+    /// config invalidation, reload without a chain, or any
+    /// mismatch — the applied length must match the rope length
+    /// or the result is discarded).
     pub(super) fn incremental_document(
         &self,
-        edit_range: Option<(usize, usize, usize)>,
+        edit_chain: Option<&[crate::undo::AppEditSet]>,
     ) -> Rc<Document> {
-        let text = self.buffer.text.as_str();
-        if let Some(prev) = &self.document {
-            if prev.source() == text {
-                return prev.clone();
-            }
-            if let Some((s, oe, ne)) = edit_range {
-                if let (Ok(s32), Ok(oe32)) = (
-                    orgcst::TextSize::try_from(s),
-                    orgcst::TextSize::try_from(oe),
-                ) {
-                    let range = orgcst::TextRange::new(s32, oe32);
-                    if let Ok(edits) =
-                        orgcst::EditSet::single(prev.source(), range, text[s..ne].to_string())
-                    {
-                        let applied = prev.apply(&edits);
-                        if applied.source() == text {
-                            return Rc::new(applied);
-                        }
+        if let (Some(prev), Some(chain)) = (&self.document, edit_chain) {
+            let mut doc = (**prev).clone();
+            let mut ok = true;
+            for set in chain {
+                match set.to_orgcst(doc.source()) {
+                    Ok(es) => doc = doc.apply(&es),
+                    Err(_) => {
+                        ok = false;
+                        break;
                     }
                 }
             }
+            if ok {
+                debug_assert_eq!(doc.source(), self.buffer.snapshot());
+                if doc.source().len() == self.buffer.len() {
+                    return Rc::new(doc);
+                }
+            }
         }
-        Rc::new(orgcst::parse_with(text, &self.core_cfg.parse_config()))
+        let text = self.buffer.snapshot();
+        Rc::new(orgcst::parse_with(&text, &self.core_cfg.parse_config()))
     }
 
     /// Standalone image-link lines for the current document: line
@@ -427,8 +444,8 @@ impl EditorView {
             if s < line.src_start || e > line.src_end {
                 continue;
             }
-            let line_text = &self.buffer.text[line.src_start..line.src_end];
-            if line_text.trim() != &self.buffer.text[s..e] {
+            let line_text = self.buffer.slice_to_string(line.src_start..line.src_end);
+            if line_text.trim() != self.buffer.slice_to_string(s..e) {
                 continue;
             }
             let c = link.classified();
@@ -470,7 +487,7 @@ impl EditorView {
             return;
         };
         let caret = self.buffer.cursor();
-        let text = &self.buffer.text;
+        let text = doc.source();
         let mut inside = false;
         for table in doc.tables() {
             let first = table
@@ -555,19 +572,25 @@ impl EditorView {
             self.record_goggle(cx);
         }
         self.goal_x = None;
-        // Any text change can affect layout, decorations and syntax:
-        // mark all three for rebuild on the next render pass.
+        // Any text change can affect layout and decorations; the
+        // syntax tree is patched incrementally from the recorded
+        // edit chain, so SYNTAX pending stays for config changes.
         self.pending
-            .insert(CacheFlags::layout() | CacheFlags::decorations() | CacheFlags::syntax());
-        // Same-buffer splits: mirror the text into other windows
+            .insert(CacheFlags::layout() | CacheFlags::decorations());
+        // Same-buffer splits: mirror the edit into other windows
         // showing this buffer (workspace syncs the peer panes).
         // Deferred like the context-menu callback: we are inside
         // this editor's own update.
         if let Some(target) = self.context_menu_target.clone() {
             let id = self.buffer.id;
-            let text = self.buffer.text.clone();
+            let rope = self.buffer.rope_clone();
+            let chain = self.buffer.peek_pending_edits();
+            let base_rev = self.last_rev;
+            let result_rev = self.buffer.rev();
             cx.defer(move |cx| {
-                let _ = target.update(cx, |ws, cx| ws.sync_buffer_text(id, text, cx));
+                let _ = target.update(cx, |ws, cx| {
+                    ws.sync_buffer_payload(id, rope, chain, base_rev, result_rev, cx)
+                });
             });
         }
         // Shape cache is keyed by line content hash, so edited lines
@@ -575,12 +598,36 @@ impl EditorView {
         cx.notify();
     }
 
-    /// Adopt text edited in a peer pane of the same buffer.
-    pub fn sync_text_from_peer(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.buffer.text == text {
+    /// Adopt an edit made in a peer pane of the same buffer:
+    /// apply the recorded chain when this pane is at the chain's
+    /// base revision (caret mapped through it), else fall back to
+    /// adopting the rope wholesale (decorations rebuild cold).
+    pub fn sync_from_peer(
+        &mut self,
+        rope: crop::Rope,
+        chain: Vec<crate::undo::AppEditSet>,
+        base_rev: u64,
+        result_rev: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.buffer.rev() == result_rev {
             return;
         }
-        self.buffer.sync_text(text);
+        if self.buffer.rev() == base_rev && !chain.is_empty() {
+            self.buffer.apply_chain(
+                &chain,
+                false,
+                crate::undo::Origin::Editor,
+                false,
+                "",
+                None,
+                None,
+                None,
+            );
+        } else {
+            self.buffer.sync_rope(rope);
+        }
+        self.buffer.set_rev(result_rev);
         self.table_nav = None;
         self.yank_span = None;
         cx.notify();
@@ -590,23 +637,85 @@ impl EditorView {
         self.buffer.mark_saved(hash);
     }
 
-    /// Record the just-made edit for goggles highlighting (diff of
-    /// the pre-edit text in `last_text` against the buffer), and
-    /// schedule a repaint after the highlight lifetime expires.
+    /// Apply a history chain coming from the workspace (service
+    /// operation application or undo/redo execution). With
+    /// `record`, the buffer records the entry into the shared
+    /// file history; without, it only applies the text change.
+    pub fn apply_history_chain(
+        &mut self,
+        chain: &[crate::undo::AppEditSet],
+        record: bool,
+        label: &str,
+        hash_before: Option<u64>,
+        hash_after: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self.buffer.apply_chain(
+            chain,
+            record,
+            if record {
+                crate::undo::Origin::Service
+            } else {
+                crate::undo::Origin::Editor
+            },
+            record,
+            label,
+            hash_before,
+            hash_after,
+            None,
+        );
+        if changed {
+            self.arm_spell_quiet(cx);
+            self.pending
+                .insert(CacheFlags::layout() | CacheFlags::decorations());
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Adopt a snapshot text (capture/archive/refile application
+    /// or their undo/redo) without recording anything.
+    pub fn adopt_snapshot_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.buffer.sync_rope(crop::Rope::from(text));
+        self.pending
+            .insert(CacheFlags::layout() | CacheFlags::decorations() | CacheFlags::syntax());
+        cx.notify();
+    }
+
+    /// Record the just-made edit for goggles highlighting (from
+    /// the exact edit chain the buffer recorded), and schedule a
+    /// repaint after the highlight lifetime expires.
     pub(super) fn record_goggle(&mut self, cx: &mut Context<Self>) {
-        let old = self.last_text.clone();
-        let Some((s, oe, ne)) = changed_range(&old, &self.buffer.text) else {
+        let chain = self.buffer.peek_pending_edits();
+        let Some(first) = chain.first().and_then(|s| s.edits.first()) else {
             return;
         };
+        let s = first.range.start;
+        let old_end = chain
+            .last()
+            .and_then(|set| set.edits.last())
+            .map(|e| e.range.end)
+            .unwrap_or(s);
+        let ne = crate::undo::remap_through(&chain, old_end);
         // Single-character edits (plain backspace/typing corrections)
         // don't flash: only multi-char changes (kills, regions,
         // yanks, transposes, coalesced undos) highlight. Counted
         // in characters, not bytes — deleting one Cyrillic letter
         // (2 bytes) is still a single-character edit.
-        if !goggle_worthy(&old[s..oe], &self.buffer.text[s..ne]) {
+        let replaced: String = chain
+            .iter()
+            .flat_map(|set| set.edits.iter())
+            .map(|e| e.replaced.as_str())
+            .collect();
+        let inserted: String = chain
+            .iter()
+            .flat_map(|set| set.edits.iter())
+            .map(|e| e.replacement.as_str())
+            .collect();
+        if !goggle_worthy(&replaced, &inserted) {
             return;
         }
-        let kind = if oe == s {
+        let kind = if first.range.start == first.range.end {
             0
         } else if ne == s {
             1
@@ -644,9 +753,10 @@ impl EditorView {
         let Some(path) = self.buffer.path.clone() else {
             return Ok(None);
         };
+        let snap = self.buffer.snapshot();
         let hash = self
             .service
-            .write_file(&path, &self.buffer.text.clone(), self.buffer.saved_hash)
+            .write_file(&path, &snap, self.buffer.saved_hash)
             .map_err(|e| e.to_string())?;
         self.buffer.mark_saved(hash);
         Ok(Some(hash))
@@ -659,9 +769,10 @@ impl EditorView {
         let Some(path) = self.buffer.path.clone() else {
             return Ok(None);
         };
+        let snap = self.buffer.snapshot();
         let hash = self
             .service
-            .write_file(&path, &self.buffer.text.clone(), None)
+            .write_file(&path, &snap, None)
             .map_err(|e| e.to_string())?;
         self.buffer.mark_saved(hash);
         Ok(Some(hash))

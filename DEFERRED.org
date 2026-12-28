@@ -47,7 +47,6 @@ Tag prompts (=%^g=) and date prompts (=%^t=) run through the minibuffer.
 
 ** Editor and windows
 
-- Splitting a buffer into multiple panes keeps the text synchronized, but each pane keeps its own undo history. Undo operations are not shared between panes.
 - Inline images inside table cells are not rendered. An image link in a cell shows as ordinary link-styled cell text, while standalone image lines in body text preview as images. Rendering images inside the table widget, including sizing rows to image heights, is not implemented.
 - Diary-sexp timestamps (=<%%(diary...)>=) are not supported and will not be evaluated: the no-sexp policy (see "Agenda" above) rejects computing them. Plain dates inside a diary stamp are still never matched as calendar entries.
 - Table recalculation limits: =org-table-iterate= is not implemented, and there is no cell-only recalculation (the row is the unit, as in Emacs). =C-c C-c= inside a table aligns and recalculates the current row; =C-u C-c C-c= recalculates the whole table; see =docs/table.org= in the orgpaper-core repo.

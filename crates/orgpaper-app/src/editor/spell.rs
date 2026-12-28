@@ -52,10 +52,10 @@ impl EditorView {
     /// from the last parsed document when available.
     pub fn spell_file_settings(&self) -> orgpaper_core::spell::FileLanguageSettings {
         match &self.document {
-            Some(doc) if doc.source() == self.buffer.text.as_str() => {
+            Some(doc) if doc.source() == self.buffer.snapshot().as_str() => {
                 orgpaper_core::spell::file_language_settings(doc)
             }
-            _ => orgpaper_core::spell::file_language_settings_from_text(&self.buffer.text),
+            _ => orgpaper_core::spell::file_language_settings_from_text(&self.buffer.snapshot()),
         }
     }
 
@@ -76,8 +76,8 @@ impl EditorView {
         replacement: &str,
         cx: &mut Context<Self>,
     ) {
-        let start = m.start.min(self.buffer.text.len());
-        let end = m.end.min(self.buffer.text.len()).max(start);
+        let start = m.start.min(self.buffer.len());
+        let end = m.end.min(self.buffer.len()).max(start);
         self.buffer
             .replace_range(start, end, replacement, Group::New);
         self.force_spell_recheck();
@@ -106,7 +106,7 @@ impl EditorView {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let (start, end, replacement) = spell_directive_edit(&text, &line);
         if text[start..end] == replacement {
             return Ok(());
@@ -127,8 +127,8 @@ impl EditorView {
         let new_head = map(old_head);
         self.buffer
             .replace_range(start, end, &replacement, Group::New);
-        self.buffer.anchor = crate::buffer::clamp_boundary(&self.buffer.text, new_anchor);
-        self.buffer.head = crate::buffer::clamp_boundary(&self.buffer.text, new_head);
+        self.buffer.anchor = self.buffer.clamp_boundary(new_anchor);
+        self.buffer.head = self.buffer.clamp_boundary(new_head);
         self.force_spell_recheck();
         self.after_text_change(cx);
         Ok(())

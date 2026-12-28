@@ -273,7 +273,8 @@ The panel is a focused widget with the Emacs =org-agenda-mode= key map, identica
 | =A=                  | Append another agenda view (dispatcher)                      |
 | =o=                  | Open entry in the focused window, hide the panel (=org-agenda-switch-to=; no window deletion) |
 | =C-u=, digits        | Prefix argument (repeat counts; digits after =C-u=)          |
-| =C-_=                | Undo the last remote agenda edit                             |
+| =C-_=                | Undo the last agenda operation in the shared per-file history; refuses while unsaved editor changes in that file sit on top of it |
+| =C-?=                | Redo the last undone agenda operation (same ordering rule)    |
 | =q=, =x=             | Quit the panel                                               |
 | =C-g=, =Esc=         | Cancel pending prefix / menu (never closes the panel)        |
 

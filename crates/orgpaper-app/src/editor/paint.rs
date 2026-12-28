@@ -367,10 +367,13 @@ pub(super) fn paint_layout(
                         let hay_owned;
                         let needle_owned;
                         let hay: &str = if insensitive {
-                            hay_owned = view.buffer.text[t.src_start..t.src_end].to_lowercase();
+                            hay_owned = view
+                                .buffer
+                                .slice_to_string(t.src_start..t.src_end)
+                                .to_lowercase();
                             &hay_owned
                         } else {
-                            &view.buffer.text[t.src_start..t.src_end]
+                            &view.buffer.slice_to_string(t.src_start..t.src_end)
                         };
                         let needle: &str = if insensitive {
                             needle_owned = query.to_lowercase();
@@ -434,9 +437,8 @@ pub(super) fn paint_layout(
                     // at the start of the NEXT line (the line that now
                     // begins where the deleted text used to join).
                     let (gs, ge) = if *kind == 1 && gs == ge {
-                        let text = &view.buffer.text;
-                        let eff = if text.as_bytes().get(*gs) == Some(&b'\n') {
-                            (*gs + 1).min(text.len())
+                        let eff = if view.buffer.byte_at(*gs) == Some(b'\n') {
+                            (*gs + 1).min(view.buffer.len())
                         } else {
                             *gs
                         };
@@ -841,7 +843,7 @@ impl EntityInputHandler for EditorView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let start = offset_from_utf16(&text, range.start);
         let end = offset_from_utf16(&text, range.end);
         *actual_range = Some(range_to_utf16(&text, &(start, end)));
@@ -856,7 +858,7 @@ impl EntityInputHandler for EditorView {
     ) -> Option<UTF16Selection> {
         let (a, b) = self.buffer.selection_range();
         Some(UTF16Selection {
-            range: range_to_utf16(&self.buffer.text, &(a, b)),
+            range: range_to_utf16(&self.buffer.snapshot(), &(a, b)),
             reversed: self.buffer.anchor > self.buffer.head,
         })
     }
@@ -867,7 +869,7 @@ impl EntityInputHandler for EditorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let a = offset_from_utf16(&text, range.start);
         let b = offset_from_utf16(&text, range.end);
         self.buffer.anchor = a;
@@ -876,7 +878,7 @@ impl EntityInputHandler for EditorView {
     }
 
     fn text_length_utf16(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
-        Some(offset_to_utf16(&self.buffer.text, self.buffer.text.len()))
+        Some(offset_to_utf16(&self.buffer.snapshot(), self.buffer.len()))
     }
 
     fn marked_text_range(
@@ -885,7 +887,7 @@ impl EntityInputHandler for EditorView {
         _cx: &mut Context<Self>,
     ) -> Option<std::ops::Range<usize>> {
         self.marked_range
-            .map(|r| range_to_utf16(&self.buffer.text, &r))
+            .map(|r| range_to_utf16(&self.buffer.snapshot(), &r))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -906,8 +908,8 @@ impl EntityInputHandler for EditorView {
         self.mark_mode = false;
         let (start, end) = match range {
             Some(r) => (
-                offset_from_utf16(&self.buffer.text.clone(), r.start),
-                offset_from_utf16(&self.buffer.text.clone(), r.end),
+                offset_from_utf16(&self.buffer.snapshot(), r.start),
+                offset_from_utf16(&self.buffer.snapshot(), r.end),
             ),
             None => self
                 .marked_range
@@ -940,7 +942,7 @@ impl EntityInputHandler for EditorView {
         self.mark_mode = false;
         let (start, end) = match range {
             Some(r) => {
-                let t = self.buffer.text.clone();
+                let t = self.buffer.snapshot();
                 (offset_from_utf16(&t, r.start), offset_from_utf16(&t, r.end))
             }
             None => self
@@ -954,9 +956,9 @@ impl EntityInputHandler for EditorView {
         } else {
             self.marked_range = Some((start, start + new_text.len()));
             if let Some(sel) = new_selected {
-                let base = offset_to_utf16(&self.buffer.text.clone(), start);
-                let a = offset_from_utf16(&self.buffer.text.clone(), base + sel.start);
-                let b = offset_from_utf16(&self.buffer.text.clone(), base + sel.end);
+                let base = offset_to_utf16(&self.buffer.snapshot(), start);
+                let a = offset_from_utf16(&self.buffer.snapshot(), base + sel.start);
+                let b = offset_from_utf16(&self.buffer.snapshot(), base + sel.end);
                 self.buffer.anchor = a;
                 self.buffer.head = b;
             }
@@ -972,7 +974,7 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let start = offset_from_utf16(&text, range.start);
         let end = offset_from_utf16(&text, range.end);
         // Fresh layout: platform IME queries arrive synchronously
@@ -996,6 +998,6 @@ impl EntityInputHandler for EditorView {
     ) -> Option<usize> {
         self.refresh_layout_for_ime(window, _cx);
         let off = self.offset_for_point(point, window)?;
-        Some(offset_to_utf16(&self.buffer.text.clone(), off))
+        Some(offset_to_utf16(&self.buffer.snapshot(), off))
     }
 }

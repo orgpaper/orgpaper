@@ -211,7 +211,9 @@ pub struct EditorView {
     pub buffer: Buffer,
     service: Arc<OrgService>,
     theme: Theme,
-    last_text: String,
+    /// Buffer revision at the last decorations build; compared
+    /// against `buffer.rev()` instead of comparing full texts.
+    last_rev: u64,
     /// Pending cache invalidations: LAYOUT | DECORATIONS | SYNTAX.
     /// Each consumer clears its own flag when it refreshes.
     pending: CacheFlags,
@@ -231,7 +233,7 @@ pub struct EditorView {
     /// table's source slice, content width bits).
     table_visual_cache: HashMap<(usize, u64, u32), Rc<TableVisual>>,
     spell: Vec<Misspelling>,
-    /// Raw spellcheck result for `last_text`: recomputed only when
+    /// Raw spellcheck result for the last built revision: recomputed only when
     /// the buffer text changes, never on caret/selection moves
     /// (those only re-filter it into `spell` via `spell_visible`).
     spell_raw: Vec<Misspelling>,
@@ -448,31 +450,50 @@ mod tests {
                 .collect::<Vec<(usize, usize)>>()
         };
         let all = || vec![m(0, 4, "helo"), m(6, 11, "wrld")];
+        // One-edit chain from a former `(start, old_end, new_end)` tuple.
+        let ch = |(s, oe, ne): (usize, usize, usize)| {
+            vec![crate::undo::AppEditSet {
+                edits: vec![crate::undo::AppEdit {
+                    range: s..oe,
+                    replacement: "x".repeat(ne - s),
+                    replaced: String::new(),
+                }],
+            }]
+        };
         // Insert 2 chars at 0 (typing before the first word): both shift.
         assert_eq!(
-            words(&remap_misspellings(all(), (0, 0, 2))),
+            words(&remap_misspellings(all(), &ch((0, 0, 2)))),
             vec![(2, 6), (8, 13)]
         );
         // Insert exactly at the second word's start: it shifts, first stays.
         assert_eq!(
-            words(&remap_misspellings(all(), (6, 6, 9))),
+            words(&remap_misspellings(all(), &ch((6, 6, 9)))),
             vec![(0, 4), (9, 14)]
         );
         // Insert exactly at the first word's end: no word moves or grows.
         assert_eq!(
-            words(&remap_misspellings(all(), (4, 4, 5))),
+            words(&remap_misspellings(all(), &ch((4, 4, 5)))),
             vec![(0, 4), (7, 12)]
         );
         // Insert inside the first word: overlapped range drops.
-        assert_eq!(words(&remap_misspellings(all(), (2, 2, 3))), vec![(7, 12)]);
+        assert_eq!(
+            words(&remap_misspellings(all(), &ch((2, 2, 3)))),
+            vec![(7, 12)]
+        );
         // Delete 6 chars covering the first word and the gap: the
         // overlapped first word drops, the second shifts left.
-        assert_eq!(words(&remap_misspellings(all(), (0, 6, 0))), vec![(0, 5)]);
+        assert_eq!(
+            words(&remap_misspellings(all(), &ch((0, 6, 0)))),
+            vec![(0, 5)]
+        );
         // Delete the second word itself: dropped, first stays.
-        assert_eq!(words(&remap_misspellings(all(), (6, 11, 6))), vec![(0, 4)]);
+        assert_eq!(
+            words(&remap_misspellings(all(), &ch((6, 11, 6)))),
+            vec![(0, 4)]
+        );
         // Edit after both words: unchanged.
         assert_eq!(
-            words(&remap_misspellings(all(), (20, 25, 22))),
+            words(&remap_misspellings(all(), &ch((20, 25, 22)))),
             vec![(0, 4), (6, 11)]
         );
     }

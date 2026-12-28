@@ -24,7 +24,9 @@ impl EditorView {
                     caret - c.cell_src_end
                 }
             })?;
-        let raw = &self.buffer.text[cell.cell_src_start..cell.cell_src_end];
+        let raw = self
+            .buffer
+            .slice_to_string(cell.cell_src_start..cell.cell_src_end);
         let run = TextRun {
             len: raw.len(),
             font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
@@ -112,7 +114,7 @@ impl EditorView {
         let Some((_, last_end)) = self.table_bounds(table_start) else {
             return false;
         };
-        if last_end != self.buffer.text.len() {
+        if last_end != self.buffer.len() {
             return false;
         }
         self.buffer
@@ -231,7 +233,7 @@ impl EditorView {
         hover: TableHover,
         cx: &mut Context<Self>,
     ) {
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let cfg = self.core_cfg.clone();
         let res = match hover {
             TableHover::Left => orgpaper_core::table::insert_column(&text, &cfg, ts, 0),
@@ -308,17 +310,22 @@ impl EditorView {
                     .find(|r| r.addr_row == row)
                     .and_then(|r| r.cells.get(col).cloned())
             })
-            .unwrap_or_else(|| self.buffer.text[rs..re].trim().to_string());
+            .unwrap_or_else(|| self.buffer.slice_to_string(rs..re).trim().to_string());
         let markups = match self.document.as_deref() {
-            Some(doc) => table_markup_spans(doc, &self.buffer.text),
+            Some(doc) => table_markup_spans(doc, &self.buffer.snapshot()),
             None => Vec::new(),
         };
         let links = match self.document.as_deref() {
-            Some(doc) => table_link_spans(doc, &self.buffer.text),
+            Some(doc) => table_link_spans(doc, &self.buffer.snapshot()),
             None => Vec::new(),
         };
-        let (segs, _) =
-            cell_styled_segments(&self.buffer.text, Some(range), &cell_text, &markups, &links);
+        let (segs, _) = cell_styled_segments(
+            &self.buffer.snapshot(),
+            Some(range),
+            &cell_text,
+            &markups,
+            &links,
+        );
         let visible: String = segs.iter().map(|s| s.text.as_str()).collect();
         Some((segs, visible))
     }
@@ -380,7 +387,7 @@ impl EditorView {
             if self.create_line_above_table(ts, cx) {
                 return true;
             }
-            let text = self.buffer.text.clone();
+            let text = self.buffer.snapshot();
             let prev_end = if ts > 0 && text.as_bytes()[ts - 1] == b'\n' {
                 ts - 1
             } else {
@@ -403,7 +410,7 @@ impl EditorView {
             let Some((_, last_end)) = self.table_bounds(ts) else {
                 return false;
             };
-            let text = self.buffer.text.clone();
+            let text = self.buffer.snapshot();
             let line_start = if last_end < text.len() && text.as_bytes()[last_end] == b'\n' {
                 last_end + 1
             } else {
@@ -457,7 +464,7 @@ impl EditorView {
         }
         self.ensure_decorations();
         let caret = self.buffer.cursor();
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let line_start = text[..caret.min(text.len())]
             .rfind('\n')
             .map(|i| i + 1)
@@ -546,7 +553,7 @@ impl EditorView {
                     if self.create_line_below_table(tstart, cx) {
                         return true;
                     }
-                    let text = self.buffer.text.clone();
+                    let text = self.buffer.snapshot();
                     let line_end = text[caret..]
                         .find('\n')
                         .map(|i| caret + i + 1)
@@ -828,7 +835,7 @@ impl EditorView {
             .map(|r| r.addr_row)?;
         let empty: Vec<String> = vec![String::new(); grid.cols];
         let edited = orgpaper_core::table::insert_row(
-            &self.buffer.text,
+            &self.buffer.snapshot(),
             &self.core_cfg,
             ts,
             Some(last_row),
@@ -948,7 +955,7 @@ impl EditorView {
         scope: orgpaper_core::table::RecalcScope,
         cx: &mut Context<Self>,
     ) -> Result<orgpaper_core::table::RecalcOutcome, String> {
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let out =
             orgpaper_core::table::recalc_with_scope(&text, &self.core_cfg, table_start, scope)
                 .map_err(|e| e.to_string())?;
@@ -982,10 +989,12 @@ impl EditorView {
             let addr = cell.address();
             if let Some(row) = table.rows().nth(addr.row()) {
                 let row_start = u32::from(row.range().start()) as usize;
-                let line_end = self.buffer.text[row_start..]
+                let line_end = self
+                    .buffer
+                    .slice_to_string(row_start..)
                     .find('\n')
                     .map(|i| row_start + i)
-                    .unwrap_or(self.buffer.text.len());
+                    .unwrap_or(self.buffer.len());
                 if caret < row_start || caret > line_end {
                     continue;
                 }
@@ -1080,7 +1089,7 @@ impl EditorView {
             .rows()
             .last()
             .map(|r| u32::from(orgcst::AstNode::range(&r).start()) as usize)?;
-        let text = &self.buffer.text;
+        let text = self.buffer.snapshot();
         let last_end = text[last_start..]
             .find('\n')
             .map(|i| last_start + i)
@@ -1097,7 +1106,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.buffer.collapse(crate::buffer::clamp_boundary(
-            &self.buffer.text.clone(),
+            &self.buffer.snapshot(),
             offset,
         ));
         self.table_nav = Some(TableNav {
@@ -1119,7 +1128,7 @@ impl EditorView {
         }
         self.ensure_decorations();
         let caret = self.buffer.cursor();
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let doc = match self.document.clone() {
             Some(d) => d,
             None => return false,
@@ -1248,10 +1257,12 @@ impl EditorView {
             for row in table.rows() {
                 let r = row.range();
                 let row_start = u32::from(r.start()) as usize;
-                let line_end = self.buffer.text[row_start..]
+                let line_end = self
+                    .buffer
+                    .slice_to_string(row_start..)
                     .find('\n')
                     .map(|i| row_start + i)
-                    .unwrap_or(self.buffer.text.len());
+                    .unwrap_or(self.buffer.len());
                 if caret >= row_start && caret <= line_end {
                     return Some((start, row_idx));
                 }

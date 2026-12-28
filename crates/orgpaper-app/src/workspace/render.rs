@@ -718,7 +718,7 @@ impl Render for WorkspaceView {
         let buffer_name = {
             let ed = self.focused_editor();
             let b = &ed.read(cx).buffer;
-            orgpaper_service::config::doc_title_from_text(&b.text)
+            orgpaper_service::config::doc_title_from_text(&b.snapshot())
                 .unwrap_or_else(|| b.display_name())
         };
         let window_title = format!("{buffer_name} — Org Paper");

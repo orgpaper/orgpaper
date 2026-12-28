@@ -331,7 +331,7 @@ impl WorkspaceView {
         let ed = self.focused_editor();
         let recenter = mode == AgendaOpenMode::ShowRecenter;
         ed.update(cx, |e, ecx| {
-            e.buffer.collapse(start.min(e.buffer.text.len()));
+            e.buffer.collapse(start.min(e.buffer.len()));
             if recenter {
                 // The cached layout still describes the previous
                 // buffer; center after the next paint instead.
@@ -429,7 +429,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let ed = self.focused_editor();
-        let text = ed.read(cx).buffer.text.clone();
+        let text = ed.read(cx).buffer.snapshot();
         let path = ed
             .read(cx)
             .buffer
@@ -560,7 +560,10 @@ impl WorkspaceView {
             .service
             .capture_add(Some(&template), None, None, None, ctx)
         {
-            Ok((file, _)) => {
+            Ok((file, _, before)) => {
+                if let Ok((after, _)) = self.service.read_file(&file) {
+                    self.record_snapshot(vec![(file.clone(), before, after)], "capture", &file, cx);
+                }
                 self.set_status(format!("Captured to {}", file.display()), cx);
                 self.refresh_stats(cx);
             }

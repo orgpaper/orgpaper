@@ -122,30 +122,40 @@ pub(super) fn spell_visible(
 }
 
 /// Shift misspelling ranges (byte offsets into the pre-edit text)
-/// through one edit `(start, old_end, new_end)`: ranges ending at or
-/// before the edit stay, ranges starting at or after the old edit
-/// end shift by the length delta, and ranges overlapping the edit
-/// are dropped (the post-quiet recheck re-adds them if still wrong).
-/// An insertion exactly at a word's start shifts the word (typing
-/// before it); one exactly at its end leaves it unchanged.
+/// through an edit chain: ranges ending at or before an edit stay,
+/// ranges starting at or after its old end shift by the length
+/// delta, and ranges overlapping an edit are dropped (the
+/// post-quiet recheck re-adds them if still wrong). An insertion
+/// exactly at a word's start shifts the word (typing before it);
+/// one exactly at its end leaves it unchanged.
 pub(super) fn remap_misspellings(
     spell: Vec<Misspelling>,
-    edit: (usize, usize, usize),
+    chain: &[crate::undo::AppEditSet],
 ) -> Vec<Misspelling> {
-    let (s, oe, ne) = edit;
-    let delta = ne as i64 - oe as i64;
     spell
         .into_iter()
         .filter_map(|mut m| {
-            if m.end <= s {
-                Some(m)
-            } else if m.start >= oe {
+            for set in chain {
+                let mut delta: i64 = 0;
+                let mut dropped = false;
+                for e in &set.edits {
+                    let (s, oe) = (e.range.start, e.range.end);
+                    if m.end <= s {
+                        break;
+                    } else if m.start >= oe {
+                        delta += e.replacement.len() as i64 - (oe - s) as i64;
+                    } else {
+                        dropped = true;
+                        break;
+                    }
+                }
+                if dropped {
+                    return None;
+                }
                 m.start = (m.start as i64 + delta).max(0) as usize;
-                m.end = ((m.end as i64 + delta).max(m.start as i64)) as usize;
-                Some(m)
-            } else {
-                None
+                m.end = (m.end as i64 + delta).max(m.start as i64) as usize;
             }
+            Some(m)
         })
         .collect()
 }
@@ -607,35 +617,6 @@ pub(super) fn newline_replacement(
         ));
     }
     Some((sel_a, sel_b, cont))
-}
-
-/// Diff range between two texts: (start, old_end, new_end) of the
-/// first differing region, snapped to char boundaries of `new`.
-pub(super) fn changed_range(old: &str, new: &str) -> Option<(usize, usize, usize)> {
-    let minlen = old.len().min(new.len());
-    let mut p = 0usize;
-    while p < minlen && old.as_bytes()[p] == new.as_bytes()[p] {
-        p += 1;
-    }
-    while p > 0 && !new.is_char_boundary(p) {
-        p -= 1;
-    }
-    let mut suf = 0usize;
-    while suf < minlen - p
-        && old.as_bytes()[old.len() - 1 - suf] == new.as_bytes()[new.len() - 1 - suf]
-    {
-        suf += 1;
-    }
-    while suf > 0 && !new.is_char_boundary(new.len() - suf) {
-        suf -= 1;
-    }
-    let oe = old.len() - suf;
-    let ne = new.len() - suf;
-    if p == oe && p == ne {
-        None
-    } else {
-        Some((p, oe, ne))
-    }
 }
 
 /// Whether a changed region is big enough to goggle-highlight:

@@ -32,7 +32,7 @@ pub(super) fn paint_table(
     // Row ranges may include the trailing newline; exclude it so a
     // caret on the line below isn't claimed by the table fallback.
     let last_end = if last_end > first_start
-        && view.buffer.text.as_bytes().get(last_end - 1) == Some(&b'\n')
+        && view.buffer.snapshot().as_bytes().get(last_end - 1) == Some(&b'\n')
     {
         last_end - 1
     } else {
@@ -128,7 +128,7 @@ pub(super) fn paint_table(
             // (typed trailing spaces stay in the segment even though
             // the trimmed content range excludes them).
             let seg_range = raw_range.map(|(rs, re)| {
-                let text = &view.buffer.text;
+                let text = view.buffer.snapshot();
                 let s0 = text[..rs].rfind('|').map(|i| i + 1).unwrap_or(rs);
                 let e0 = text[re..].find('|').map(|i| re + i).unwrap_or(re);
                 (s0, e0)
@@ -153,7 +153,7 @@ pub(super) fn paint_table(
             let raw_range = if is_active {
                 seg_range.map(|seg| {
                     let content = raw_range.unwrap_or(seg);
-                    active_cell_range(&view.buffer.text, seg, content, caret, (sel_a, sel_b))
+                    active_cell_range(&view.buffer.snapshot(), seg, content, caret, (sel_a, sel_b))
                 })
             } else {
                 raw_range
@@ -163,7 +163,7 @@ pub(super) fn paint_table(
             // cell shows raw text in ink (editing).
             let display_text: String = shape_safe(&if is_active {
                 raw_range
-                    .map(|(rs, re)| view.buffer.text[rs..re].to_string())
+                    .map(|(rs, re)| view.buffer.slice_to_string(rs..re))
                     .unwrap_or_else(|| cell.clone())
             } else {
                 cell.clone()
@@ -203,7 +203,7 @@ pub(super) fn paint_table(
             if is_active {
                 caret_in_any_cell = true;
                 if let Some((rs, re)) = raw_range {
-                    let raw = &view.buffer.text[rs..re];
+                    let raw = view.buffer.slice_to_string(rs..re);
                     let cap = tv.col_cap_chars(ci);
                     active_paint = Some(ActivePaint {
                         x: cx0,
@@ -215,7 +215,7 @@ pub(super) fn paint_table(
                         rs,
                         caret_local: caret.saturating_sub(rs),
                         sel: (sel_a, sel_b),
-                        wraps: UnicodeWidthStr::width(raw) > cap,
+                        wraps: UnicodeWidthStr::width(raw.as_str()) > cap,
                         cap,
                     });
                 }
@@ -241,7 +241,7 @@ pub(super) fn paint_table(
                     } else {
                         let cap = tv.col_cap_chars(ci);
                         let visible = cell_visible_text(
-                            &view.buffer.text,
+                            &view.buffer.snapshot(),
                             raw_range,
                             &display_text,
                             &tv.markups,
@@ -327,7 +327,7 @@ pub(super) fn paint_table(
                 // the column cap; cookie tokens ride faintly after
                 // the last line.
                 let (segs, tokens) = cell_styled_segments(
-                    &view.buffer.text,
+                    &view.buffer.snapshot(),
                     raw_range,
                     &display_text,
                     &tv.markups,

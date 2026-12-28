@@ -7,7 +7,7 @@ impl WorkspaceView {
         let (text, path) = {
             let b = &ed.read(cx).buffer;
             (
-                b.text.clone(),
+                b.snapshot(),
                 b.path
                     .clone()
                     .unwrap_or_else(|| PathBuf::from("scratch.org")),

@@ -6,7 +6,7 @@ impl EditorView {
             return;
         };
         match orgpaper_core::ops::cycle_todo(
-            &self.buffer.text,
+            &self.buffer.snapshot(),
             self.buffer
                 .path
                 .as_deref()
@@ -28,8 +28,8 @@ impl EditorView {
             return false;
         };
         let now = self.service.now();
-        match orgpaper_core::ops::clock_out(&self.buffer.text, &self.core_cfg, start, now) {
-            Ok(e) if e.text != self.buffer.text => {
+        match orgpaper_core::ops::clock_out(&self.buffer.snapshot(), &self.core_cfg, start, now) {
+            Ok(e) if e.text != self.buffer.snapshot() => {
                 self.apply_core_edited(e, cx);
                 true
             }
@@ -45,12 +45,12 @@ impl EditorView {
         let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
             return false;
         };
-        if orgpaper_core::ops::has_running_clock(&self.buffer.text, &self.core_cfg, start) {
+        if orgpaper_core::ops::has_running_clock(&self.buffer.snapshot(), &self.core_cfg, start) {
             return false;
         }
         let now = self.service.now();
-        match orgpaper_core::ops::clock_in(&self.buffer.text, &self.core_cfg, start, now) {
-            Ok(e) if e.text != self.buffer.text => {
+        match orgpaper_core::ops::clock_in(&self.buffer.snapshot(), &self.core_cfg, start, now) {
+            Ok(e) if e.text != self.buffer.snapshot() => {
                 self.apply_core_edited(e, cx);
                 true
             }
@@ -65,8 +65,8 @@ impl EditorView {
         let Some(start) = self.entry_start_at(self.buffer.cursor()) else {
             return false;
         };
-        match orgpaper_core::ops::clock_cancel(&self.buffer.text, &self.core_cfg, start) {
-            Ok(e) if e.text != self.buffer.text => {
+        match orgpaper_core::ops::clock_cancel(&self.buffer.snapshot(), &self.core_cfg, start) {
+            Ok(e) if e.text != self.buffer.snapshot() => {
                 self.apply_core_edited(e, cx);
                 true
             }
@@ -102,7 +102,8 @@ impl EditorView {
             .path
             .clone()
             .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
-        let entries = orgpaper_core::model::parse_entries(&self.buffer.text, &path, &self.core_cfg);
+        let entries =
+            orgpaper_core::model::parse_entries(&self.buffer.snapshot(), &path, &self.core_cfg);
         let Some(entry) = entries.iter().find(|e| e.start == start) else {
             return;
         };
@@ -134,7 +135,7 @@ impl EditorView {
             }
         };
         match orgpaper_core::ops::set_todo(
-            &self.buffer.text,
+            &self.buffer.snapshot(),
             &path,
             &self.core_cfg,
             start,
@@ -158,7 +159,7 @@ impl EditorView {
             .clone()
             .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
         match orgpaper_core::ops::cycle_priority(
-            &self.buffer.text,
+            &self.buffer.snapshot(),
             &path,
             &self.core_cfg,
             start,
@@ -215,8 +216,8 @@ impl EditorView {
             return;
         }
         if let WidgetKind::FootnoteJump { target } = widget {
-            let t = (*target).min(self.buffer.text.len());
-            let t = crate::buffer::clamp_boundary(&self.buffer.text, t);
+            let t = (*target).min(self.buffer.len());
+            let t = self.buffer.clamp_boundary(t);
             self.buffer.collapse(t);
             cx.notify();
             return;
@@ -252,7 +253,7 @@ impl EditorView {
                 WidgetKind::TableRecalc { .. } | WidgetKind::FootnoteJump { .. } => None,
             }
         };
-        if let Some(e) = run(&self.buffer.text.clone(), &self.core_cfg) {
+        if let Some(e) = run(&self.buffer.snapshot(), &self.core_cfg) {
             self.arm_goggle();
             self.apply_core_edited(e, cx);
         }
@@ -343,7 +344,7 @@ impl EditorView {
     /// implemented). The caret keeps its column where possible.
     pub fn toggle_heading_at_caret(&mut self, cx: &mut Context<Self>) {
         let caret = self.buffer.cursor();
-        let text = &self.buffer.text;
+        let text = self.buffer.snapshot();
         let line_start = text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let line_end = text[caret..]
             .find('\n')
@@ -376,7 +377,7 @@ impl EditorView {
         for link in doc.links() {
             let r = link.range();
             let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
-            if offset >= s && offset <= e && e <= self.buffer.text.len() {
+            if offset >= s && offset <= e && e <= self.buffer.len() {
                 return Some((s, e, link.raw_link()));
             }
         }
@@ -494,7 +495,8 @@ impl EditorView {
             .path
             .clone()
             .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
-        let entries = orgpaper_core::model::parse_entries(&self.buffer.text, &path, &self.core_cfg);
+        let entries =
+            orgpaper_core::model::parse_entries(&self.buffer.snapshot(), &path, &self.core_cfg);
         let caret = self.buffer.cursor();
         entries
             .into_iter()
@@ -507,7 +509,7 @@ impl EditorView {
                     .path
                     .clone()
                     .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
-                orgpaper_core::model::parse_entries(&self.buffer.text, &path2, &self.core_cfg)
+                orgpaper_core::model::parse_entries(&self.buffer.snapshot(), &path2, &self.core_cfg)
                     .into_iter()
                     .rev()
                     .find(|e| e.start <= caret)
@@ -542,7 +544,7 @@ impl EditorView {
             return;
         }
         let stars = "*".repeat(entry.level + 1);
-        let at = entry.heading_end.min(self.buffer.text.len());
+        let at = entry.heading_end.min(self.buffer.len());
         let insert = format!("\n{stars} ");
         self.buffer.replace_range(at, at, &insert, Group::New);
         self.buffer.collapse(at + 1 + stars.len() + 1);
@@ -561,12 +563,12 @@ impl EditorView {
         // on char boundaries by construction.
         let ts = |n: usize| orgcst::TextSize::from(u32::try_from(n).unwrap_or(u32::MAX));
         let edits = orgcst::EditSet::single(
-            &self.buffer.text,
+            &self.buffer.snapshot(),
             orgcst::TextRange::new(ts(entry_start), ts(entry_end)),
             new_sub,
         )
         .expect("subtree span is inside the buffer by construction");
-        let edited = orgpaper_core::ops::Edited::from_hops(&self.buffer.text, vec![edits]);
+        let edited = orgpaper_core::ops::Edited::from_hops(&self.buffer.snapshot(), vec![edits]);
         self.apply_core_edited(edited, cx);
     }
 
@@ -580,7 +582,7 @@ impl EditorView {
         if new_level < 1 {
             return;
         }
-        let subtree = self.buffer.text[entry.start..entry.subtree_end].to_string();
+        let subtree = self.buffer.slice_to_string(entry.start..entry.subtree_end);
         match orgpaper_core::ops::relevel_text(&subtree, &self.core_cfg, new_level as usize) {
             Ok(new_sub) => {
                 let (s, e) = (entry.start, entry.subtree_end);
@@ -598,7 +600,8 @@ impl EditorView {
             .path
             .clone()
             .unwrap_or_else(|| std::path::PathBuf::from("scratch.org"));
-        let entries = orgpaper_core::model::parse_entries(&self.buffer.text, &path, &self.core_cfg);
+        let entries =
+            orgpaper_core::model::parse_entries(&self.buffer.snapshot(), &path, &self.core_cfg);
         let caret = self.buffer.cursor();
         let Some(idx) = entries
             .iter()
@@ -628,17 +631,17 @@ impl EditorView {
         // a = earlier sibling, b = later sibling; swap spans. One
         // replacement of [a.start, b.subtree_end): the caret is moved
         // by hand below, so no finer mapping through the swap is needed.
-        let text = &self.buffer.text;
+        let text = self.buffer.snapshot();
         let swapped =
-            swapped_sibling_span(text, (a.start, a.subtree_end), (b.start, b.subtree_end));
+            swapped_sibling_span(&text, (a.start, a.subtree_end), (b.start, b.subtree_end));
         let ts = |n: usize| orgcst::TextSize::from(u32::try_from(n).unwrap_or(u32::MAX));
         let edits = orgcst::EditSet::single(
-            text,
+            &text,
             orgcst::TextRange::new(ts(a.start), ts(b.subtree_end)),
             swapped,
         )
         .expect("sibling spans are inside the buffer by construction");
-        let edited = orgpaper_core::ops::Edited::from_hops(text, vec![edits]);
+        let edited = orgpaper_core::ops::Edited::from_hops(&text, vec![edits]);
         // Keep the caret inside the moved subtree (shift by span delta).
         let caret = self.buffer.cursor();
         let (s, e) = (entry.start, entry.subtree_end);
@@ -651,7 +654,7 @@ impl EditorView {
         };
         let _ = (s, e);
         self.apply_core_edited(edited, cx);
-        self.buffer.collapse(new_caret.min(self.buffer.text.len()));
+        self.buffer.collapse(new_caret.min(self.buffer.len()));
         self.shape_cache.clear();
         cx.notify();
     }
@@ -663,13 +666,13 @@ impl EditorView {
         self.buffer
             .replace_range(caret, caret, "[fn:1] ", Group::New);
         let mut tail = String::new();
-        if !self.buffer.text.ends_with('\n') {
+        if !self.buffer.snapshot().ends_with('\n') {
             tail.push('\n');
         }
         tail.push_str("\n[fn:1] ");
-        let at = self.buffer.text.len();
+        let at = self.buffer.len();
         self.buffer.replace_range(at, at, &tail, Group::New);
-        self.buffer.collapse(self.buffer.text.len());
+        self.buffer.collapse(self.buffer.len());
         self.after_text_change(cx);
     }
 
@@ -678,7 +681,7 @@ impl EditorView {
     /// continuation line. Returns `false` outside lists.
     pub fn insert_next_list_item(&mut self, cx: &mut Context<Self>) -> bool {
         let caret = self.buffer.cursor();
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let Some(info) = list_item_at(&text, caret).or_else(|| list_parent_item(&text, caret))
         else {
             return false;
@@ -698,7 +701,7 @@ impl EditorView {
         self.ensure_decorations();
         let caret = self.buffer.cursor();
         let (insert_at, insert) =
-            heading_insert_after_subtree(&self.buffer.text, &self.core_cfg, caret);
+            heading_insert_after_subtree(&self.buffer.snapshot(), &self.core_cfg, caret);
         self.table_nav = None;
         self.buffer
             .replace_range(insert_at, insert_at, &insert, Group::New);

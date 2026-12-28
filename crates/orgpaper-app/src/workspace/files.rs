@@ -80,7 +80,7 @@ impl WorkspaceView {
                 for ed in self.all_editor_entities() {
                     let (path, text) = {
                         let e = ed.read(cx);
-                        (e.buffer.path.clone(), e.buffer.text.clone())
+                        (e.buffer.path.clone(), e.buffer.snapshot())
                     };
                     let eff = match path.as_deref() {
                         Some(p) => self.service.effective_core_config(p, &text),
@@ -348,7 +348,7 @@ impl WorkspaceView {
         for ed in self.editors.clone() {
             let (path, text) = {
                 let b = &ed.read(cx).buffer;
-                (b.path.clone(), b.text.clone())
+                (b.path.clone(), b.snapshot())
             };
             let Some(path) = path else { continue };
             let canon = canon_or(path);

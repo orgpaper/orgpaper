@@ -1,12 +1,618 @@
 use super::*;
 
 impl WorkspaceView {
-    pub fn sync_buffer_text(&mut self, buffer_id: usize, text: String, cx: &mut Context<Self>) {
+    pub fn sync_buffer_payload(
+        &mut self,
+        buffer_id: usize,
+        rope: crop::Rope,
+        chain: Vec<crate::undo::AppEditSet>,
+        base_rev: u64,
+        result_rev: u64,
+        cx: &mut Context<Self>,
+    ) {
         for ed in self.all_editor_entities() {
             if ed.read(cx).buffer.id == buffer_id {
-                ed.update(cx, |e, ecx| e.sync_text_from_peer(text.clone(), ecx));
+                ed.update(cx, |e, ecx| {
+                    e.sync_from_peer(rope.clone(), chain.clone(), base_rev, result_rev, ecx)
+                });
             }
         }
+    }
+
+    /// Wholesale rope adoption for reload-style syncs (no chain).
+    pub fn sync_buffer_rope(
+        &mut self,
+        buffer_id: usize,
+        rope: crop::Rope,
+        result_rev: u64,
+        cx: &mut Context<Self>,
+    ) {
+        for ed in self.all_editor_entities() {
+            if ed.read(cx).buffer.id == buffer_id {
+                ed.update(cx, |e, ecx| {
+                    e.sync_from_peer(rope.clone(), Vec::new(), u64::MAX, result_rev, ecx)
+                });
+            }
+        }
+    }
+
+    // -- shared per-file undo history ---------------------------------
+
+    pub(super) fn history_for_file(&mut self, canon: &Path) -> crate::undo::HistoryHandle {
+        if let Some(h) = self.histories.get(canon) {
+            return h.clone();
+        }
+        const MAX_HISTORIES: usize = 64;
+        if self.histories.len() >= MAX_HISTORIES
+            && let Some(old) = self.history_order.first().cloned()
+        {
+            self.history_order.remove(0);
+            self.histories.remove(&old);
+        }
+        let h = crate::undo::new_history(Some(canon.to_path_buf()));
+        self.histories.insert(canon.to_path_buf(), h.clone());
+        self.history_order.push(canon.to_path_buf());
+        h
+    }
+
+    pub(super) fn history_for_path(&self, canon: &Path) -> Option<crate::undo::HistoryHandle> {
+        self.histories.get(canon).cloned()
+    }
+
+    /// Register `handle` under a new path (write-file-as): drop any
+    /// previous registry key for the same handle, adopt the new one.
+    pub(super) fn adopt_history(&mut self, canon: &Path, handle: crate::undo::HistoryHandle) {
+        let mut stale = Vec::new();
+        for (k, v) in &self.histories {
+            if std::rc::Rc::ptr_eq(v, &handle) && k != canon {
+                stale.push(k.clone());
+            }
+        }
+        for k in stale {
+            self.histories.remove(&k);
+            self.history_order.retain(|p| p != &k);
+        }
+        handle.borrow_mut().file = Some(canon.to_path_buf());
+        if !self.histories.contains_key(canon) {
+            self.histories.insert(canon.to_path_buf(), handle);
+            self.history_order.push(canon.to_path_buf());
+        }
+    }
+
+    /// Save-first for open dirty buffers of `file` (service-op
+    /// precondition so the on-disk operation sees buffer text and
+    /// the buffer starts the history entry from a saved state).
+    pub(super) fn save_first_buffers_of(
+        &mut self,
+        file: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let target = canon_or(file.to_path_buf());
+        for ed in self.all_editor_entities() {
+            let (path, dirty, bid) = {
+                let b = &ed.read(cx).buffer;
+                (b.path.clone(), b.is_dirty(), b.id)
+            };
+            let hit = path
+                .as_deref()
+                .map(|p| canon_or(p.to_path_buf()) == target)
+                .unwrap_or(false);
+            if hit && dirty {
+                let hash = ed.update(cx, |e, _| e.save())?;
+                if let Some(h) = hash {
+                    self.sync_buffer_saved(bid, h, cx);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a completed single-file service operation (already
+    /// written to disk by the service) in the file's shared
+    /// history and apply it to open buffers. Buffers must be clean
+    /// (save-first beforehand); dirty ones are skipped.
+    pub(super) fn record_and_apply_service_edit(
+        &mut self,
+        file: &Path,
+        before: &str,
+        edited: &orgpaper_core::ops::Edited,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if edited.text == before {
+            return false;
+        }
+        let canon = canon_or(file.to_path_buf());
+        let hash_before = orgpaper_service::fsio::hash_text(before);
+        let hash_after = orgpaper_service::fsio::hash_text(&edited.text);
+        // Convert hop chain, capturing replaced text stepwise.
+        let mut forward: Vec<crate::undo::AppEditSet> = Vec::new();
+        let mut cur = before.to_string();
+        for hop in &edited.hops {
+            let set = crate::undo::AppEditSet::from_orgcst(hop, &cur);
+            cur = set.apply_to_text(&cur);
+            forward.push(set);
+        }
+        if forward.is_empty() || cur != edited.text {
+            self.record_snapshot(
+                vec![(canon.clone(), before.to_string(), edited.text.clone())],
+                label,
+                &canon,
+                cx,
+            );
+            return true;
+        }
+        // Open clean buffers of this file receive the chain; the
+        // first one records the history entry.
+        let mut targets: Vec<Entity<EditorView>> = Vec::new();
+        for ed in self.all_editor_entities() {
+            let (path, at_before) = {
+                let b = &ed.read(cx).buffer;
+                (
+                    b.path.clone(),
+                    orgpaper_service::fsio::hash_text(&b.snapshot()) == hash_before,
+                )
+            };
+            let hit = at_before
+                && path
+                    .as_deref()
+                    .map(|p| canon_or(p.to_path_buf()) == canon)
+                    .unwrap_or(false);
+            if hit {
+                targets.push(ed);
+            }
+        }
+        if targets.is_empty() {
+            let h = self.history_for_file(&canon);
+            let mut hb = h.borrow_mut();
+            let state_before = hb.current_state;
+            let state_after = hb.alloc_state();
+            let inverse: Vec<crate::undo::AppEditSet> =
+                forward.iter().rev().map(|s| s.inverse()).collect();
+            hb.push_entry(crate::undo::HistoryEntry {
+                seq: crate::undo::next_seq(),
+                origin: crate::undo::Origin::Service,
+                label: label.to_string(),
+                state_before,
+                state_after,
+                hash_before: Some(hash_before),
+                hash_after: Some(hash_after),
+                disk_backed: true,
+                caret_before: None,
+                caret_after: None,
+                kind: crate::undo::HistoryKind::Edits { forward, inverse },
+            });
+            hb.saved_state = state_after;
+            hb.last_own_hash = Some(hash_after);
+            return true;
+        }
+        for (i, ed) in targets.iter().enumerate() {
+            let hash_after_c = hash_after;
+            ed.update(cx, |e, ecx| {
+                let changed = e.apply_history_chain(
+                    &forward,
+                    i == 0,
+                    label,
+                    Some(hash_before),
+                    Some(hash_after_c),
+                    ecx,
+                );
+                if changed {
+                    e.buffer.mark_saved(hash_after_c);
+                }
+            });
+        }
+        true
+    }
+
+    /// Record a multi-part/multi-file operation as one snapshot
+    /// entry in the primary file's history (already written to
+    /// disk) and adopt the new texts in clean open buffers.
+    /// Non-primary files get their histories reset (their local
+    /// undo no longer describes the adopted content).
+    pub(super) fn record_snapshot(
+        &mut self,
+        files: Vec<(PathBuf, String, String)>,
+        label: &str,
+        primary: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let canon_primary = canon_or(primary.to_path_buf());
+        let snapshots: Vec<crate::undo::FileSnapshot> = files
+            .iter()
+            .map(|(p, before, after)| crate::undo::FileSnapshot {
+                path: canon_or(p.clone()),
+                before: before.clone(),
+                after: after.clone(),
+                hash_before: orgpaper_service::fsio::hash_text(before),
+                hash_after: orgpaper_service::fsio::hash_text(after),
+            })
+            .collect();
+        let (hash_before, hash_after) = snapshots
+            .iter()
+            .find(|s| s.path == canon_primary)
+            .map(|s| (s.hash_before, s.hash_after))
+            .unwrap_or((0, 0));
+        {
+            let h = self.history_for_file(&canon_primary);
+            let mut hb = h.borrow_mut();
+            let state_before = hb.current_state;
+            let state_after = hb.alloc_state();
+            hb.push_entry(crate::undo::HistoryEntry {
+                seq: crate::undo::next_seq(),
+                origin: crate::undo::Origin::Service,
+                label: label.to_string(),
+                state_before,
+                state_after,
+                hash_before: Some(hash_before),
+                hash_after: Some(hash_after),
+                disk_backed: true,
+                caret_before: None,
+                caret_after: None,
+                kind: crate::undo::HistoryKind::Snapshot {
+                    files: snapshots.clone(),
+                },
+            });
+            hb.saved_state = state_after;
+            hb.last_own_hash = Some(hash_after);
+        }
+        for snap in &snapshots {
+            if snap.path != canon_primary {
+                let dh = self.history_for_file(&snap.path);
+                dh.borrow_mut().reset_to_saved(snap.hash_after);
+            }
+        }
+        // Adopt after-texts in clean open buffers.
+        for snap in &snapshots {
+            for ed in self.all_editor_entities() {
+                let (path, at_before) = {
+                    let b = &ed.read(cx).buffer;
+                    (
+                        b.path.clone(),
+                        orgpaper_service::fsio::hash_text(&b.snapshot()) == snap.hash_before,
+                    )
+                };
+                let hit = at_before
+                    && path
+                        .as_deref()
+                        .map(|p| canon_or(p.to_path_buf()) == snap.path)
+                        .unwrap_or(false);
+                if hit {
+                    let after = snap.after.clone();
+                    let ha = snap.hash_after;
+                    ed.update(cx, |e, ecx| {
+                        e.adopt_snapshot_text(after, ecx);
+                        e.buffer.mark_saved(ha);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Execute one history move. Peek-validates first (stacks and
+    /// documents untouched on refusal), then applies text/disk
+    /// effects, then moves the entry between stacks.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_entry(
+        &mut self,
+        handle: &crate::undo::HistoryHandle,
+        primary: &Path,
+        redo: bool,
+        requesting: Option<Entity<EditorView>>,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let entry = {
+            let hb = handle.borrow();
+            if redo {
+                hb.peek_redo().cloned()
+            } else {
+                hb.peek_undo().cloned()
+            }
+        }
+        .ok_or_else(|| {
+            if redo {
+                "Nothing to redo"
+            } else {
+                "Nothing to undo"
+            }
+            .to_string()
+        })?;
+        match &entry.kind {
+            crate::undo::HistoryKind::Edits { forward, inverse } => {
+                let chain: &[crate::undo::AppEditSet] = if redo { forward } else { inverse };
+                let base_hash = if redo {
+                    entry.hash_before
+                } else {
+                    entry.hash_after
+                };
+                let (cur_text, cur_hash) = if entry.disk_backed {
+                    let (t, h) = self.service.read_file(primary).map_err(|e| e.to_string())?;
+                    if Some(h) != base_hash {
+                        return Err(format!(
+                            "{} changed on disk since the last operation; \
+                             the history entry is kept — revert or fix the file",
+                            primary.display()
+                        ));
+                    }
+                    (t, h)
+                } else {
+                    (String::new(), 0)
+                };
+                let canon = canon_or(primary.to_path_buf());
+                let mut applied: Vec<Entity<EditorView>> = Vec::new();
+                for ed in self.all_editor_entities() {
+                    let (path, snap_hash_ok) = {
+                        let b = &ed.read(cx).buffer;
+                        let ok = !entry.disk_backed
+                            || base_hash == Some(orgpaper_service::fsio::hash_text(&b.snapshot()));
+                        (
+                            b.path
+                                .as_deref()
+                                .map(|p| canon_or(p.to_path_buf()) == canon)
+                                .unwrap_or(false),
+                            ok,
+                        )
+                    };
+                    if path && snap_hash_ok {
+                        applied.push(ed);
+                    }
+                }
+                // Disk first (from the validated disk text), so a
+                // failed write leaves buffers and stacks untouched.
+                let mut new_hash: Option<u64> = None;
+                if entry.disk_backed {
+                    let mut text = cur_text.clone();
+                    for set in chain {
+                        text = set.apply_to_text(&text);
+                    }
+                    let h = self
+                        .service
+                        .write_file(primary, &text, Some(cur_hash))
+                        .map_err(|e| e.to_string())?;
+                    new_hash = Some(h);
+                }
+                for ed in &applied {
+                    let chain_c: Vec<crate::undo::AppEditSet> = chain.to_vec();
+                    ed.update(cx, |e, ecx| {
+                        e.apply_history_chain(&chain_c, false, "", None, None, ecx);
+                    });
+                }
+                {
+                    let mut hb = handle.borrow_mut();
+                    if redo {
+                        hb.move_redo_to_undo();
+                    } else {
+                        hb.move_undo_to_redo();
+                    }
+                    if let Some(h) = new_hash {
+                        hb.last_own_hash = Some(h);
+                    }
+                }
+                if let Some(h) = new_hash {
+                    for ed in &applied {
+                        ed.update(cx, |e, _| e.buffer.mark_saved(h));
+                    }
+                }
+                if let Some(req) = &requesting {
+                    let caret = if redo {
+                        entry.caret_after
+                    } else {
+                        entry.caret_before
+                    };
+                    if let Some((a, hd)) = caret {
+                        req.update(cx, |e, _| e.buffer.set_selection(a, hd));
+                    }
+                }
+                if entry.disk_backed {
+                    self.refresh_agenda_hits();
+                }
+                Ok(entry.label.clone())
+            }
+            crate::undo::HistoryKind::Snapshot { files } => {
+                // Validate every file's current hash first.
+                let mut currents: Vec<(String, u64)> = Vec::with_capacity(files.len());
+                for f in files {
+                    let expect = if redo { f.hash_before } else { f.hash_after };
+                    let (text, hash) = match self.service.read_file(&f.path) {
+                        Ok(v) => v,
+                        Err(_) => (String::new(), orgpaper_service::fsio::hash_text("")),
+                    };
+                    if hash != expect {
+                        return Err(format!(
+                            "{} changed on disk since the last operation; \
+                             the history entry is kept — revert or fix the file",
+                            f.path.display()
+                        ));
+                    }
+                    currents.push((text, hash));
+                }
+                // Non-primary files must not have newer operations.
+                let canon_primary = canon_or(primary.to_path_buf());
+                for f in files {
+                    if f.path != canon_primary
+                        && let Some(dh) = self.history_for_path(&f.path)
+                        && let Some(top) = dh.borrow().peek_undo().cloned()
+                        && top.seq > entry.seq
+                    {
+                        return Err(format!(
+                            "{} has newer changes; undo them first",
+                            f.path.display()
+                        ));
+                    }
+                    for ed in self.all_editor_entities() {
+                        let (path, dirty) = {
+                            let b = &ed.read(cx).buffer;
+                            (
+                                b.path
+                                    .as_deref()
+                                    .map(|p| canon_or(p.to_path_buf()) == f.path)
+                                    .unwrap_or(false),
+                                b.is_dirty(),
+                            )
+                        };
+                        if path && dirty {
+                            return Err(format!(
+                                "{} has unsaved changes; undo or save them first",
+                                f.path.display()
+                            ));
+                        }
+                    }
+                }
+                // Write disks.
+                let mut new_hashes: Vec<u64> = Vec::with_capacity(files.len());
+                for (i, f) in files.iter().enumerate() {
+                    let target = if redo {
+                        f.after.clone()
+                    } else {
+                        f.before.clone()
+                    };
+                    let h = self
+                        .service
+                        .write_file(&f.path, &target, Some(currents[i].1))
+                        .map_err(|e| e.to_string())?;
+                    new_hashes.push(h);
+                }
+                {
+                    let mut hb = handle.borrow_mut();
+                    if redo {
+                        hb.move_redo_to_undo();
+                    } else {
+                        hb.move_undo_to_redo();
+                    }
+                }
+                // Adopt texts in clean open buffers.
+                for (i, f) in files.iter().enumerate() {
+                    let target = if redo {
+                        f.after.clone()
+                    } else {
+                        f.before.clone()
+                    };
+                    let base_hash = if redo { f.hash_before } else { f.hash_after };
+                    for ed in self.all_editor_entities() {
+                        let hit = {
+                            let b = &ed.read(cx).buffer;
+                            orgpaper_service::fsio::hash_text(&b.snapshot()) == base_hash
+                                && b.path
+                                    .as_deref()
+                                    .map(|p| canon_or(p.to_path_buf()) == f.path)
+                                    .unwrap_or(false)
+                        };
+                        if hit {
+                            let ha = new_hashes[i];
+                            let t = target.clone();
+                            ed.update(cx, |e, ecx| {
+                                e.adopt_snapshot_text(t, ecx);
+                                e.buffer.mark_saved(ha);
+                            });
+                        }
+                    }
+                }
+                // Primary history bookkeeping when no buffer adopted.
+                {
+                    let mut hb = handle.borrow_mut();
+                    hb.saved_state = hb.current_state;
+                    if let Some(pos) = files.iter().position(|f| f.path == canon_primary) {
+                        hb.last_own_hash = Some(new_hashes[pos]);
+                    }
+                }
+                self.refresh_agenda_hits();
+                Ok(entry.label.clone())
+            }
+        }
+    }
+
+    /// Editor-initiated undo/redo of a disk-backed or snapshot
+    /// entry (routed from `EditorView::do_undo`/`do_redo`).
+    pub fn execute_history_undo_for_buffer(&mut self, buffer_id: usize, cx: &mut Context<Self>) {
+        self.execute_history_for_buffer(buffer_id, false, cx);
+    }
+
+    pub fn execute_history_redo_for_buffer(&mut self, buffer_id: usize, cx: &mut Context<Self>) {
+        self.execute_history_for_buffer(buffer_id, true, cx);
+    }
+
+    fn execute_history_for_buffer(&mut self, buffer_id: usize, redo: bool, cx: &mut Context<Self>) {
+        let found = self
+            .all_editor_entities()
+            .into_iter()
+            .find(|ed| ed.read(cx).buffer.id == buffer_id);
+        let Some(ed) = found else { return };
+        let (path, handle) = {
+            let b = &ed.read(cx).buffer;
+            (b.path.clone(), b.history_handle())
+        };
+        let Some(file) = path else { return };
+        let canon = canon_or(file);
+        match self.execute_entry(&handle, &canon, redo, Some(ed), cx) {
+            Ok(label) => self.set_status(
+                format!("{} {}", if redo { "Redid" } else { "Undid" }, label),
+                cx,
+            ),
+            Err(m) => self.set_status(m, cx),
+        }
+        cx.notify();
+    }
+
+    /// Agenda selection: the latest service entry overall (undo)
+    /// or the earliest undone service entry (redo), refused when
+    /// it is not on top of its file's stack (editor changes in
+    /// between must be undone/redone in the editor first).
+    fn select_agenda_entry(
+        &self,
+        redo: bool,
+    ) -> Result<
+        (
+            crate::undo::HistoryHandle,
+            PathBuf,
+            crate::undo::HistoryEntry,
+        ),
+        String,
+    > {
+        let all: Vec<(PathBuf, crate::undo::HistoryHandle)> = self
+            .histories
+            .iter()
+            .map(|(p, h)| (p.clone(), h.clone()))
+            .collect();
+        let (file, seq) = crate::undo::select_service_entry(&all, redo)?;
+        let handle = self
+            .history_for_path(&file)
+            .expect("selected file is registered");
+        let entry = {
+            let hb = handle.borrow();
+            let top = if redo { hb.peek_redo() } else { hb.peek_undo() };
+            top.filter(|e| e.seq == seq)
+                .cloned()
+                .expect("selected entry is the stack top")
+        };
+        Ok((handle, file, entry))
+    }
+
+    pub(super) fn agenda_history_undo(&mut self, cx: &mut Context<Self>) {
+        self.agenda_history_move(false, cx);
+    }
+
+    pub(super) fn agenda_history_redo(&mut self, cx: &mut Context<Self>) {
+        self.agenda_history_move(true, cx);
+    }
+
+    fn agenda_history_move(&mut self, redo: bool, cx: &mut Context<Self>) {
+        match self.select_agenda_entry(redo) {
+            Ok((handle, file, _entry)) => {
+                if let Err(e) = self.save_first_buffers_of(&file, cx) {
+                    self.set_status(e, cx);
+                    return;
+                }
+                match self.execute_entry(&handle, &file, redo, None, cx) {
+                    Ok(label) => self.set_status(
+                        format!("{} {}", if redo { "Redid" } else { "Undid" }, label),
+                        cx,
+                    ),
+                    Err(m) => self.set_status(m, cx),
+                }
+            }
+            Err(m) => self.set_status(m, cx),
+        }
+        cx.notify();
     }
 
     /// Push effective line-number visibility (global OR per-window
@@ -45,7 +651,7 @@ impl WorkspaceView {
         // Setup-file aware: the buffer's effective config (its
         // setup's `#+TODO:` vocabulary included), not just global.
         let core_cfg = match buffer.path.as_deref() {
-            Some(p) => self.service.effective_core_config(p, &buffer.text),
+            Some(p) => self.service.effective_core_config(p, &buffer.snapshot()),
             None => self.service.core_config().clone(),
         };
         let aliases = self.service.config().syntax_aliases.clone();
@@ -87,7 +693,20 @@ impl WorkspaceView {
         };
         let id = self.next_buffer_id;
         self.next_buffer_id += 1;
-        let buffer = Buffer::from_file(id, canon.to_path_buf(), text, hash);
+        let mut buffer = Buffer::from_file(id, canon.to_path_buf(), text, hash);
+        let history = self.history_for_file(canon);
+        {
+            // The file may have changed on disk while no buffer was
+            // open (watcher events for unopened files only reindex):
+            // stored history then no longer describes this text.
+            let mut hb = history.borrow_mut();
+            match hb.last_own_hash {
+                Some(h) if h != hash => hb.reset_to_saved(hash),
+                Some(_) => {}
+                None => hb.last_own_hash = Some(hash),
+            }
+        }
+        buffer.attach_history(history);
         let entity = self.make_editor(buffer, cx);
         self.editors.push(entity);
         Ok(self.editors.len() - 1)
@@ -450,15 +1069,17 @@ impl WorkspaceView {
             self.set_status("Buffer gone", cx);
             return;
         };
-        let text = ed.read(cx).buffer.text.clone();
+        let text = ed.read(cx).buffer.snapshot();
         match self.service.write_file(&canon, &text, None) {
             Ok(hash) => {
                 let p2 = canon.clone();
+                let handle = ed.read(cx).buffer.history_handle();
                 ed.update(cx, |e, ecx| {
                     e.buffer.path = Some(p2);
                     e.buffer.mark_saved(hash);
                     ecx.notify();
                 });
+                self.adopt_history(&canon, handle);
                 self.sync_buffer_saved(bid, hash, cx);
                 self.touch_recent(canon.clone());
                 self.refresh_files();
@@ -492,11 +1113,12 @@ impl WorkspaceView {
         match self.service.read_file(&path) {
             Ok((text, hash)) => {
                 let text_clone = text.clone();
-                ed.update(cx, |e, ecx| {
-                    e.buffer.reload(text, hash);
+                let rev = ed.update(cx, |e, ecx| {
+                    let r = e.buffer.reload(text, hash);
                     ecx.notify();
+                    r
                 });
-                self.sync_buffer_text(bid, text_clone, cx);
+                self.sync_buffer_rope(bid, crop::Rope::from(text_clone), rev, cx);
                 self.refresh_spell_for_buffer(bid, cx, true);
                 self.set_status(format!("Reverted {}", path.display()), cx);
             }
@@ -535,11 +1157,12 @@ impl WorkspaceView {
                     } else {
                         let bid = ed.read(cx).buffer.id;
                         let text_clone = text.clone();
-                        ed.update(cx, |e, ecx| {
-                            e.buffer.reload(text.clone(), hash);
+                        let rev = ed.update(cx, |e, ecx| {
+                            let r = e.buffer.reload(text.clone(), hash);
                             ecx.notify();
+                            r
                         });
-                        self.sync_buffer_text(bid, text_clone, cx);
+                        self.sync_buffer_rope(bid, crop::Rope::from(text_clone), rev, cx);
                     }
                 }
             }

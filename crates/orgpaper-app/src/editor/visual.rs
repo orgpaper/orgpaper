@@ -182,7 +182,7 @@ impl EditorView {
     pub(super) fn shape_key(&self, line: &LineDeco, content_w: f32) -> (u64, u64, u32) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.buffer.text[line.src_start..line.src_end].hash(&mut h);
+        self.buffer.hash_range(line.src_start..line.src_end, &mut h);
         let text_hash = h.finish();
         // The segment hash must capture the *per-element* reveal
         // state, not just "caret somewhere on this line": moving
@@ -282,7 +282,7 @@ impl EditorView {
             // proportional approximation — their endpoints still come
             // from breakpoints, and spell runs never split them (see
             // the spell branch below).
-            let plain = seg.display == self.buffer.text[seg.src_start..seg.src_end];
+            let plain = seg.display == self.buffer.slice_to_string(seg.src_start..seg.src_end);
             if plain {
                 let mut dp = seg_disp_start;
                 let mut sp = seg.src_start;
@@ -464,11 +464,11 @@ impl EditorView {
         let cont_px = if self.source_mode {
             0.0
         } else if let Some((pls, pts)) = line.cont_indent {
-            if pts > pls && pts <= self.buffer.text.len() {
+            if pts > pls && pts <= self.buffer.len() {
                 // Cross-line item text: measure only the final
                 // line's segment (see cont_prefix_start).
-                let pls = cont_prefix_start(&self.buffer.text, pls, pts);
-                let slice = self.buffer.text[pls..pts].to_string();
+                let pls = cont_prefix_start(&self.buffer.snapshot(), pls, pts);
+                let slice = self.buffer.slice_to_string(pls..pts);
                 let (font, _, _, _, _) = self.run_style(RunStyle::Body, BlockClass::Body);
                 let run = TextRun {
                     len: slice.len(),
@@ -489,7 +489,7 @@ impl EditorView {
                 if first_src <= line.src_start {
                     0.0
                 } else {
-                    let src_line = &self.buffer.text[line.src_start..line.src_end];
+                    let src_line = self.buffer.slice_to_string(line.src_start..line.src_end);
                     let trimmed_chars = src_line
                         .chars()
                         .take_while(|c| *c == ' ' || *c == '\t')
@@ -651,9 +651,9 @@ impl EditorView {
         table_end: usize,
         content_w: f32,
     ) -> (usize, u64, u32) {
-        use std::hash::{Hash, Hasher};
+        use std::hash::Hasher;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.buffer.text[table_start..table_end].hash(&mut h);
+        self.buffer.hash_range(table_start..table_end, &mut h);
         (table_start, h.finish(), content_w.to_bits())
     }
 
@@ -769,17 +769,17 @@ impl EditorView {
                 .collect()
         };
         let markups: Vec<MarkupSpan> = match self.document.as_ref() {
-            Some(doc) => table_markup_spans(doc, &self.buffer.text),
+            Some(doc) => table_markup_spans(doc, &self.buffer.snapshot()),
             None => Vec::new(),
         };
         let links: Vec<LinkSpan> = match self.document.as_ref() {
-            Some(doc) => table_link_spans(doc, &self.buffer.text),
+            Some(doc) => table_link_spans(doc, &self.buffer.snapshot()),
             None => Vec::new(),
         };
         // Column cookies from the first separator (rule) row.
         let mut cookies = vec![ColCookie::default(); cols];
         if let Some(rule) = grid.rows.iter().find(|r| r.rule) {
-            let line = &self.buffer.text[rule.range.0..rule.range.1];
+            let line = self.buffer.slice_to_string(rule.range.0..rule.range.1);
             let body = line.trim().trim_start_matches('|').trim_end_matches('|');
             for (ci, seg) in body.split('+').enumerate() {
                 if ci < cols {
@@ -856,7 +856,7 @@ impl EditorView {
                         .and_then(|r| r.get(c))
                         .copied();
                     let visible =
-                        cell_visible_text(&self.buffer.text, range, cell, &markups, &links);
+                        cell_visible_text(&self.buffer.snapshot(), range, cell, &markups, &links);
                     w = w.max(UnicodeWidthStr::width(visible.as_str()) as f32);
                 }
             }
@@ -898,8 +898,13 @@ impl EditorView {
                                 .and_then(|v| v.as_ref())
                                 .and_then(|r| r.get(ci))
                                 .copied();
-                            let visible =
-                                cell_visible_text(&self.buffer.text, range, cell, &markups, &links);
+                            let visible = cell_visible_text(
+                                &self.buffer.snapshot(),
+                                range,
+                                cell,
+                                &markups,
+                                &links,
+                            );
                             lines = lines.max(wrap_cell_text(&visible, cap).len());
                         }
                     }
@@ -960,7 +965,7 @@ impl EditorView {
                                     if start > *re || end < *rs {
                                         continue;
                                     }
-                                    let raw = shape_safe(&self.buffer.text[*rs..*re]);
+                                    let raw = shape_safe(&self.buffer.slice_to_string(*rs..*re));
                                     let run = TextRun {
                                         len: raw.len(),
                                         font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),

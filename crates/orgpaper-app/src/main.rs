@@ -9,6 +9,7 @@ mod nav;
 mod scrollbar;
 mod syntax;
 mod theme;
+mod undo;
 mod workspace;
 
 use std::sync::Arc;

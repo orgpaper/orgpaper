@@ -178,8 +178,6 @@ pub(crate) struct AgendaState {
     pub(crate) ensure_up_anchor: bool,
     /// Date of the last `refresh_stats` (midnight re-query check).
     pub(crate) stats_date: Date,
-    /// Remote-edit undo stack: (file, before text, after text).
-    pub(crate) undo_stack: Vec<(PathBuf, String, String)>,
     /// Shift+arrow session on one entry: (file, entry start, the
     /// timestamp date the session started from). The echo chip
     /// shows the cumulative shift from it, omitted back at zero.
@@ -238,7 +236,6 @@ impl AgendaState {
             ensure_frames: 0,
             ensure_up_anchor: false,
             stats_date: today,
-            undo_stack: Vec::new(),
             shift_base: None,
             search_active: false,
             search_query: String::new(),
@@ -449,6 +446,9 @@ pub(crate) enum AgendaCommand {
     Digit(i64),
     UniversalArg,
     Undo,
+    /// Redo of the shared history's last undone service operation
+    /// (distinct from `Redo`, the org-agenda-redo view refresh).
+    HistoryRedo,
 }
 
 /// Monday of the week containing `d` (ISO weeks start Monday).
@@ -582,6 +582,7 @@ mod agenda_key_tests {
         assert_eq!(cmd_for(&ctrl("k")), Some(AgendaCommand::Kill));
         assert_eq!(cmd_for(&ctrl("u")), Some(AgendaCommand::UniversalArg));
         assert_eq!(cmd_for(&ctrl("_")), Some(AgendaCommand::Undo));
+        assert_eq!(cmd_for(&ctrl("?")), Some(AgendaCommand::HistoryRedo));
         // C-s / C-r are incremental search in the panel, not
         // schedule (C-c C-s stays the global-trie schedule).
         assert_eq!(cmd_for(&ctrl("s")), Some(AgendaCommand::SearchForward));

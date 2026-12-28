@@ -144,6 +144,10 @@ pub struct WorkspaceView {
     /// already shown by an earlier leaf (keyed by window id). Text
     /// edits are mirrored between panes of the same buffer.
     pane_editors: HashMap<usize, Entity<EditorView>>,
+    /// Per-file undo histories by canonical path; survive buffer
+    /// close so agenda operations on closed files stay undoable.
+    histories: HashMap<PathBuf, crate::undo::HistoryHandle>,
+    history_order: Vec<PathBuf>,
     /// Emacs repeat-mode state (resize / other-window commands).
     repeat_mode: bool,
     repeat_cmd: Option<Cmd>,
@@ -419,7 +423,7 @@ impl WorkspaceView {
             None => (FilesMode::Org, dirs_home()),
         };
         let init_core_cfg = match scratch.path.as_deref() {
-            Some(p) => service.effective_core_config(p, &scratch.text),
+            Some(p) => service.effective_core_config(p, &scratch.snapshot()),
             None => core_cfg.clone(),
         };
         let init_aliases = service.config().syntax_aliases.clone();
@@ -443,6 +447,8 @@ impl WorkspaceView {
             win_focus: 0,
             next_window_id: 1,
             pane_editors: HashMap::new(),
+            histories: HashMap::new(),
+            history_order: Vec::new(),
             repeat_mode: false,
             repeat_cmd: None,
             repeat_kind: None,
@@ -782,7 +788,7 @@ impl WorkspaceView {
                 ServiceEvent::ExternalChange(path) => {
                     // Reload clean buffers; flag dirty ones.
                     let mut msg = None;
-                    let mut syncs: Vec<(usize, String)> = Vec::new();
+                    let mut syncs: Vec<(usize, crop::Rope, u64)> = Vec::new();
                     for ed in &self.editors {
                         let needs = ed.read(cx).buffer.path.as_deref() == Some(path.as_path());
                         if needs {
@@ -791,14 +797,22 @@ impl WorkspaceView {
                                 if let Ok((text, hash)) = self.service.read_file(&path) {
                                     let bid = ed.read(cx).buffer.id;
                                     let text_clone = text.clone();
-                                    ed.update(cx, |e, ecx| {
-                                        e.buffer.reload(text, hash);
+                                    let rev = ed.update(cx, |e, ecx| {
+                                        let r = e.buffer.reload(text, hash);
                                         ecx.notify();
+                                        r
                                     });
-                                    syncs.push((bid, text_clone));
+                                    syncs.push((bid, crop::Rope::from(text_clone), rev));
                                     msg = Some(format!("Reloaded {}", path.display()));
                                 }
                             } else {
+                                // Confirmed external change: stored
+                                // history no longer describes either
+                                // side, so drop it (buffer text and
+                                // its dirty state stay untouched).
+                                if let Some(h) = self.history_for_path(path.as_path()) {
+                                    h.borrow_mut().clear();
+                                }
                                 msg = Some(format!(
                                     "{} changed on disk (buffer has unsaved changes)",
                                     path.display()
@@ -806,8 +820,8 @@ impl WorkspaceView {
                             }
                         }
                     }
-                    for (bid, text) in syncs {
-                        self.sync_buffer_text(bid, text, cx);
+                    for (bid, rope, rev) in syncs {
+                        self.sync_buffer_rope(bid, rope, rev, cx);
                     }
                     if let Some(m) = msg {
                         self.set_status(m, cx);

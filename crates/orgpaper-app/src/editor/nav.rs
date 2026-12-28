@@ -33,7 +33,7 @@ impl EditorView {
             let s = self.snap_backward(s);
             self.buffer.collapse(s);
         } else {
-            let prev = prev_grapheme_boundary(&self.buffer.text, self.buffer.head);
+            let prev = self.buffer.prev_grapheme_boundary(self.buffer.head);
             let prev = self.snap_backward(prev);
             self.buffer.collapse(prev);
         }
@@ -50,7 +50,7 @@ impl EditorView {
             let e = self.snap_forward(e);
             self.buffer.collapse(e);
         } else {
-            let next = next_grapheme_boundary(&self.buffer.text, self.buffer.head);
+            let next = self.buffer.next_grapheme_boundary(self.buffer.head);
             // Step out of a folded range instead of into its hidden
             // text: from the header end Right lands on the first
             // visible line after the fold.
@@ -62,14 +62,14 @@ impl EditorView {
 
     pub(super) fn select_left(&mut self, cx: &mut Context<Self>) {
         self.ensure_decorations();
-        let prev = prev_grapheme_boundary(&self.buffer.text, self.buffer.head);
+        let prev = self.buffer.prev_grapheme_boundary(self.buffer.head);
         self.buffer.head = self.snap_backward(prev);
         cx.notify();
     }
 
     pub(super) fn select_right(&mut self, cx: &mut Context<Self>) {
         self.ensure_decorations();
-        let next = next_grapheme_boundary(&self.buffer.text, self.buffer.head);
+        let next = self.buffer.next_grapheme_boundary(self.buffer.head);
         self.buffer.head = self.snap_forward(next);
         cx.notify();
     }
@@ -113,7 +113,7 @@ impl EditorView {
                     let (s0, mut e0) = entry.src_range();
                     // Exclude the trailing newline after the last row:
                     // the line below the table is not inside it.
-                    if e0 > s0 && self.buffer.text.as_bytes().get(e0 - 1) == Some(&b'\n') {
+                    if e0 > s0 && self.buffer.snapshot().as_bytes().get(e0 - 1) == Some(&b'\n') {
                         e0 -= 1;
                     }
                     if caret >= s0 && caret <= e0 {
@@ -146,14 +146,12 @@ impl EditorView {
         let x = self.goal_x.unwrap_or(cur_x);
         self.goal_x = Some(x);
         if self.goal_column.is_none() {
-            let line_start = self
-                .buffer
-                .text
-                .get(..caret.min(self.buffer.text.len()))
-                .and_then(|t| t.rfind('\n'))
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            self.goal_column = Some(graphemes_between(&self.buffer.text, line_start, caret));
+            let line_start = self.buffer.line_start_of(caret);
+            self.goal_column = Some(graphemes_between(
+                &self.buffer.snapshot(),
+                line_start,
+                caret,
+            ));
         }
         let target_y = y + dir as f32 * step;
         // Hard clamps: above the first line -> buffer start; below the
@@ -178,7 +176,7 @@ impl EditorView {
             // End of the last *visible* entry, snapped out of any
             // trailing fold (raw buffer end may be folded away).
             let last_end = cache.entries.last().map(|e| e.src_range().1).unwrap_or(0);
-            let off = self.snap_forward(crate::buffer::clamp_boundary(&self.buffer.text, last_end));
+            let off = self.snap_forward(self.buffer.clamp_boundary(last_end));
             if extend {
                 self.buffer.set_head(off);
             } else {
@@ -220,9 +218,9 @@ impl EditorView {
                     let mut o = caret;
                     loop {
                         let next = if dir > 0 {
-                            next_grapheme_boundary(&self.buffer.text, o)
+                            self.buffer.next_grapheme_boundary(o)
                         } else {
-                            prev_grapheme_boundary(&self.buffer.text, o)
+                            self.buffer.prev_grapheme_boundary(o)
                         };
                         if next == o || next < t.src_start || next > t.src_end {
                             break;
@@ -276,7 +274,7 @@ impl EditorView {
                 }
                 match chosen {
                     Some((_row, _col, cx0, _cy0, _cw, (crs, cre))) => {
-                        let raw = &self.buffer.text[crs..cre];
+                        let raw = self.buffer.slice_to_string(crs..cre);
                         let run = TextRun {
                             len: raw.len(),
                             font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
@@ -311,9 +309,9 @@ impl EditorView {
         // line, which is empty exactly in the separator case.
         if let Some(entry) = cache.entries.get(target_entry) {
             if target_y >= top + entry.height(28.0) {
-                let end = entry.src_range().1.min(self.buffer.text.len());
-                let on_empty_line =
-                    end == self.buffer.text.len() || self.buffer.text[end..].starts_with('\n');
+                let end = entry.src_range().1.min(self.buffer.len());
+                let on_empty_line = end == self.buffer.len()
+                    || self.buffer.slice_to_string(end..).starts_with('\n');
                 if on_empty_line && end != caret {
                     new_offset = end;
                 }
@@ -327,9 +325,9 @@ impl EditorView {
         // always progresses inside the buffer.
         if new_offset == caret {
             let stepped = if dir > 0 {
-                next_grapheme_boundary(&self.buffer.text, caret)
+                self.buffer.next_grapheme_boundary(caret)
             } else {
-                prev_grapheme_boundary(&self.buffer.text, caret)
+                self.buffer.prev_grapheme_boundary(caret)
             };
             let snapped = if dir > 0 {
                 self.snap_forward(stepped)
@@ -353,31 +351,21 @@ impl EditorView {
         // corresponds to the entry we're moving to.
         let entry_range = cache.entries.get(target_entry).map(|e| e.src_range());
         let target_line_start = entry_range
-            .map(|(s, _)| {
-                self.buffer
-                    .text
-                    .get(..s.min(self.buffer.text.len()))
-                    .and_then(|t| t.rfind('\n'))
-                    .map(|i| i + 1)
-                    .unwrap_or(0)
-            })
-            .unwrap_or_else(|| {
-                self.buffer
-                    .text
-                    .get(..new_offset.min(self.buffer.text.len()))
-                    .and_then(|t| t.rfind('\n'))
-                    .map(|i| i + 1)
-                    .unwrap_or(0)
-            });
-        let target_line_end = self.buffer.text[target_line_start..]
+            .map(|(s, _)| self.buffer.line_start_of(s))
+            .unwrap_or_else(|| self.buffer.line_start_of(new_offset));
+        let target_line_end = self
+            .buffer
+            .slice_to_string(target_line_start..)
             .find('\n')
             .map(|i| target_line_start + i)
-            .unwrap_or(self.buffer.text.len());
+            .unwrap_or(self.buffer.len());
         // Goal column is a grapheme count from line start, not a byte offset.
         // This keeps consecutive Up/Down on one visual column even when
         // crossing lines with multi-byte (e.g. Cyrillic) characters: column 1
         // after `:` stays column 1 after `:` regardless of character width.
-        let target_line_len_graphemes = self.buffer.text[target_line_start..target_line_end]
+        let target_line_len_graphemes = self
+            .buffer
+            .slice_to_string(target_line_start..target_line_end)
             .graphemes(true)
             .count();
         // desired_col can equal grapheme count → end of line (Emacs: column N
@@ -386,7 +374,7 @@ impl EditorView {
             .goal_column
             .map(|g| g.min(target_line_len_graphemes))
             .unwrap_or(0);
-        new_offset = advance_graphemes(&self.buffer.text, target_line_start, desired_col);
+        new_offset = advance_graphemes(&self.buffer.snapshot(), target_line_start, desired_col);
         if extend {
             self.buffer.set_head(new_offset);
         } else {
@@ -507,7 +495,8 @@ impl EditorView {
                         return;
                     }
                 }
-                let off = if ts > 0 && self.buffer.text.as_bytes().get(ts - 1) == Some(&b'\n') {
+                let off = if ts > 0 && self.buffer.snapshot().as_bytes().get(ts - 1) == Some(&b'\n')
+                {
                     ts - 1
                 } else {
                     ts
@@ -556,10 +545,12 @@ impl EditorView {
                     }
                 }
                 // At the last cell's end: leave to the next line start.
-                let off = self.buffer.text[re..]
+                let off = self
+                    .buffer
+                    .slice_to_string(re..)
                     .find('\n')
                     .map(|i| re + i + 1)
-                    .unwrap_or(self.buffer.text.len());
+                    .unwrap_or(self.buffer.len());
                 self.table_nav = None;
                 self.buffer.collapse(off);
                 cx.notify();
@@ -604,7 +595,7 @@ impl EditorView {
         if self.buffer.anchor == self.buffer.head && self.enter_table_vertical(1, cx) {
             return;
         }
-        if self.buffer.cursor() >= self.buffer.text.len() {
+        if self.buffer.cursor() >= self.buffer.len() {
             self.echo("End of buffer", cx);
             cx.notify();
             return;
@@ -651,7 +642,9 @@ impl EditorView {
     pub(super) fn on_home(&mut self, _: &EditorHome, _w: &mut Window, cx: &mut Context<Self>) {
         let col_start = match self.table_home_end_target(true) {
             Some(off) => off,
-            None => self.buffer.text[..self.buffer.head]
+            None => self
+                .buffer
+                .slice_to_string(..self.buffer.head)
                 .rfind('\n')
                 .map(|i| i + 1)
                 .unwrap_or(0),
@@ -672,10 +665,12 @@ impl EditorView {
     pub(super) fn on_end(&mut self, _: &EditorEnd, _w: &mut Window, cx: &mut Context<Self>) {
         let end = match self.table_home_end_target(false) {
             Some(off) => off,
-            None => self.buffer.text[self.buffer.head..]
+            None => self
+                .buffer
+                .slice_to_string(self.buffer.head..)
                 .find('\n')
                 .map(|i| self.buffer.head + i)
-                .unwrap_or(self.buffer.text.len()),
+                .unwrap_or(self.buffer.len()),
         };
         if self.mark_mode {
             self.buffer.set_head(end);
@@ -697,7 +692,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.buffer.anchor = 0;
-        self.buffer.head = self.buffer.text.len();
+        self.buffer.head = self.buffer.len();
         cx.notify();
     }
 
@@ -748,7 +743,7 @@ impl EditorView {
 
     pub fn move_to_buffer_end(&mut self, cx: &mut Context<Self>) {
         self.ensure_decorations();
-        let end = self.snap_forward(self.buffer.text.len());
+        let end = self.snap_forward(self.buffer.len());
         if self.mark_mode {
             self.buffer.set_head(end);
         } else {
@@ -789,7 +784,7 @@ impl EditorView {
     pub fn select_all_cmd(&mut self, cx: &mut Context<Self>) {
         self.mark_mode = false;
         self.buffer.anchor = 0;
-        self.buffer.head = self.buffer.text.len();
+        self.buffer.head = self.buffer.len();
         cx.notify();
     }
 
@@ -838,10 +833,10 @@ impl EditorView {
         self.ensure_decorations();
         let caret = self.buffer.cursor();
         let target = if forward {
-            let t = word_forward_pos(&self.buffer.text, caret);
+            let t = word_forward_pos(&self.buffer.snapshot(), caret);
             self.snap_forward(t)
         } else {
-            let t = word_backward_pos(&self.buffer.text, caret);
+            let t = word_backward_pos(&self.buffer.snapshot(), caret);
             self.snap_backward(t)
         };
         if extend || self.mark_mode {
@@ -871,10 +866,10 @@ impl EditorView {
         self.ensure_decorations();
         let caret = self.buffer.cursor();
         let target = if forward {
-            let t = next_paragraph_pos(&self.buffer.text, caret);
+            let t = next_paragraph_pos(&self.buffer.snapshot(), caret);
             self.snap_forward(t)
         } else {
-            let t = prev_paragraph_pos(&self.buffer.text, caret);
+            let t = prev_paragraph_pos(&self.buffer.snapshot(), caret);
             self.snap_backward(t)
         };
         if extend || self.mark_mode {
@@ -949,7 +944,7 @@ impl EditorView {
     pub(super) fn on_copy(&mut self, _: &EditorCopy, _w: &mut Window, cx: &mut Context<Self>) {
         let (a, b) = self.buffer.selection_range();
         if a < b {
-            let copied = self.buffer.text[a..b].to_string();
+            let copied = self.buffer.slice_to_string(a..b);
             set_clipboard(cx, &copied);
         }
     }
@@ -963,17 +958,11 @@ impl EditorView {
     }
 
     pub(super) fn on_undo(&mut self, _: &EditorUndo, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.buffer.undo() {
-            self.arm_goggle();
-            self.after_text_change(cx);
-        }
+        self.do_undo(cx);
     }
 
     pub(super) fn on_redo(&mut self, _: &EditorRedo, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.buffer.redo() {
-            self.arm_goggle();
-            self.after_text_change(cx);
-        }
+        self.do_redo(cx);
     }
 
     pub(super) fn on_page_up(&mut self, _: &EditorPageUp, w: &mut Window, cx: &mut Context<Self>) {
@@ -1004,13 +993,13 @@ impl EditorView {
         // on a definition label back to the first reference), like
         // clicking it. Everywhere else RET keeps its editing meaning.
         if let Some(t) = self.footnote_target_at_caret() {
-            let t = crate::buffer::clamp_boundary(&self.buffer.text, t.min(self.buffer.text.len()));
+            let t = self.buffer.clamp_boundary(t.min(self.buffer.len()));
             self.buffer.collapse(t);
             cx.notify();
             return;
         }
         let caret = self.buffer.cursor();
-        let text = self.buffer.text.clone();
+        let text = self.buffer.snapshot();
         let sel = self.buffer.selection_range();
         match newline_replacement(&text, caret, sel) {
             // RET in a list: continue the item, or end (a level of)
