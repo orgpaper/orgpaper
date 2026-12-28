@@ -29,7 +29,8 @@
 //! Validation is all-or-nothing: every entry is checked in one pass
 //! and, if any error was collected, no user entry is applied at all
 //! (the result is the profile defaults). Warnings (duplicate keys)
-//! never block.
+//! never block. Reserved chords ([`reserved_chords`]) are refused
+//! per profile, even with override.
 
 use orgpaper_service::config::KeybindingCfg;
 
@@ -61,6 +62,29 @@ impl KeybindingReport {
     pub fn is_clean(&self) -> bool {
         self.errors.is_empty()
     }
+}
+
+/// Chords no user configuration may bind, per profile. The emacs
+/// profile reserves its prefix heads (`C-x`, `C-c`, `C-h`) —
+/// sequences *under* them (`C-x f`, `C-c t`, ...) stay bindable,
+/// they are the "C-x ..." commands — plus the standalone `C-g`
+/// (abort) and `M-x` (palette). Every profile reserves the
+/// editor's own standalone keys. The defaults keep holding these
+/// chords; the reservation blocks user config only.
+pub fn reserved_chords(profile: KeymapProfile) -> Vec<Chord> {
+    let mut out = vec![
+        Chord::new("escape"),
+        Chord::new("enter"),
+        Chord::new("backspace"),
+    ];
+    if profile.is_emacs() {
+        out.push(Chord::ctrl("x"));
+        out.push(Chord::ctrl("c"));
+        out.push(Chord::ctrl("h"));
+        out.push(Chord::ctrl("g"));
+        out.push(Chord::alt("x"));
+    }
+    out
 }
 
 /// Function key name (`f1` .. `f24`): the one modifier-less key
@@ -112,6 +136,7 @@ pub fn apply_user_keybindings(
         .map(|(seq, cmd)| (seq, cmd, BindingOrigin::Default))
         .collect();
     let mut report = KeybindingReport::default();
+    let reserved = reserved_chords(profile);
     for (i, entry) in entries.iter().enumerate() {
         let at = format!("[[keybinding]] #{} ({})", i + 1, entry.command);
         // The command must be a registry name; parameterized
@@ -140,6 +165,17 @@ pub fn apply_user_keybindings(
                 Some(seq) if !seq.is_empty() => {
                     if let Some(problem) = chord_problem(&seq) {
                         report.errors.push(format!("{at}: keys {raw:?}: {problem}"));
+                        bad = true;
+                        break;
+                    }
+                    // Reserved chords are refused even with
+                    // override; a reserved chord as the first key
+                    // of a longer sequence is fine (C-x f).
+                    if seq.len() == 1 && reserved.contains(&seq[0]) {
+                        report.errors.push(format!(
+                            "{at}: keys {raw:?}: {} is reserved and cannot be bound, even with override",
+                            seq_display(&seq)
+                        ));
                         bad = true;
                         break;
                     }
@@ -594,5 +630,54 @@ mod tests {
                 .iter()
                 .any(|(seq, cmd)| seq_display(seq) == "C-x f" && *cmd == Cmd::Capture)
         );
+    }
+
+    // Reserved sequences are refused per profile, even with
+    // override; sequences under a reserved prefix stay bindable.
+    #[test]
+    fn reserved_chords_are_refused_per_profile() {
+        // Emacs: the prefix heads and the standalone commands.
+        for keys in ["C-x", "C-c", "C-h", "C-g", "M-x"] {
+            let (_, report) = apply(KeymapProfile::Emacs, &[kb("save-buffer", &[keys], true)]);
+            assert!(!report.is_clean(), "{keys} must be reserved in emacs");
+            assert!(
+                report.errors[0].contains("reserved"),
+                "{}",
+                report.errors[0]
+            );
+        }
+        // Sequences under the prefix heads are fine.
+        let (bindings, report) = apply(
+            KeymapProfile::Emacs,
+            &[
+                kb("org-capture", &["C-x f"], false),
+                kb("undo", &["C-c u"], false),
+            ],
+        );
+        assert!(report.is_clean(), "{:?}", report.errors);
+        assert_eq!(keys_of(&bindings, Cmd::Capture), ["C-x f"]);
+        // Every profile: the editor's standalone keys.
+        for keys in ["escape", "enter", "backspace"] {
+            let (_, report) = apply(KeymapProfile::Emacs, &[kb("save-buffer", &[keys], true)]);
+            assert!(!report.is_clean(), "{keys} must be reserved");
+        }
+        // System profiles do not reserve the emacs prefix heads.
+        let (bindings, report) = apply(
+            KeymapProfile::SystemOther,
+            &[
+                kb("save-buffer", &["C-x"], false),
+                kb("undo", &["C-c"], false),
+                kb("focus-mode", &["M-x"], false),
+            ],
+        );
+        assert!(report.is_clean(), "{:?}", report.errors);
+        // C-x binds on top of the system default C-s.
+        assert!(keys_of(&bindings, Cmd::Save).contains(&"C-x".to_string()));
+        // But the editor's standalone keys stay reserved there too.
+        let (_, report) = apply(
+            KeymapProfile::SystemMac,
+            &[kb("save-buffer", &["escape"], false)],
+        );
+        assert!(!report.is_clean());
     }
 }
