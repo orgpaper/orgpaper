@@ -148,6 +148,12 @@ pub struct WorkspaceView {
     /// close so agenda operations on closed files stay undoable.
     histories: HashMap<PathBuf, crate::undo::HistoryHandle>,
     history_order: Vec<PathBuf>,
+    /// Last seen (mtime, len) per open file for the poll fallback
+    /// that catches external changes outside the watcher root.
+    open_file_stats: HashMap<PathBuf, (std::time::SystemTime, u64)>,
+    /// Disk hashes already reported as external changes, per path,
+    /// so watcher + poll fallback report each change once.
+    external_reported: HashMap<PathBuf, u64>,
     /// Emacs repeat-mode state (resize / other-window commands).
     repeat_mode: bool,
     repeat_cmd: Option<Cmd>,
@@ -449,6 +455,8 @@ impl WorkspaceView {
             pane_editors: HashMap::new(),
             histories: HashMap::new(),
             history_order: Vec::new(),
+            open_file_stats: HashMap::new(),
+            external_reported: HashMap::new(),
             repeat_mode: false,
             repeat_cmd: None,
             repeat_kind: None,
@@ -693,6 +701,10 @@ impl WorkspaceView {
                         if !events.is_empty() {
                             ws.on_service_events(events, cx);
                         }
+                        // Poll fallback for open files outside the
+                        // watcher root (org_dir): cheap stat check,
+                        // hash verified only when mtime/len changed.
+                        ws.poll_open_buffer_files(cx);
                     });
                 }
             },
@@ -786,46 +798,7 @@ impl WorkspaceView {
         for ev in events {
             match ev {
                 ServiceEvent::ExternalChange(path) => {
-                    // Reload clean buffers; flag dirty ones.
-                    let mut msg = None;
-                    let mut syncs: Vec<(usize, crop::Rope, u64)> = Vec::new();
-                    for ed in &self.editors {
-                        let needs = ed.read(cx).buffer.path.as_deref() == Some(path.as_path());
-                        if needs {
-                            let dirty = ed.read(cx).buffer.is_dirty();
-                            if !dirty {
-                                if let Ok((text, hash)) = self.service.read_file(&path) {
-                                    let bid = ed.read(cx).buffer.id;
-                                    let text_clone = text.clone();
-                                    let rev = ed.update(cx, |e, ecx| {
-                                        let r = e.buffer.reload(text, hash);
-                                        ecx.notify();
-                                        r
-                                    });
-                                    syncs.push((bid, crop::Rope::from(text_clone), rev));
-                                    msg = Some(format!("Reloaded {}", path.display()));
-                                }
-                            } else {
-                                // Confirmed external change: stored
-                                // history no longer describes either
-                                // side, so drop it (buffer text and
-                                // its dirty state stay untouched).
-                                if let Some(h) = self.history_for_path(path.as_path()) {
-                                    h.borrow_mut().clear();
-                                }
-                                msg = Some(format!(
-                                    "{} changed on disk (buffer has unsaved changes)",
-                                    path.display()
-                                ));
-                            }
-                        }
-                    }
-                    for (bid, rope, rev) in syncs {
-                        self.sync_buffer_rope(bid, rope, rev, cx);
-                    }
-                    if let Some(m) = msg {
-                        self.set_status(m, cx);
-                    }
+                    self.on_external_change(&path, cx);
                 }
                 ServiceEvent::Removed(path) => {
                     self.set_status(format!("Removed {}", path.display()), cx);

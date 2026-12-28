@@ -371,6 +371,30 @@ impl FileHistory {
     }
 }
 
+/// First differing region between two texts as
+/// `(start, old_end, new_end)`, snapped to char boundaries of
+/// `new`. Used to locate a snapshot undo/redo's affected span.
+pub fn changed_span(old: &str, new: &str) -> (usize, usize, usize) {
+    let minlen = old.len().min(new.len());
+    let mut p = 0usize;
+    while p < minlen && old.as_bytes()[p] == new.as_bytes()[p] {
+        p += 1;
+    }
+    while p > 0 && !new.is_char_boundary(p) {
+        p -= 1;
+    }
+    let mut suf = 0usize;
+    while suf < minlen - p
+        && old.as_bytes()[old.len() - 1 - suf] == new.as_bytes()[new.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    while suf > 0 && !new.is_char_boundary(new.len() - suf) {
+        suf -= 1;
+    }
+    (p, old.len() - suf, new.len() - suf)
+}
+
 /// Agenda selection over the shared histories: the service entry
 /// with the highest `seq` (undo) or lowest `seq` (redo), refused
 /// when it is not on top of its file's stack — editor changes in

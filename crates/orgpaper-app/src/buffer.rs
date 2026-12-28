@@ -525,6 +525,13 @@ impl Buffer {
                 hash_after,
                 state_before,
             );
+        } else if caret_before.0 == caret_before.1 {
+            // Collapsed caret stays collapsed: both ends take the
+            // same bias, or the peer pane would show the inserted
+            // text as a selection.
+            let mapped = self.clamp_boundary(map_through(&forward, caret_before.0, true));
+            self.anchor = mapped;
+            self.head = mapped;
         } else {
             // Peer/undo application: keep this pane's selection
             // anchored around the change (anchor left, head right).
@@ -792,6 +799,17 @@ mod tests {
         assert_eq!(b.snapshot(), "");
         assert!(!a.can_undo());
         assert!(a.can_redo());
+    }
+
+    #[test]
+    fn peer_apply_keeps_collapsed_caret_collapsed() {
+        let mut a = Buffer::new_scratch(1);
+        a.insert_at_cursor("hello", Group::New);
+        let mut b = a.clone();
+        let chain = vec![AppEditSet::single(5..5, "!".to_string(), String::new())];
+        assert!(b.apply_chain(&chain, false, Origin::Editor, false, "", None, None, None,));
+        assert_eq!(b.snapshot(), "hello!");
+        assert_eq!(b.anchor, b.head);
     }
 
     #[test]

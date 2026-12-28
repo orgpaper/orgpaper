@@ -375,6 +375,7 @@ impl WorkspaceView {
                     let chain_c: Vec<crate::undo::AppEditSet> = chain.to_vec();
                     ed.update(cx, |e, ecx| {
                         e.apply_history_chain(&chain_c, false, "", None, None, ecx);
+                        e.unfold_touching_edits(&chain_c);
                     });
                 }
                 {
@@ -487,6 +488,7 @@ impl WorkspaceView {
                     } else {
                         f.before.clone()
                     };
+                    let (ds, doe, _) = crate::undo::changed_span(&currents[i].0, &target);
                     let base_hash = if redo { f.hash_before } else { f.hash_after };
                     for ed in self.all_editor_entities() {
                         let hit = {
@@ -502,6 +504,7 @@ impl WorkspaceView {
                             let t = target.clone();
                             ed.update(cx, |e, ecx| {
                                 e.adopt_snapshot_text(t, ecx);
+                                e.unfold_for_replaced_range(ds, doe);
                                 e.buffer.mark_saved(ha);
                             });
                         }
@@ -1123,6 +1126,109 @@ impl WorkspaceView {
                 self.set_status(format!("Reverted {}", path.display()), cx);
             }
             Err(e) => self.set_status_error(e, cx),
+        }
+    }
+
+    /// A watcher- (or poll-) confirmed external change to `path`:
+    /// reload clean buffers (clearing their history via `reload`),
+    /// flag dirty ones and clear their shared history.
+    pub(super) fn on_external_change(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let mut msg = None;
+        let mut syncs: Vec<(usize, crop::Rope, u64)> = Vec::new();
+        for ed in self.editors.clone() {
+            let needs = ed.read(cx).buffer.path.as_deref() == Some(path);
+            if needs {
+                let dirty = ed.read(cx).buffer.is_dirty();
+                if !dirty {
+                    if let Ok((text, hash)) = self.service.read_file(path) {
+                        self.external_reported.insert(path.to_path_buf(), hash);
+                        let bid = ed.read(cx).buffer.id;
+                        let text_clone = text.clone();
+                        let rev = ed.update(cx, |e, ecx| {
+                            let r = e.buffer.reload(text, hash);
+                            ecx.notify();
+                            r
+                        });
+                        syncs.push((bid, crop::Rope::from(text_clone), rev));
+                        msg = Some(format!("Reloaded {}", path.display()));
+                    }
+                } else {
+                    // Confirmed external change: stored history no
+                    // longer describes either side, so drop it
+                    // (buffer text and its dirty state untouched).
+                    if let Some(h) = self.history_for_path(path) {
+                        h.borrow_mut().clear();
+                    }
+                    if let Some(h) = self.service.disk_hash(path) {
+                        self.external_reported.insert(path.to_path_buf(), h);
+                    }
+                    msg = Some(format!(
+                        "{} changed on disk (buffer has unsaved changes)",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        for (bid, rope, rev) in syncs {
+            self.sync_buffer_rope(bid, rope, rev, cx);
+        }
+        if let Some(m) = msg {
+            self.set_status(m, cx);
+        }
+    }
+
+    /// Poll fallback for external changes to open files outside
+    /// the watcher root (`org_dir`): stat every open file each
+    /// tick, verify by hash only when (mtime, len) changed, and
+    /// route confirmed changes through `on_external_change`
+    /// (deduplicated against watcher reports by disk hash).
+    pub(super) fn poll_open_buffer_files(&mut self, cx: &mut Context<Self>) {
+        let mut open_paths: Vec<PathBuf> = Vec::new();
+        for ed in &self.editors {
+            if let Some(p) = ed.read(cx).buffer.path.clone() {
+                let c = canon_or(p);
+                if !open_paths.contains(&c) {
+                    open_paths.push(c);
+                }
+            }
+        }
+        self.open_file_stats.retain(|p, _| open_paths.contains(p));
+        self.external_reported.retain(|p, _| open_paths.contains(p));
+        for path in open_paths {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let stamp = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+            if self.open_file_stats.get(&path) == Some(&stamp) {
+                continue;
+            }
+            let saved_hash = self
+                .editors
+                .iter()
+                .find(|ed| {
+                    ed.read(cx)
+                        .buffer
+                        .path
+                        .as_deref()
+                        .map(|p| canon_or(p.to_path_buf()) == path)
+                        .unwrap_or(false)
+                })
+                .and_then(|ed| ed.read(cx).buffer.saved_hash);
+            let Some(saved_hash) = saved_hash else {
+                self.open_file_stats.insert(path, stamp);
+                continue;
+            };
+            let Some(disk_hash) = self.service.disk_hash(&path) else {
+                continue;
+            };
+            self.open_file_stats.insert(path.clone(), stamp);
+            if disk_hash == saved_hash {
+                continue; // our own write
+            }
+            if self.external_reported.get(&path) == Some(&disk_hash) {
+                continue; // already handled (watcher or earlier poll)
+            }
+            self.on_external_change(&path, cx);
         }
     }
 

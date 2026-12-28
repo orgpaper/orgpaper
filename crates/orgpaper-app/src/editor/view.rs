@@ -96,7 +96,14 @@ impl EditorView {
     }
 
     pub fn do_undo(&mut self, cx: &mut Context<Self>) {
+        let chain = self.buffer.peek_undo_entry().and_then(|e| match e.kind {
+            crate::undo::HistoryKind::Edits { inverse, .. } => Some(inverse),
+            _ => None,
+        });
         if self.buffer.undo_local() {
+            if let Some(chain) = &chain {
+                self.unfold_touching_edits(chain);
+            }
             self.arm_goggle();
             self.after_text_change(cx);
         } else if self.buffer.can_undo() {
@@ -107,7 +114,14 @@ impl EditorView {
     }
 
     pub fn do_redo(&mut self, cx: &mut Context<Self>) {
+        let chain = self.buffer.peek_redo_entry().and_then(|e| match e.kind {
+            crate::undo::HistoryKind::Edits { forward, .. } => Some(forward),
+            _ => None,
+        });
         if self.buffer.redo_local() {
+            if let Some(chain) = &chain {
+                self.unfold_touching_edits(chain);
+            }
             self.arm_goggle();
             self.after_text_change(cx);
         } else if self.buffer.can_redo() {
@@ -624,6 +638,7 @@ impl EditorView {
                 None,
                 None,
             );
+            self.unfold_touching_edits(&chain);
         } else {
             self.buffer.sync_rope(rope);
         }
@@ -635,6 +650,76 @@ impl EditorView {
 
     pub fn sync_saved_from_peer(&mut self, hash: u64) {
         self.buffer.mark_saved(hash);
+    }
+
+    /// Unfold every currently folded range whose hidden interval
+    /// intersects the given edit chain's affected spans (in
+    /// post-edit coordinates). Used after undo/redo (local,
+    /// workspace-executed, and peer-synced) so a change landing
+    /// inside folded text becomes visible; changes in already
+    /// visible text unfold nothing.
+    pub(crate) fn unfold_touching_edits(&mut self, chain: &[crate::undo::AppEditSet]) {
+        let Some(dec) = self.decorations.clone() else {
+            return;
+        };
+        // Affected span per edit, in final-text coordinates.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (hi, set) in chain.iter().enumerate() {
+            let mut delta: i64 = 0;
+            for e in &set.edits {
+                let ns = (e.range.start as i64 + delta).max(0) as usize;
+                let ne = ns + e.replacement.len();
+                let rest = &chain[hi + 1..];
+                spans.push((
+                    crate::undo::remap_through(rest, ns),
+                    crate::undo::remap_through(rest, ne),
+                ));
+                delta += e.replacement.len() as i64 - (e.range.end - e.range.start) as i64;
+            }
+        }
+        if spans.is_empty() {
+            return;
+        }
+        for fold in &dec.folds {
+            if !self.folds.contains(&fold.key) {
+                continue;
+            }
+            let fs = crate::undo::remap_through(chain, fold.start);
+            let fe = crate::undo::remap_through(chain, fold.end);
+            let touched = spans.iter().any(|&(s, e)| {
+                if s == e {
+                    s >= fs && s < fe
+                } else {
+                    s < fe && e > fs
+                }
+            });
+            if touched {
+                self.folds.remove(&fold.key);
+            }
+        }
+    }
+
+    /// Snapshot variant: unfold folds whose hidden interval (in
+    /// current, pre-adopt coordinates) intersects the replaced
+    /// range `(s, oe)` — an insertion point inside a folded range
+    /// counts (restored content under a folded ancestor).
+    pub(crate) fn unfold_for_replaced_range(&mut self, s: usize, oe: usize) {
+        let Some(dec) = self.decorations.clone() else {
+            return;
+        };
+        for fold in &dec.folds {
+            if !self.folds.contains(&fold.key) {
+                continue;
+            }
+            let touched = if s == oe {
+                fold.start <= s && s < fold.end
+            } else {
+                s < fold.end && oe > fold.start
+            };
+            if touched {
+                self.folds.remove(&fold.key);
+            }
+        }
     }
 
     /// Apply a history chain coming from the workspace (service
