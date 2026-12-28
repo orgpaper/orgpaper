@@ -389,6 +389,23 @@ impl WorkspaceView {
         self.agenda.focused = true;
     }
 
+    /// Show/hide the agenda panel exactly as it was left: the
+    /// modeline Agenda button (left-click) and the `toggle-agenda`
+    /// command share this body. Hiding closes the context menu and
+    /// returns focus to the editor; showing keeps view, date, span,
+    /// filter and selection.
+    pub(crate) fn toggle_agenda_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agenda.open {
+            self.agenda.open = false;
+            self.agenda.focused = false;
+            self.close_agenda_menu();
+            self.focus_editor_view(window, cx);
+        } else {
+            self.agenda_show(cx);
+        }
+        cx.notify();
+    }
+
     /// Show the panel exactly as it was hidden (modeline
     /// toggle): same view, date, span, filter and selection. The
     /// first show populates the default week agenda view, because

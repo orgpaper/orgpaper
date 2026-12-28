@@ -111,6 +111,7 @@ pub(crate) fn palette_always_commands(seen: &[Cmd], profile: KeymapProfile) -> V
         Cmd::OrgIdGoto,
         Cmd::SidebarToggle,
         Cmd::InspectorToggle,
+        Cmd::AgendaToggle,
         Cmd::Archive,
     ];
     if profile.is_system() {
@@ -361,6 +362,7 @@ impl WorkspaceView {
                 self.inspector_open = !self.inspector_open;
                 cx.notify();
             }
+            Cmd::AgendaToggle => self.toggle_agenda_panel(window, cx),
             Cmd::Save => self.save_focused(window, cx),
             Cmd::SaveAs => self.open_find_file(MiniMode::SaveAs, "Write file: ", window, cx),
             Cmd::Undo => {
@@ -1113,13 +1115,15 @@ mod contextual_completions_tests {
 
     #[test]
     pub(crate) fn palette_always_lists_unbound_toggles() {
-        // Nothing bound (no [[keybinding]] entries): all three
-        // toggles still listed in the palette, without a keybinding.
+        // Nothing bound (no [[keybinding]] entries): all panel
+        // toggles still listed in the palette, without a
+        // keybinding.
         let cmds = palette_always_commands(&[], KeymapProfile::Emacs);
         for cmd in [
             Cmd::AgendaDispatch,
             Cmd::SidebarToggle,
             Cmd::InspectorToggle,
+            Cmd::AgendaToggle,
         ] {
             assert!(cmds.contains(&cmd), "{cmd:?} missing from palette");
         }

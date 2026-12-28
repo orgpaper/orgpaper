@@ -478,6 +478,12 @@ pub(crate) const COMMAND_REGISTRY: &[CmdEntry] = &[
         bindings: &["C-c i"],
     },
     CmdEntry {
+        cmd: Cmd::AgendaToggle,
+        name: "toggle-agenda",
+        description: "Toggle agenda panel",
+        bindings: &[],
+    },
+    CmdEntry {
         cmd: Cmd::Save,
         name: "save-buffer",
         description: "Save buffer",

@@ -273,6 +273,10 @@ pub enum Cmd {
     OrgIdGoto,
     SidebarToggle,
     InspectorToggle,
+    /// `toggle-agenda`: show/hide the agenda panel — the body of
+    /// the modeline Agenda button (left-click) as a command, bound
+    /// like any other through `[[keybinding]]`.
+    AgendaToggle,
     Save,
     SaveAs,
     Undo,

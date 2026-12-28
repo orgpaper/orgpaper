@@ -515,15 +515,7 @@ impl WorkspaceView {
                         MouseButton::Left,
                         move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                             this_agenda.update(cx, |ws, cx| {
-                                if ws.agenda.open {
-                                    ws.agenda.open = false;
-                                    ws.agenda.focused = false;
-                                    ws.close_agenda_menu();
-                                    ws.focus_editor_view(window, cx);
-                                } else {
-                                    ws.agenda_show(cx);
-                                }
-                                cx.notify();
+                                ws.toggle_agenda_panel(window, cx);
                             });
                         },
                     )
