@@ -112,6 +112,7 @@ pub(crate) fn palette_always_commands(seen: &[Cmd], profile: KeymapProfile) -> V
         Cmd::SidebarToggle,
         Cmd::InspectorToggle,
         Cmd::AgendaToggle,
+        Cmd::SpellToggle,
         Cmd::Archive,
     ];
     if profile.is_system() {
@@ -363,6 +364,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             Cmd::AgendaToggle => self.toggle_agenda_panel(window, cx),
+            Cmd::SpellToggle => self.toggle_spellcheck(window, cx),
             Cmd::Save => self.save_focused(window, cx),
             Cmd::SaveAs => self.open_find_file(MiniMode::SaveAs, "Write file: ", window, cx),
             Cmd::Undo => {
@@ -909,8 +911,11 @@ impl WorkspaceView {
                 self.open_change_languages(&ed, window, cx);
                 None
             }
+            // Legacy palette alias of `toggle-spell` (renamed for
+            // consistency with toggle-sidebar/toggle-inspector/
+            // toggle-agenda).
             "spell-toggle" => {
-                self.toggle_spellcheck(window, cx);
+                self.exec_command(Cmd::SpellToggle, window, cx);
                 None
             }
             // Files commands (files-*): context = files_selected or
@@ -1124,9 +1129,15 @@ mod contextual_completions_tests {
             Cmd::SidebarToggle,
             Cmd::InspectorToggle,
             Cmd::AgendaToggle,
+            Cmd::SpellToggle,
         ] {
             assert!(cmds.contains(&cmd), "{cmd:?} missing from palette");
         }
+        assert_eq!(crate::keymap::cmd_info(Cmd::SpellToggle).0, "toggle-spell");
+        assert_eq!(
+            crate::keymap::cmd_info(Cmd::AgendaToggle).0,
+            "toggle-agenda"
+        );
         // Archive has no chord in either profile: always listed.
         assert!(cmds.contains(&Cmd::Archive), "archive missing from palette");
         assert_eq!(

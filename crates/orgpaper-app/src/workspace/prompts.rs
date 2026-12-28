@@ -209,7 +209,6 @@ impl WorkspaceView {
                 "spell-change-languages",
                 "Change spellcheck languages for this buffer",
             ),
-            ("spell-toggle", "Toggle spellcheck for this buffer"),
             ("files-open", "Open file in editor"),
             ("files-open-externally", "Open file externally"),
             ("files-open-in-split-below", "Open file in split below"),

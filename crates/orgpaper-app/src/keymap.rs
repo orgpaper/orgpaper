@@ -277,6 +277,10 @@ pub enum Cmd {
     /// the modeline Agenda button (left-click) as a command, bound
     /// like any other through `[[keybinding]]`.
     AgendaToggle,
+    /// `toggle-spell`: toggle spellcheck for the focused buffer —
+    /// the modeline spell button (left-click) as a command, bound
+    /// like any other through `[[keybinding]]`.
+    SpellToggle,
     Save,
     SaveAs,
     Undo,

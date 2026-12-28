@@ -484,6 +484,12 @@ pub(crate) const COMMAND_REGISTRY: &[CmdEntry] = &[
         bindings: &[],
     },
     CmdEntry {
+        cmd: Cmd::SpellToggle,
+        name: "toggle-spell",
+        description: "Toggle spellcheck for this buffer",
+        bindings: &[],
+    },
+    CmdEntry {
         cmd: Cmd::Save,
         name: "save-buffer",
         description: "Save buffer",
