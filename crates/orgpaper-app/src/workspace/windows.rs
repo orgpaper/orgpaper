@@ -458,11 +458,7 @@ impl WorkspaceView {
             return;
         }
         self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
-        self.open_confirm_yn(
-            &external_change_prompt(&name, self.keymap.profile()),
-            window,
-            cx,
-        );
+        self.open_confirm_yn(&external_change_prompt(&name), window, cx);
     }
 
     /// Remove a window only; its buffer stays in the buffer list.

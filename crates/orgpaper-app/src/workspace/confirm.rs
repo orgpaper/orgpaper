@@ -6,12 +6,10 @@ pub(super) fn confirm_help_key(profile: KeymapProfile) -> &'static str {
 }
 
 /// The changed-on-disk confirmation prompt, in clickable-option
-/// form (`(y)es (n)o (r)evert (C-h)help` renders as bold-key chips).
-pub(super) fn external_change_prompt(name: &str, profile: KeymapProfile) -> String {
-    format!(
-        "{name} changed on disk; really edit the buffer? (y)es (n)o (r)evert ({})help",
-        confirm_help_key(profile)
-    )
+/// form (`(y)es (n)o (r)evert (h)elp` renders as bold-key chips;
+/// `h` toggles the help panel, as do `C-h`/`?`).
+pub(super) fn external_change_prompt(name: &str) -> String {
+    format!("{name} changed on disk; really edit the buffer? (y)es (n)o (r)evert (h)elp")
 }
 
 /// Pending y/n confirmation (save-overwrite prompts etc.).
@@ -70,9 +68,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Clicking the help chip toggles the explanation panel
-        // without consuming the pending confirmation.
-        if answer == confirm_help_key(self.keymap.profile())
+        // Clicking the help chip (or pressing its key) toggles the
+        // explanation panel without consuming the pending confirmation.
+        if (answer == "h" || answer == confirm_help_key(self.keymap.profile()))
             && matches!(self.pending_confirm, Some(ConfirmKind::SaveAnyway { .. }))
         {
             self.confirm_help = !self.confirm_help;

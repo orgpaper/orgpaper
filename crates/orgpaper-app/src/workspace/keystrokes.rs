@@ -179,6 +179,20 @@ impl WorkspaceView {
                 cx.notify();
                 return ModeOutcome::Consumed;
             }
+            // Plain `h` toggles help too (the clickable (h)elp chip
+            // sends the same key), in both profiles.
+            if !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && !ks.modifiers.shift
+                && ks.key == "h"
+                && matches!(self.pending_confirm, Some(ConfirmKind::SaveAnyway { .. }))
+            {
+                self.confirm_help = !self.confirm_help;
+                cx.stop_propagation();
+                cx.notify();
+                return ModeOutcome::Consumed;
+            }
             if !ks.modifiers.control
                 && !ks.modifiers.alt
                 && !ks.modifiers.platform

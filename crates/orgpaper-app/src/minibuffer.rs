@@ -742,18 +742,26 @@ mod tests {
                 ("c".to_string(), "ancel".to_string()),
             ]
         );
-        // Multi-character keys (the C-h help option) parse too.
+        // Multi-character keys parse too, and the changed-on-disk
+        // prompt renders its help option as a plain (h)elp chip.
         let (label, opts) = confirm_options_from_prompt(
             "tasks.org changed on disk; really edit the buffer? (y)es (n)o (r)evert (C-h)help",
         );
         assert_eq!(label, "tasks.org changed on disk; really edit the buffer?");
+        assert_eq!(
+            opts.last().map(|(k, r)| (k.as_str(), r.as_str())),
+            Some(("C-h", "help"))
+        );
+        let (_, opts) = confirm_options_from_prompt(
+            "tasks.org changed on disk; really edit the buffer? (y)es (n)o (r)evert (h)elp",
+        );
         assert_eq!(
             opts,
             vec![
                 ("y".to_string(), "es".to_string()),
                 ("n".to_string(), "o".to_string()),
                 ("r".to_string(), "evert".to_string()),
-                ("C-h".to_string(), "help".to_string()),
+                ("h".to_string(), "elp".to_string()),
             ]
         );
         let (label, opts) =

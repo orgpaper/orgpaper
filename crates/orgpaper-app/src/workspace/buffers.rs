@@ -1026,11 +1026,7 @@ impl WorkspaceView {
         // whether or not this buffer has unsaved edits.
         if changed {
             self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
-            self.open_confirm_yn(
-                &external_change_prompt(&name, self.keymap.profile()),
-                window,
-                cx,
-            );
+            self.open_confirm_yn(&external_change_prompt(&name), window, cx);
             return;
         }
         match ed.update(cx, |e, _| e.save()) {
@@ -1163,11 +1159,7 @@ impl WorkspaceView {
         match info {
             Some((name, true)) => {
                 self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
-                self.open_confirm_yn(
-                    &external_change_prompt(&name, self.keymap.profile()),
-                    window,
-                    cx,
-                );
+                self.open_confirm_yn(&external_change_prompt(&name), window, cx);
             }
             _ => {
                 if !self.external_prompt_queue.is_empty() {
@@ -1384,11 +1376,7 @@ impl WorkspaceView {
             };
             if changed {
                 self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
-                self.open_confirm_yn(
-                    &external_change_prompt(&name, self.keymap.profile()),
-                    window,
-                    cx,
-                );
+                self.open_confirm_yn(&external_change_prompt(&name), window, cx);
                 return;
             }
         }
