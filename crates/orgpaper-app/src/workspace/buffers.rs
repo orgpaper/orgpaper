@@ -1027,10 +1027,7 @@ impl WorkspaceView {
         if changed {
             self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
             self.open_confirm_yn(
-                &format!(
-                    "{name} changed on disk; really edit the buffer? (y, n, r or {}) ",
-                    confirm_help_key(self.keymap.profile())
-                ),
+                &external_change_prompt(&name, self.keymap.profile()),
                 window,
                 cx,
             );
@@ -1129,6 +1126,57 @@ impl WorkspaceView {
         }
     }
 
+    /// Defer opening the next queued changed-on-disk confirmation
+    /// to the main window (the watcher/poll ticks have no `Window`).
+    pub(super) fn schedule_external_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.external_prompt_queue.is_empty() {
+            return;
+        }
+        let Some(main) = self.main_window_handle else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |view, win, cx| {
+                if let Ok(ent) = view.downcast::<WorkspaceView>() {
+                    ent.update(cx, |ws, cx| ws.open_next_external_prompt(win, cx));
+                }
+            });
+        });
+    }
+
+    fn open_next_external_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bid) = self.external_prompt_queue.front().copied() else {
+            return;
+        };
+        if self.minibuffer.read(cx).is_open() {
+            return; // retries on the next poll tick
+        }
+        self.external_prompt_queue.pop_front();
+        let info = self
+            .editors
+            .iter()
+            .find(|ed| ed.read(cx).buffer.id == bid)
+            .map(|ed| {
+                let b = &ed.read(cx).buffer;
+                (b.display_name(), b.is_dirty())
+            });
+        match info {
+            Some((name, true)) => {
+                self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
+                self.open_confirm_yn(
+                    &external_change_prompt(&name, self.keymap.profile()),
+                    window,
+                    cx,
+                );
+            }
+            _ => {
+                if !self.external_prompt_queue.is_empty() {
+                    self.schedule_external_prompt(cx);
+                }
+            }
+        }
+    }
+
     /// A watcher- (or poll-) confirmed external change to `path`:
     /// reload clean buffers (clearing their history via `reload`),
     /// flag dirty ones and clear their shared history.
@@ -1155,17 +1203,20 @@ impl WorkspaceView {
                 } else {
                     // Confirmed external change: stored history no
                     // longer describes either side, so drop it
-                    // (buffer text and its dirty state untouched).
+                    // (buffer text and its dirty state untouched),
+                    // and ask right away with the changed-on-disk
+                    // confirmation instead of only echoing a status.
                     if let Some(h) = self.history_for_path(path) {
                         h.borrow_mut().clear();
                     }
                     if let Some(h) = self.service.disk_hash(path) {
                         self.external_reported.insert(path.to_path_buf(), h);
                     }
-                    msg = Some(format!(
-                        "{} changed on disk (buffer has unsaved changes)",
-                        path.display()
-                    ));
+                    let bid = ed.read(cx).buffer.id;
+                    if !self.external_prompt_queue.contains(&bid) {
+                        self.external_prompt_queue.push_back(bid);
+                    }
+                    self.schedule_external_prompt(cx);
                 }
             }
         }
@@ -1183,6 +1234,9 @@ impl WorkspaceView {
     /// route confirmed changes through `on_external_change`
     /// (deduplicated against watcher reports by disk hash).
     pub(super) fn poll_open_buffer_files(&mut self, cx: &mut Context<Self>) {
+        if !self.external_prompt_queue.is_empty() {
+            self.schedule_external_prompt(cx);
+        }
         let mut open_paths: Vec<PathBuf> = Vec::new();
         for ed in &self.editors {
             if let Some(p) = ed.read(cx).buffer.path.clone() {
@@ -1331,10 +1385,7 @@ impl WorkspaceView {
             if changed {
                 self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
                 self.open_confirm_yn(
-                    &format!(
-                        "{name} changed on disk; really edit the buffer? (y, n, r or {}) ",
-                        confirm_help_key(self.keymap.profile())
-                    ),
+                    &external_change_prompt(&name, self.keymap.profile()),
                     window,
                     cx,
                 );

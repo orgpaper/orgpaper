@@ -459,10 +459,7 @@ impl WorkspaceView {
         }
         self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
         self.open_confirm_yn(
-            &format!(
-                "{name} changed on disk; really edit the buffer? (y, n, r or {}) ",
-                confirm_help_key(self.keymap.profile())
-            ),
+            &external_change_prompt(&name, self.keymap.profile()),
             window,
             cx,
         );

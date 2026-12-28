@@ -42,6 +42,7 @@ The file is written in Org syntax, like the rest of the project documentation (=
 - Write/save failures name the destination file and echo as a short error that starts with the os error (e.g. =os error 13: permission denied: /path/file.org=) instead of the temporary staging file name.
 - Up/Down now stop on the blank separator line between blocks instead of jumping over it (the gap between layout entries mapped to the previous block's last line). Vertical motion also always makes progress from a block boundary instead of stalling there.
 - The inspector's TODO and priority buttons re-resolve the entry under the caret against the live buffer when clicked, instead of applying the offset captured when the panel was last drawn. A buffer that changed between draw and click (an external reload, an edit from another pane) can no longer land the state or priority change on the wrong entry.
+- An external change to a dirty buffer now opens the changed-on-disk confirmation (yes/no/revert/help as clickable bold options) right away instead of only echoing a status line; the same options render in the save-time prompt. External changes to open files outside the agenda watcher root are also picked up by polling, so clean buffers reload without waiting for a save attempt.
 
 ** [[compare:v0.9.2...v0.10.0][0.10.0]] -- 2026-12-25
 

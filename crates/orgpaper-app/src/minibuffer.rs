@@ -192,11 +192,12 @@ pub struct MiniState {
 
 /// Split a confirm prompt like `Save? (s)ave all (d)iscard (c)ancel`
 /// into its label (`Save?`) and clickable options
-/// (`('s', "save all")`, …). Prompts that do not consist entirely of
-/// single-letter `(x)label` options yield no options.
-pub fn confirm_options_from_prompt(prompt: &str) -> (String, Vec<(char, String)>) {
+/// (`("s", "ave all")`, … — the key renders bold, the rest plain
+/// next to it). Keys may be multi-character (`C-h` help). Prompts
+/// that do not consist entirely of `(key)rest` options yield none.
+pub fn confirm_options_from_prompt(prompt: &str) -> (String, Vec<(String, String)>) {
     let bytes = prompt.as_bytes();
-    let mut options: Vec<(char, String)> = Vec::new();
+    let mut options: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
     let mut first_paren: Option<usize> = None;
     while i < bytes.len() {
@@ -204,21 +205,27 @@ pub fn confirm_options_from_prompt(prompt: &str) -> (String, Vec<(char, String)>
             if first_paren.is_none() {
                 first_paren = Some(i);
             }
-            // Expect: '(' <key> ')' <label…> up to the next '('.
-            if i + 2 >= bytes.len() || bytes[i + 2] != b')' || !bytes[i + 1].is_ascii_alphabetic() {
+            // Expect: '(' <key> ')' <rest…> up to the next '('.
+            let Some(close_rel) = prompt[i + 1..].find(')') else {
+                return (prompt.trim_end().to_string(), Vec::new());
+            };
+            let close = i + 1 + close_rel;
+            let key = prompt[i + 1..close].trim();
+            let key_ok = !key.is_empty()
+                && key.len() <= 3
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '?');
+            if !key_ok {
                 return (prompt.trim_end().to_string(), Vec::new());
             }
-            let key = bytes[i + 1] as char;
-            let rest_start = i + 3;
+            let rest_start = close + 1;
             let mut end = rest_start;
             while end < bytes.len() && bytes[end] != b'(' {
                 end += 1;
             }
             let rest = prompt[rest_start..end].trim();
-            // Labels stay lowercase: the option key is drawn bold
-            // (a bold capital would suggest Shift+key).
-            let label = format!("{key}{rest}");
-            options.push((key, label));
+            options.push((key.to_string(), rest.to_string()));
             i = end;
         } else {
             i += 1;
@@ -730,9 +737,23 @@ mod tests {
         assert_eq!(
             opts,
             vec![
-                ('s', "save all".to_string()),
-                ('d', "discard".to_string()),
-                ('c', "cancel".to_string()),
+                ("s".to_string(), "ave all".to_string()),
+                ("d".to_string(), "iscard".to_string()),
+                ("c".to_string(), "ancel".to_string()),
+            ]
+        );
+        // Multi-character keys (the C-h help option) parse too.
+        let (label, opts) = confirm_options_from_prompt(
+            "tasks.org changed on disk; really edit the buffer? (y)es (n)o (r)evert (C-h)help",
+        );
+        assert_eq!(label, "tasks.org changed on disk; really edit the buffer?");
+        assert_eq!(
+            opts,
+            vec![
+                ("y".to_string(), "es".to_string()),
+                ("n".to_string(), "o".to_string()),
+                ("r".to_string(), "evert".to_string()),
+                ("C-h".to_string(), "help".to_string()),
             ]
         );
         let (label, opts) =

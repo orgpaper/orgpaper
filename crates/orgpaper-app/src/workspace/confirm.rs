@@ -5,6 +5,15 @@ pub(super) fn confirm_help_key(profile: KeymapProfile) -> &'static str {
     if profile.is_emacs() { "C-h" } else { "?" }
 }
 
+/// The changed-on-disk confirmation prompt, in clickable-option
+/// form (`(y)es (n)o (r)evert (C-h)help` renders as bold-key chips).
+pub(super) fn external_change_prompt(name: &str, profile: KeymapProfile) -> String {
+    format!(
+        "{name} changed on disk; really edit the buffer? (y)es (n)o (r)evert ({})help",
+        confirm_help_key(profile)
+    )
+}
+
 /// Pending y/n confirmation (save-overwrite prompts etc.).
 #[derive(Debug, Clone)]
 pub(super) enum ConfirmKind {
@@ -61,6 +70,19 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Clicking the help chip toggles the explanation panel
+        // without consuming the pending confirmation.
+        if answer == confirm_help_key(self.keymap.profile())
+            && matches!(self.pending_confirm, Some(ConfirmKind::SaveAnyway { .. }))
+        {
+            self.confirm_help = !self.confirm_help;
+            self.minibuffer.update(cx, |mb, mcx| {
+                mb.prefill(String::new());
+                mcx.notify();
+            });
+            cx.notify();
+            return;
+        }
         self.confirm_help = false;
         self.close_minibuffer(window, cx);
         if let Some(kind) = self.pending_confirm.take() {

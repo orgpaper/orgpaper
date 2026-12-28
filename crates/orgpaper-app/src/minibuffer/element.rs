@@ -308,11 +308,11 @@ impl Render for MinibufferView {
                 .text_color(t.muted)
                 .child(prompt_label),
         );
-        for (key, label) in confirm_opts {
+        for (key, rest) in confirm_opts {
             let entity2 = cx.entity();
-            // Labels start with the (ASCII) key letter; the rest
-            // renders in the regular weight next to the bold key.
-            let rest = label[1..].to_string();
+            // The key renders bold; the rest of the label follows
+            // in the regular weight.
+            let key_click = key.clone();
             let opt = div()
                 .flex()
                 .flex_row()
@@ -329,7 +329,7 @@ impl Render for MinibufferView {
                 .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
                     let cb = entity2.read(cx).accept_callback.clone();
                     entity2.update(cx, |view, cx| {
-                        view.state.input = key.to_string();
+                        view.state.input = key_click.clone();
                         cx.notify();
                     });
                     if let Some(cb) = cb {
@@ -337,12 +337,7 @@ impl Render for MinibufferView {
                     }
                     cx.stop_propagation();
                 })
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::BOLD)
-                        .child(key.to_string()),
-                )
+                .child(div().flex_none().font_weight(FontWeight::BOLD).child(key))
                 .child(div().flex_none().child(rest));
             input_row = input_row.child(opt);
         }

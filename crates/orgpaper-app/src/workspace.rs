@@ -37,7 +37,7 @@ mod which_key;
 mod windows;
 use windows::*;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -154,6 +154,10 @@ pub struct WorkspaceView {
     /// Disk hashes already reported as external changes, per path,
     /// so watcher + poll fallback report each change once.
     external_reported: HashMap<PathBuf, u64>,
+    /// Buffer ids with a pending changed-on-disk confirmation
+    /// (dirty buffer whose file changed externally), opened one
+    /// at a time as the minibuffer frees up.
+    external_prompt_queue: VecDeque<usize>,
     /// Emacs repeat-mode state (resize / other-window commands).
     repeat_mode: bool,
     repeat_cmd: Option<Cmd>,
@@ -457,6 +461,7 @@ impl WorkspaceView {
             history_order: Vec::new(),
             open_file_stats: HashMap::new(),
             external_reported: HashMap::new(),
+            external_prompt_queue: VecDeque::new(),
             repeat_mode: false,
             repeat_cmd: None,
             repeat_kind: None,
