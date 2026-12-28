@@ -117,7 +117,7 @@ impl WorkspaceView {
     /// buffer with no file: saving it prompts for a file
     /// (write-file), like any other scratch buffer.
     pub(crate) fn show_init_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = orgpaper_service::config::render_init_org(&AppConfig::default());
+        let text = orgpaper_service::config::render_init_org();
         let id = self.next_buffer_id;
         self.next_buffer_id += 1;
         let buffer = Buffer::new_named_scratch(id, "init.org (example)".to_string(), text);

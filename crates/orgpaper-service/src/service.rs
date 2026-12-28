@@ -495,10 +495,24 @@ mod tests {
     use crate::config::AppConfig;
     use orgpaper_core::date::Date;
 
+    /// Write a minimal init.org for a test service: the given
+    /// org_dir and agenda files, everything else from the parsed
+    /// template defaults (serde fallbacks for absent keys).
+    fn write_test_init(loc: &Locations, org_dir: &Path, agenda_files: &[&str]) {
+        std::fs::create_dir_all(loc.init_file.parent().unwrap()).unwrap();
+        let files = agenda_files
+            .iter()
+            .map(|f| format!("{f:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            "#+begin_src toml\norg_dir = {:?}\nagenda_files = [{files}]\n#+end_src\n",
+            org_dir.display().to_string()
+        );
+        std::fs::write(&loc.init_file, text).unwrap();
+    }
+
     fn test_service(dir: &Path) -> OrgService {
-        let mut cfg = AppConfig::default();
-        cfg.org_dir = dir.to_path_buf();
-        cfg.agenda_files = Vec::new(); // tests use arbitrary filenames
         // Keep the config (init.org) OUTSIDE the org tree, like real life.
         let cfg_base = dir.with_extension("cfg");
         let _ = std::fs::remove_dir_all(&cfg_base);
@@ -511,7 +525,8 @@ mod tests {
             welcome_file: cfg_base.join("welcome.org"),
             pinned_file: cfg_base.join("pinned.txt"),
         };
-        crate::config::save_init_org(&loc, &cfg).unwrap();
+        // Tests use arbitrary filenames, so no agenda files.
+        write_test_init(&loc, dir, &[]);
         OrgService::new(loc).unwrap()
     }
 
@@ -767,10 +782,8 @@ mod tests {
             welcome_file: cfg_base.join("welcome.org"),
             pinned_file: cfg_base.join("pinned.txt"),
         };
-        let mut cfg = AppConfig::default();
-        cfg.org_dir = dir.clone();
         // agenda_files stays at the default [inbox.org, agenda.org].
-        crate::config::save_init_org(&loc, &cfg).unwrap();
+        write_test_init(&loc, &dir, &["inbox.org", "agenda.org"]);
         let svc = OrgService::new(loc).unwrap();
         svc.rescan_all().unwrap();
         let today = Date::new(2026, 12, 15).unwrap();
@@ -981,14 +994,18 @@ mod tests {
             welcome_file: cfg_base.join("welcome.org"),
             pinned_file: cfg_base.join("pinned.txt"),
         };
-        let mut cfg = AppConfig::default();
-        cfg.org_dir = dir.clone();
-        cfg.agenda_files = Vec::new();
         let text = "#+begin_src toml\norg_dir = \"x\"\n#+end_src\n\n#+begin_src toml :config agenda_commands\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
         let parsed = crate::config::parse_init_org(text, std::path::Path::new("init.org")).unwrap();
-        cfg.agenda_commands = parsed.agenda_commands;
-        assert_eq!(cfg.agenda_commands.len(), 2);
-        crate::config::save_init_org(&loc, &cfg).unwrap();
+        assert_eq!(parsed.agenda_commands.len(), 2);
+        std::fs::create_dir_all(loc.init_file.parent().unwrap()).unwrap();
+        let text = text.replace(
+            "org_dir = \"x\"",
+            &format!(
+                "org_dir = {:?}\nagenda_files = []",
+                dir.display().to_string()
+            ),
+        );
+        std::fs::write(&loc.init_file, text).unwrap();
         let svc = OrgService::new(loc).unwrap();
         svc.rescan_all().unwrap();
         let today = Date::new(2026, 12, 24).unwrap();
@@ -1295,10 +1312,7 @@ mod tests {
             welcome_file: cfg_base.join("welcome.org"),
             pinned_file: cfg_base.join("pinned.txt"),
         };
-        let mut cfg = AppConfig::default();
-        cfg.org_dir = dir.clone();
-        cfg.agenda_files = vec![PathBuf::from("tasks.org")];
-        crate::config::save_init_org(&loc, &cfg).unwrap();
+        write_test_init(&loc, &dir, &["tasks.org"]);
         let svc = OrgService::new(loc).unwrap();
         let kws = svc.all_todo_keywords();
         assert!(kws.iter().any(|k| k == "WAIT"), "{kws:?}");
@@ -1337,8 +1351,6 @@ mod tests {
         let link = dir.join("org");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let mut cfg = AppConfig::default();
-        cfg.org_dir = link.clone();
         let cfg_base = dir.with_extension("cfg");
         let _ = std::fs::remove_dir_all(&cfg_base);
         let loc = Locations {
@@ -1350,7 +1362,7 @@ mod tests {
             welcome_file: cfg_base.join("welcome.org"),
             pinned_file: cfg_base.join("pinned.txt"),
         };
-        crate::config::save_init_org(&loc, &cfg).unwrap();
+        write_test_init(&loc, &link, &["inbox.org", "agenda.org"]);
         let svc = OrgService::new(loc).unwrap();
         let files = svc.list_files();
         let paths: Vec<String> = files.iter().map(|f| f.path.display().to_string()).collect();

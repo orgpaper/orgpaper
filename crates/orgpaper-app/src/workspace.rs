@@ -60,7 +60,7 @@ use orgpaper_core::model::{EntryRef, Priority, TimestampData};
 use orgpaper_core::spell::{LanguageId, LanguageSource, ResolvedLanguages, resolve_requested};
 use orgpaper_service::SpellSaveLanguages;
 use orgpaper_service::service::{AgendaHit, AgendaQuery, FileEntry, ServiceEvent};
-use orgpaper_service::{AppConfig, OrgService, ThemeChoice, WindowState};
+use orgpaper_service::{OrgService, ThemeChoice, WindowState};
 
 use crate::buffer::Buffer;
 use crate::datefmt::{DateInput, DateLocale, parse_date_input, timestamp_chip, weekday_abbr};

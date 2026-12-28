@@ -287,7 +287,7 @@ pub struct AppConfig {
         deserialize_with = "expand_tilde_list"
     )]
     pub agenda_files: Vec<PathBuf>,
-    #[serde(default = "default_capture_templates")]
+    #[serde(default)]
     pub capture_templates: Vec<CaptureTemplateCfg>,
     /// Custom agenda commands (`[[agenda_command]]` tables).
     #[serde(default, rename = "agenda_command", alias = "agenda_commands")]
@@ -309,38 +309,11 @@ pub struct AppConfig {
     /// table in `init.org` so the aliases can be reviewed and adjusted
     /// without a code change. An unresolvable language falls back to
     /// the language-agnostic naive highlighter.
-    #[serde(default = "default_syntax_aliases")]
+    #[serde(default)]
     pub syntax_aliases: std::collections::BTreeMap<String, String>,
     /// Core (parsing/agenda) settings, flattened into the same file.
     #[serde(flatten)]
     pub core: CoreConfig,
-}
-
-/// Built-in Org-language -> grammar aliases. These cover common Org
-/// spellings that are not grammar tokens on their own (`emacs-lisp`);
-/// most short forms (`rs`, `py`, `js`, …) already resolve as grammar
-/// file extensions and need no entry. The alias table is consulted
-/// only after a direct grammar match fails, so a key that already
-/// resolves as a grammar token (`lisp`, `el`, `h`, `zsh`, …) would
-/// never apply and stays out of the table. The table is user-editable
-/// in `init.org`; an entry whose target does not resolve simply leaves
-/// the block on the naive highlighter.
-pub fn default_syntax_aliases() -> std::collections::BTreeMap<String, String> {
-    let mut m = std::collections::BTreeMap::new();
-    m.insert("emacs-lisp".to_string(), "lisp".to_string());
-    m.insert("elisp".to_string(), "lisp".to_string());
-    m.insert("shell".to_string(), "bash".to_string());
-    m.insert("console".to_string(), "bash".to_string());
-    m.insert("python2".to_string(), "python".to_string());
-    m.insert("python3".to_string(), "python".to_string());
-    m.insert("nodejs".to_string(), "javascript".to_string());
-    m.insert("node".to_string(), "javascript".to_string());
-    m.insert("babel".to_string(), "javascript".to_string());
-    m.insert("jsx".to_string(), "javascript".to_string());
-    m.insert("docker".to_string(), "dockerfile".to_string());
-    m.insert("sqlite3".to_string(), "sql".to_string());
-    m.insert("sqlite".to_string(), "sql".to_string());
-    m
 }
 
 fn default_org_dir() -> PathBuf {
@@ -353,37 +326,6 @@ fn default_agenda_files() -> Vec<PathBuf> {
 
 fn default_find_file_dir() -> PathBuf {
     default_home()
-}
-
-/// Default capture templates (converted from the classic Emacs
-/// `org-capture-templates` t/s/l set; `:empty-lines 1` is implicit
-/// in our insert).
-pub fn default_capture_templates() -> Vec<CaptureTemplateCfg> {
-    vec![
-        CaptureTemplateCfg {
-            key: "t".to_string(),
-            name: "Task (Inbox)".to_string(),
-            file: "inbox.org".to_string(),
-            headline: Some("Tasks".to_string()),
-            template: "* TODO %^{Task title}\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?".to_string(),
-        },
-        CaptureTemplateCfg {
-            key: "s".to_string(),
-            name: "Scheduled Task".to_string(),
-            file: "inbox.org".to_string(),
-            headline: Some("Tasks".to_string()),
-            template:
-                "* TODO %^{Task title}\nSCHEDULED: %^t\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?"
-                    .to_string(),
-        },
-        CaptureTemplateCfg {
-            key: "l".to_string(),
-            name: "Link / Bookmark (with context)".to_string(),
-            file: "inbox.org".to_string(),
-            headline: Some("Bookmarks".to_string()),
-            template: "* TODO Review: %a\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?".to_string(),
-        },
-    ]
 }
 
 fn expand_tilde_list<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
@@ -460,12 +402,12 @@ impl Default for AppConfig {
             spell_languages: default_spell_languages(),
             spell_path: Default::default(),
             spell_save_languages: SpellSaveLanguages::default(),
-            capture_templates: default_capture_templates(),
+            capture_templates: Vec::new(),
             agenda_commands: Vec::new(),
             capture_id: default_capture_id(),
             pinned_docs: Vec::new(),
             recent_files: Vec::new(),
-            syntax_aliases: default_syntax_aliases(),
+            syntax_aliases: Default::default(),
             core: CoreConfig::default(),
         }
     }
@@ -1000,9 +942,7 @@ pub fn parse_init_org(text: &str, path: &Path) -> Result<AppConfig, ConfigError>
             ConfigChannel::CaptureTemplates => {
                 let doc: CaptureTemplatesChannel =
                     toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
-                if !doc.capture_templates.is_empty() {
-                    cfg.capture_templates = doc.capture_templates;
-                }
+                cfg.capture_templates = doc.capture_templates;
             }
             ConfigChannel::Todo => {
                 let doc: TodoChannel =
@@ -1014,17 +954,10 @@ pub fn parse_init_org(text: &str, path: &Path) -> Result<AppConfig, ConfigError>
             ConfigChannel::SyntaxAliases => {
                 let doc: SyntaxAliasesChannel =
                     toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
-                if !doc.syntax_aliases.is_empty() {
-                    cfg.syntax_aliases = doc.syntax_aliases;
-                }
+                cfg.syntax_aliases = doc.syntax_aliases;
             }
             ConfigChannel::Root => {}
         }
-    }
-    // Older generated init.org files carry `capture_templates = []`;
-    // treat an empty list as "use the defaults".
-    if cfg.capture_templates.is_empty() {
-        cfg.capture_templates = default_capture_templates();
     }
     Ok(cfg)
 }
@@ -1206,19 +1139,6 @@ pub fn set_pin(
     Ok(effective_pinned_docs(loc, init_pins))
 }
 
-/// Path display with `~` abbreviation for home-relative paths
-/// (`~/org`, `~/`), so generated files do not bake in `$HOME`.
-pub fn tilde_display(p: &Path) -> String {
-    let home = default_home();
-    if p == home {
-        return "~/".to_string();
-    }
-    if let Ok(rest) = p.strip_prefix(&home) {
-        return format!("~/{}", rest.display());
-    }
-    p.display().to_string()
-}
-
 /// Render an embedded minijinja template. A template failure is a
 /// programmer error (the template ships inside the binary), so it panics.
 fn render_embedded(template: &str, ctx: &minijinja::Value) -> String {
@@ -1231,261 +1151,22 @@ fn render_embedded(template: &str, ctx: &minijinja::Value) -> String {
     tmpl.render(ctx).expect("embedded template renders")
 }
 
-/// Render the settings Org file: one documented section per block,
-/// pre-filled with the given config's current values.
-pub fn render_init_org(cfg: &AppConfig) -> String {
-    fn one<T: serde::Serialize>(key: &str, value: &T) -> String {
-        // Inline-table/array rendering via toml::Value: pretty-printing
-        // a wrapper map would emit `[spell_path]` as a table header,
-        // swallowing every following key into that table.
-        match toml::Value::try_from(value) {
-            Ok(v) => format!("{key} = {v}\n"),
-            Err(_) => String::new(),
-        }
-    }
-    fn quoted(s: &str) -> String {
-        format!("{s:?}")
-    }
-    fn path_list(paths: &[PathBuf]) -> String {
-        let items: Vec<String> = paths.iter().map(|p| quoted(&tilde_display(p))).collect();
-        format!("[{}]", items.join(", "))
-    }
-    fn toml_array(items: &[String], indent: &str) -> String {
-        if items.is_empty() {
-            return "[]".to_string();
-        }
-        let mut out = String::from("[\n");
-        for it in items {
-            out.push_str(indent);
-            out.push_str(&quoted(it));
-            out.push_str(",\n");
-        }
-        out.push(']');
-        out
-    }
-
-    let theme_name = match cfg.theme {
-        ThemeChoice::Paper => "paper",
-        ThemeChoice::Graphite => "graphite",
-        ThemeChoice::System => "system",
-    };
-    let org_dir = tilde_display(&cfg.org_dir);
-    let find_file_dir = tilde_display(&cfg.find_file_dir);
-    let startup = match &cfg.startup_doc {
-        Some(p) => format!("startup_doc = {}\n", quoted(&tilde_display(p))),
-        None => "# startup_doc = \"/path/to/startup.org\"\n".to_string(),
-    };
-    let agenda_files_toml = path_list(&cfg.agenda_files);
-
-    // Active user keybindings as [[keybinding]] tables. They are
-    // written at the end of the file with the other tables: a bare
-    // root key after a [[table]] header would land inside that
-    // table.
-    let mut keybindings_toml = String::new();
-    for kb in &cfg.keybindings {
-        keybindings_toml.push_str("\n[[keybinding]]\n");
-        keybindings_toml.push_str(&format!("command = {}\n", quoted(&kb.command)));
-        match &kb.keys {
-            KeySeqCfg::One(s) => keybindings_toml.push_str(&format!("keys = {}\n", quoted(s))),
-            KeySeqCfg::Many(v) => {
-                let items: Vec<String> = v.iter().map(|s| quoted(s)).collect();
-                keybindings_toml.push_str(&format!("keys = [{}]\n", items.join(", ")));
-            }
-        }
-        if kb.r#override {
-            keybindings_toml.push_str("override = true\n");
-        }
-    }
-
-    // TODO block: the priority default is a bare root key, written
-    // with the other bare keys; the [[todo]] tables go at the end
-    // of the file (TOML root keys must precede every table).
-    let todo_default_toml = format!(
-        "priority_default = {}\n",
-        quoted(&cfg.core.priority_default.to_string())
-    );
-    let mut todo_toml = String::new();
-    for seq in &cfg.core.todo {
-        todo_toml.push_str("\n[[todo]]\n");
-        todo_toml.push_str(&format!("active = {}\n", toml_array(&seq.active, "    ")));
-        todo_toml.push_str(&format!("done = {}\n", toml_array(&seq.done, "    ")));
-        let interp = match seq.interpretation {
-            orgpaper_core::config::Interpretation::Sequence => "sequence",
-            orgpaper_core::config::Interpretation::Type => "type",
-        };
-        todo_toml.push_str(&format!("\ninterpretation = {}\n", quoted(interp)));
-        if seq.keywords.is_empty() {
-            todo_toml.push_str("keywords = []\n");
-        } else {
-            todo_toml.push('\n');
-            for kw in &seq.keywords {
-                todo_toml.push_str("[[todo.keywords]]\n");
-                todo_toml.push_str(&format!("name = {}\n", quoted(&kw.name)));
-                if let Some(k) = kw.key {
-                    todo_toml.push_str(&format!("key = {}\n", quoted(&k.to_string())));
-                }
-                let mark = |m: orgpaper_core::config::LogMark| match m {
-                    orgpaper_core::config::LogMark::Time => "time",
-                    orgpaper_core::config::LogMark::Note => "note",
-                };
-                if let Some(m) = kw.enter {
-                    todo_toml.push_str(&format!("enter = {}\n", quoted(mark(m))));
-                }
-                if let Some(m) = kw.leave {
-                    todo_toml.push_str(&format!("leave = {}\n", quoted(mark(m))));
-                }
-                todo_toml.push('\n');
-            }
-        }
-    }
-
-    // Behavior block: the remaining core settings, one key per line,
-    // in the order of the documentation table in `init.org.j2`
-    // (* Behavior).
-    let mut behavior_toml = String::new();
-    behavior_toml.push_str(&one("org-log-done", &cfg.core.org_log_done));
-    behavior_toml.push_str(&one("log_into_drawer", &cfg.core.log_into_drawer));
-    behavior_toml.push_str(&one("log_state_time", &cfg.core.log_state_time));
-    behavior_toml.push_str(&one("log_repeat", &cfg.core.log_repeat));
-    behavior_toml.push_str(&one("clock_out_when_done", &cfg.core.clock_out_when_done));
-    behavior_toml.push_str(&one(
-        "deadline_warning_days",
-        &cfg.core.deadline_warning_days,
-    ));
-    behavior_toml.push_str(&one("future_repeats", &cfg.core.future_repeats));
-    behavior_toml.push_str(&one("agenda_dedup", &cfg.core.agenda_dedup));
-    behavior_toml.push_str(&one("agenda_span", &cfg.core.agenda_span));
-    behavior_toml.push_str(&one("stuck_match", &cfg.core.stuck_match));
-    behavior_toml.push_str(&one("stuck_next", &cfg.core.stuck_next));
-    behavior_toml.push_str(&one("tag_inheritance", &cfg.core.tag_inheritance));
-    behavior_toml.push_str(&one(
-        "tags_exclude_from_inheritance",
-        &cfg.core.tags_exclude_from_inheritance,
-    ));
-    match cfg.core.align_tags_column {
-        Some(n) => behavior_toml.push_str(&one("align_tags_column", &n)),
-        None => behavior_toml.push_str("# align_tags_column = -77\n"),
-    }
-    behavior_toml.push_str(&one("fold_drawers", &cfg.core.fold_drawers));
-    behavior_toml.push_str(&one(
-        "todo_hierarchical_statistics",
-        &cfg.core.todo_hierarchical_statistics,
-    ));
-    behavior_toml.push_str(&one(
-        "checkbox_hierarchical_statistics",
-        &cfg.core.checkbox_hierarchical_statistics,
-    ));
-
-    fn render_agenda_command(cmd: &AgendaCommandCfg, header: &str, out: &mut String) {
-        out.push_str(&format!("{header}\n"));
-        out.push_str(&format!("key = {}\n", quoted(&cmd.key)));
-        if let Some(n) = &cmd.name {
-            out.push_str(&format!("name = {}\n", quoted(n)));
-        }
-        out.push_str(&format!("type = {}\n", quoted(&cmd.typ)));
-        if !cmd.match_.is_empty() {
-            out.push_str(&format!("match = {}\n", quoted(&cmd.match_)));
-        }
-        if let Some(span) = &cmd.span {
-            match span {
-                orgpaper_core::config::AgendaSpan::Custom(n) => {
-                    out.push_str(&format!("span = {n}\n"))
-                }
-                other => out.push_str(&format!("span = {}\n", quoted(&other.name()))),
-            }
-        }
-        if let Some(sd) = &cmd.start_day {
-            out.push_str(&format!("start-day = {}\n", quoted(sd)));
-        }
-        if let Some(s) = &cmd.settings {
-            // Inline table: a `[settings]` header after an array
-            // element would define a top-level table, not a nested one.
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(v) = s.dedup {
-                parts.push(format!("dedup = {v}"));
-            }
-            if let Some(v) = s.warning_days {
-                parts.push(format!("warning-days = {v}"));
-            }
-            if let Some(v) = &s.future_repeats {
-                parts.push(format!("future-repeats = {}", quoted(v)));
-            }
-            if let Some(v) = s.show_done {
-                parts.push(format!("show-done = {v}"));
-            }
-            out.push_str(&format!("settings = {{ {} }}\n", parts.join(", ")));
-        }
-        for part in &cmd.parts {
-            render_agenda_command(part, "[[agenda_command.parts]]", out);
-        }
-        out.push('\n');
-    }
-    let mut agenda_commands_toml = String::new();
-    for c in &cfg.agenda_commands {
-        render_agenda_command(c, "[[agenda_command]]", &mut agenda_commands_toml);
-    }
-
-    let capture_id_toml = format!("capture_id = {}\n", quoted(&cfg.capture_id));
-    let mut capture_toml = String::new();
-    for t in &cfg.capture_templates {
-        capture_toml.push_str("[[capture_templates]]\n");
-        capture_toml.push_str(&format!(
-            "key = {:?}\nname = {:?}\nfile = {:?}\n",
-            t.key, t.name, t.file
-        ));
-        if let Some(h) = &t.headline {
-            capture_toml.push_str(&format!("headline = {:?}\n", h));
-        }
-        capture_toml.push_str(&format!("template = {:?}\n\n", t.template));
-    }
-
-    // Syntax-highlighting aliases: a `[syntax_aliases]` table at the end
-    // (with the other tables, so every root key still precedes it), one
-    // `"org-language" = "grammar"` line per entry so the map is easy to
-    // review and edit.
-    let mut syntax_aliases_toml = String::new();
-    for (k, v) in &cfg.syntax_aliases {
-        syntax_aliases_toml.push_str(&format!("{} = {}\n", quoted(k), quoted(v)));
-    }
-
-    // The document skeleton and prose live in the embedded minijinja
-    // template (`templates/init.org.j2`); the computed TOML fragments
-    // are passed in as pre-rendered strings. Each fragment is a run of
-    // complete lines ending with its own newline, so the template puts
-    // `#+end_src` (or the next key) directly after `{{ fragment }}`;
-    // the template must not add a newline there, or an empty fragment
-    // would leave a blank line behind.
-    let ctx = minijinja::context! {
-        version => env!("CARGO_PKG_VERSION"),
-        theme => theme_name,
-        org_dir => org_dir,
-        find_file_dir => find_file_dir,
-        startup => startup,
-        // minijinja renders bools Python-style (`False`); TOML wants lowercase.
-        line_numbers => cfg.line_numbers.to_string(),
-        pinned_docs => path_list(&cfg.pinned_docs),
-        recent_files => path_list(&cfg.recent_files),
-        keymap_profile => cfg.keymap_profile.clone(),
-        keybindings => keybindings_toml,
-        spell_languages => one("spell_languages", &cfg.spell_languages),
-        spell_path => one("spell_path", &cfg.spell_path),
-        spell_save_languages => one("spell_save_languages", &cfg.spell_save_languages),
-        agenda_files => agenda_files_toml,
-        behavior => behavior_toml,
-        todo_default => todo_default_toml,
-        todo => todo_toml,
-        capture_id => capture_id_toml,
-        capture => capture_toml,
-        agenda_commands => agenda_commands_toml,
-        syntax_aliases => syntax_aliases_toml,
-    };
-    render_embedded(INIT_ORG_TEMPLATE, &ctx)
+/// Render the settings Org file from the embedded template
+/// (`templates/init.org.j2`). The template carries the default
+/// values as literals; the only substituted variable is the
+/// version, so the example shown by `M-x org-paper-show-init-example`
+/// is byte-identical to a freshly generated `init.org`.
+pub fn render_init_org() -> String {
+    render_embedded(
+        INIT_ORG_TEMPLATE,
+        &minijinja::context! { version => env!("CARGO_PKG_VERSION") },
+    )
 }
 
-/// Write the settings Org file for `cfg` (first run / legacy migration).
-pub fn save_init_org(loc: &Locations, cfg: &AppConfig) -> Result<(), String> {
+/// Write the settings Org file from [`render_init_org`] (first run).
+pub fn save_init_org(loc: &Locations) -> Result<(), String> {
     loc.ensure_dirs()?;
-    std::fs::write(&loc.init_file, render_init_org(cfg))
+    std::fs::write(&loc.init_file, render_init_org())
         .map_err(|e| format!("cannot write {}: {e}", loc.init_file.display()))
 }
 
@@ -1582,13 +1263,16 @@ pub fn load_config_detailed(loc: &Locations) -> Result<AppConfig, ConfigError> {
         })?;
         return parse_init_org(&text, &loc.init_file);
     }
-    // First run: materialize init.org with current defaults so users
-    // have an editable, documented example in the config directory.
+    // First run: materialize init.org from the embedded template so
+    // users have an editable, documented example in the config
+    // directory, then parse it back: the file is the config, and
+    // values the template ships (capture templates, keybindings,
+    // syntax aliases) must apply from this first launch already.
     // (No legacy config.toml migration: there is no released version
     // with existing user configs yet.)
-    let cfg = AppConfig::default();
-    let _ = save_init_org(loc, &cfg);
-    Ok(cfg)
+    let text = render_init_org();
+    let _ = save_init_org(loc);
+    Ok(parse_init_org(&text, &loc.init_file).unwrap_or_default())
 }
 
 /// Legacy TOML writer (kept for tests/backcompat; the primary store is
@@ -1714,10 +1398,12 @@ mod tests {
             welcome_file: dir.join("welcome.org"),
             pinned_file: dir.join("pinned.txt"),
         };
-        let mut cfg = AppConfig::default();
-        cfg.org_dir = PathBuf::from("/tmp/my-org");
-        cfg.pinned_docs.push(PathBuf::from("/tmp/my-org/index.org"));
-        save_init_org(&loc, &cfg).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &loc.init_file,
+            "#+begin_src toml\norg_dir = \"/tmp/my-org\"\npinned_docs = [\"/tmp/my-org/index.org\"]\n#+end_src\n",
+        )
+        .unwrap();
         let loaded = load_config(&loc).unwrap();
         assert_eq!(loaded.org_dir, PathBuf::from("/tmp/my-org"));
         assert_eq!(loaded.pinned_docs.len(), 1);
@@ -1745,6 +1431,20 @@ mod tests {
         assert!(text.contains("org_dir"), "{text}");
         assert!(text.contains("#+begin_src toml"), "{text}");
         assert_eq!(cfg.org_dir, AppConfig::default().org_dir);
+        // The first load parses the just-written template back, so
+        // the values it ships apply from the first launch: the two
+        // keybindings, the capture templates, the syntax aliases.
+        assert_eq!(cfg.keybindings.len(), 2);
+        let capture_keys: Vec<&str> = cfg
+            .capture_templates
+            .iter()
+            .map(|t| t.key.as_str())
+            .collect();
+        assert_eq!(capture_keys, vec!["t", "s"]);
+        assert_eq!(
+            cfg.syntax_aliases.get("emacs-lisp").map(String::as_str),
+            Some("lisp")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1761,26 +1461,30 @@ mod tests {
             welcome_file: dir.join("welcome.org"),
             pinned_file: dir.join("pinned.txt"),
         };
-        let mut cfg = AppConfig::default();
-        cfg.syntax_aliases
-            .insert("mylang".to_string(), "lisp".to_string());
-        save_init_org(&loc, &cfg).unwrap();
-        // The rendered file carries an editable `[syntax_aliases]` table
-        // with both the built-in defaults and the custom entry.
+        // The generated file carries the editable `[syntax_aliases]`
+        // table shipped by the template.
+        save_init_org(&loc).unwrap();
         let text = std::fs::read_to_string(&loc.init_file).unwrap();
         assert!(text.contains("[syntax_aliases]"), "{text}");
-        assert!(text.contains("\"mylang\" = \"lisp\""), "{text}");
         assert!(text.contains("\"emacs-lisp\" = \"lisp\""), "{text}");
-        // Round-trip: custom entry and defaults survive save + load.
+        let loaded = load_config(&loc).unwrap();
+        assert_eq!(
+            loaded.syntax_aliases.get("emacs-lisp").map(String::as_str),
+            Some("lisp")
+        );
+        // A hand-written channel block is the whole table: entries
+        // not listed there simply do not exist (no code defaults).
+        std::fs::write(
+            &loc.init_file,
+            "#+begin_src toml :config syntax_aliases\n[syntax_aliases]\nmylang = \"lisp\"\n#+end_src\n",
+        )
+        .unwrap();
         let loaded = load_config(&loc).unwrap();
         assert_eq!(
             loaded.syntax_aliases.get("mylang").map(String::as_str),
             Some("lisp")
         );
-        assert_eq!(
-            loaded.syntax_aliases.get("emacs-lisp").map(String::as_str),
-            Some("lisp")
-        );
+        assert!(!loaded.syntax_aliases.contains_key("emacs-lisp"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1807,7 +1511,7 @@ mod tests {
         assert_eq!(cfg.org_dir, PathBuf::from("/tmp/my-org"));
         assert!(matches!(cfg.theme, ThemeChoice::Graphite));
         // Rendered template round-trips through the parser.
-        let rendered = render_init_org(&AppConfig::default());
+        let rendered = render_init_org();
         let reparsed =
             parse_init_org(&rendered, Path::new("init.org")).expect("rendered config parses");
         assert_eq!(reparsed.org_dir, AppConfig::default().org_dir);
@@ -1828,7 +1532,7 @@ mod tests {
 
     #[test]
     fn rendered_init_org_shape_and_roundtrip() {
-        let rendered = render_init_org(&AppConfig::default());
+        let rendered = render_init_org();
         // Header + save hint use C-x C-s (not C-c C-s).
         assert!(
             rendered.contains("#+title: Org Paper settings"),
@@ -1841,22 +1545,20 @@ mod tests {
         );
         assert!(rendered.contains("=C-x C-s="), "{rendered}");
         assert!(!rendered.contains("C-c C-s"), "{rendered}");
-        // Home-relative defaults render with ~, not a baked $HOME.
-        assert!(rendered.contains("org_dir = \"~/org\""), "{rendered}");
-        assert!(rendered.contains("find_file_dir = \"~/\""), "{rendered}");
-        // User keybindings are opt-in: the template documents them
-        // with commented examples in a :config keybindings block,
-        // and no active table is rendered for the default config.
-        assert!(rendered.contains("# [[keybinding]]"), "{rendered}");
         assert!(
-            rendered.contains(
-                "Save the file to apply changes. The save key follows the profile: =C-x C-s="
-            ),
+            rendered.contains("Edit the =toml= blocks and save the file to apply your changes"),
             "{rendered}"
         );
+        // Home-relative defaults use ~, not a baked $HOME.
+        assert!(rendered.contains("org_dir = \"~/org\""), "{rendered}");
+        assert!(rendered.contains("find_file_dir = \"~/\""), "{rendered}");
+        // The template ships two active keybindings (the Emacs
+        // defaults) plus commented examples to uncomment.
+        assert!(rendered.contains("# [[keybinding]]"), "{rendered}");
         // Every config table lives in a tagged channel block.
         for tag in [
             ":config keybindings",
+            ":config agenda_commands",
             ":config todo",
             ":config capture_templates",
             ":config syntax_aliases",
@@ -1866,8 +1568,15 @@ mod tests {
                 "{tag}"
             );
         }
+        // The rendered file parses back to exactly the shipped
+        // values: this template is the config, there are no
+        // code-side defaults for the channel tables.
         let reparsed = parse_init_org(&rendered, Path::new("init.org")).unwrap();
-        assert!(reparsed.keybindings.is_empty());
+        assert_eq!(reparsed.keybindings.len(), 2);
+        assert_eq!(reparsed.keybindings[0].command, "toggle-agenda");
+        assert_eq!(reparsed.keybindings[0].keys.as_slice(), ["C-c a"]);
+        assert_eq!(reparsed.keybindings[1].command, "org-capture");
+        assert_eq!(reparsed.keybindings[1].keys.as_slice(), ["C-c c"]);
         assert_eq!(reparsed.org_dir, AppConfig::default().org_dir);
         assert_eq!(reparsed.find_file_dir, AppConfig::default().find_file_dir);
         assert_eq!(reparsed.core.todo.len(), 1);
@@ -1875,33 +1584,23 @@ mod tests {
         assert_eq!(reparsed.core.priority_default, 'B');
         assert_eq!(reparsed.core.deadline_warning_days, 14);
         assert!(reparsed.spell_path.is_empty());
-        // User keybindings render as [[keybinding]] tables at the
-        // end of the file (string and list keys, override) and
-        // parse back unchanged.
-        let mut cfg = AppConfig::default();
-        cfg.keybindings = vec![
-            KeybindingCfg {
-                command: "org-todo".to_string(),
-                keys: KeySeqCfg::One("C-c C-t".to_string()),
-                r#override: false,
-            },
-            KeybindingCfg {
-                command: "save-buffer".to_string(),
-                keys: KeySeqCfg::Many(vec!["C-x C-s".to_string(), "M-s".to_string()]),
-                r#override: true,
-            },
-        ];
-        let rendered2 = render_init_org(&cfg);
-        assert!(rendered2.contains("[[keybinding]]"), "{rendered2}");
-        assert!(rendered2.contains("* User keybindings"), "{rendered2}");
-        let reparsed2 = parse_init_org(&rendered2, Path::new("init.org")).unwrap();
-        assert_eq!(reparsed2.keybindings.len(), 2);
-        assert_eq!(reparsed2.keybindings[0].command, "org-todo");
-        assert_eq!(reparsed2.keybindings[0].keys.as_slice(), ["C-c C-t"]);
-        assert!(!reparsed2.keybindings[0].r#override);
-        assert_eq!(reparsed2.keybindings[1].command, "save-buffer");
-        assert_eq!(reparsed2.keybindings[1].keys.as_slice(), ["C-x C-s", "M-s"]);
-        assert!(reparsed2.keybindings[1].r#override);
+        assert!(reparsed.agenda_commands.is_empty());
+        let capture_keys: Vec<&str> = reparsed
+            .capture_templates
+            .iter()
+            .map(|t| t.key.as_str())
+            .collect();
+        assert_eq!(capture_keys, vec!["t", "s"]);
+        assert_eq!(reparsed.capture_templates[0].name, "Task (Inbox)");
+        assert_eq!(reparsed.capture_templates[1].name, "Scheduled Task");
+        assert_eq!(reparsed.syntax_aliases.len(), 13);
+        assert_eq!(
+            reparsed
+                .syntax_aliases
+                .get("emacs-lisp")
+                .map(String::as_str),
+            Some("lisp")
+        );
     }
 
     #[test]
@@ -2072,14 +1771,24 @@ mod tests {
         assert_eq!(cfg.core.todo[0].active, vec!["WAIT".to_string()]);
         assert_eq!(cfg.capture_templates.len(), 1);
         assert_eq!(cfg.capture_templates[0].name, "Mine");
-        // An empty channel keeps the defaults.
+        // An empty todo channel keeps the core default sequences:
+        // the channel only overrides.
         let cfg = parse_init_org(
             "#+begin_src toml :config todo\n# nothing yet\n#+end_src\n",
             Path::new("init.org"),
         )
         .unwrap();
         assert_eq!(cfg.core.todo, CoreConfig::default().todo);
-        // The syntax_aliases channel replaces the default map.
+        // Empty capture/syntax channels are just empty: those
+        // tables have no code-side defaults, init.org is the config.
+        let cfg = parse_init_org(
+            "#+begin_src toml :config capture_templates\n# nothing yet\n#+end_src\n\n#+begin_src toml :config syntax_aliases\n# nothing yet\n#+end_src\n",
+            Path::new("init.org"),
+        )
+        .unwrap();
+        assert!(cfg.capture_templates.is_empty());
+        assert!(cfg.syntax_aliases.is_empty());
+        // The syntax_aliases channel is the whole map.
         let cfg = parse_init_org(
             "#+begin_src toml :config syntax_aliases\n[syntax_aliases]\nmylang = \"lisp\"\n#+end_src\n",
             Path::new("init.org"),
@@ -2115,7 +1824,7 @@ mod tests {
             "todo_hierarchical_statistics",
             "checkbox_hierarchical_statistics",
         ];
-        let rendered = render_init_org(&AppConfig::default());
+        let rendered = render_init_org();
         let mut last = 0usize;
         for key in keys {
             // The commented-out default form counts for this key.
@@ -2147,14 +1856,6 @@ mod tests {
         assert_eq!(list.spell_path.extra_paths().len(), 2);
         let empty: AppConfig = toml::from_str("spell_path = {}\n").unwrap();
         assert!(empty.spell_path.is_empty());
-        // Rendered single-path form stays a plain string.
-        let mut cfg = AppConfig::default();
-        cfg.spell_path = SpellPathConfig::Paths(vec![PathBuf::from("/path/to/dicts/")]);
-        let rendered = render_init_org(&cfg);
-        assert!(
-            rendered.contains("spell_path = \"/path/to/dicts/\""),
-            "{rendered}"
-        );
     }
 
     #[test]
@@ -2199,7 +1900,7 @@ mod tests {
             pinned_file: dir.join("pinned.txt"),
         };
         let cfg = AppConfig::default();
-        save_init_org(&loc, &cfg).unwrap();
+        save_init_org(&loc).unwrap();
         let welcome = ensure_first_run_files(&loc, &cfg).unwrap();
         assert!(welcome.exists());
         let text = std::fs::read_to_string(&welcome).unwrap();
@@ -2227,26 +1928,10 @@ mod tests {
         assert_eq!(cfg.agenda_commands[0].parts.len(), 3);
         assert_eq!(cfg.agenda_commands[0].display_name(), "My day");
         assert_eq!(cfg.agenda_commands[1].typ, "upcoming");
-        // The rendered init.org round-trips back to the same commands
-        // and to non-default bare keys (the tables live in their
-        // :config channel blocks, the plain keys in the untagged
-        // ones).
-        let mut cfg = cfg;
-        cfg.core.deadline_warning_days = 99;
-        cfg.capture_id = "id".to_string();
-        let rendered = render_init_org(&cfg);
-        assert!(rendered.contains("[[agenda_command]]"), "{rendered}");
-        let reparsed = parse_init_org(&rendered, Path::new("init.org")).unwrap();
-        let keys2: Vec<&str> = reparsed
-            .agenda_commands
-            .iter()
-            .map(|c| c.key.as_str())
-            .collect();
-        assert_eq!(keys2, vec!["d", "u"], "{:?}", reparsed.agenda_commands);
-        assert_eq!(reparsed.agenda_commands[0].parts.len(), 3);
-        assert_eq!(reparsed.agenda_commands[1].typ, "upcoming");
-        assert_eq!(reparsed.core.deadline_warning_days, 99);
-        assert_eq!(reparsed.capture_id, "id");
+        // The shipped template carries only a commented agenda
+        // example, so it parses to no custom commands.
+        let reparsed = parse_init_org(&render_init_org(), Path::new("init.org")).unwrap();
+        assert!(reparsed.agenda_commands.is_empty());
     }
 
     #[test]

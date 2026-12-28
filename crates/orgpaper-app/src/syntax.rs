@@ -327,6 +327,17 @@ mod tests {
         assert!(resolve_syntax(&eng.syntax_set, Some("  "), &a).is_none());
     }
 
+    /// The syntax_aliases table shipped in the generated init.org:
+    /// there is no code-side copy, the template is the source.
+    fn shipped_aliases() -> BTreeMap<String, String> {
+        orgpaper_service::config::parse_init_org(
+            &orgpaper_service::config::render_init_org(),
+            std::path::Path::new("init.org"),
+        )
+        .expect("rendered init.org parses")
+        .syntax_aliases
+    }
+
     #[test]
     fn default_alias_keys_need_the_alias() {
         // resolve_syntax consults the alias table only after a direct
@@ -334,7 +345,7 @@ mod tests {
         // resolves as a grammar token would never apply. Keep the
         // shipped table to spellings that genuinely need a redirect.
         let eng = engine();
-        for key in orgpaper_service::config::default_syntax_aliases().keys() {
+        for key in shipped_aliases().keys() {
             assert!(
                 eng.syntax_set.find_syntax_by_token(key).is_none(),
                 "default alias {key:?} already resolves as a grammar token; the entry never applies"
@@ -349,7 +360,7 @@ mod tests {
         // those languages to the naive highlighter.
         let eng = engine();
         let empty = BTreeMap::new();
-        for (key, target) in orgpaper_service::config::default_syntax_aliases() {
+        for (key, target) in shipped_aliases() {
             assert!(
                 resolve_syntax(&eng.syntax_set, Some(&target), &empty).is_some(),
                 "default alias {key:?} -> {target:?} does not resolve to a grammar"
