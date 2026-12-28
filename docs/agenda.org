@@ -7,7 +7,7 @@ Application-side notes for the agenda panel. Query semantics live in the core re
 
 * What the panel shows
 
-The panel is opened through the dispatcher (=M-x org-agenda=, the configured =agenda_key=, the modeline Agenda button (left-click shows/hides the panel, right-click opens the dispatcher), or =M-x org-agenda-list=). The dispatcher is a floating popup, not a minibuffer prompt: it lists the built-in views and any custom =[[agenda_command]]= entries, and one keypress runs the view (arrow keys + =RET= and mouse clicks work too). Views that need more input (=T=, =m=/=M=, =s=/=S=, =#=) continue in a prompt after their key: for =#= (stuck projects) pressing =RET= at the prefilled matcher (default =+LEVEL=1=, from =stuck_match=) lists projects without a next action. Prefilled prompts (the stuck matcher, the current filter on =/=, the entry's tags on =:=) put the caret at the end of the suggested text, so =RET= accepts it as-is and typing extends it.
+The panel is opened through the dispatcher (=M-x org-agenda=, a =[[keybinding]]= entry on =org-agenda=, the modeline Agenda button (left-click shows/hides the panel, right-click opens the dispatcher), or =M-x org-agenda-list=); =toggle-agenda= (bindable through =[[keybinding]]=) shows or hides the panel exactly as the button's left-click does. The dispatcher is a floating popup, not a minibuffer prompt: it lists the built-in views and any custom =[[agenda_command]]= entries, and one keypress runs the view (arrow keys + =RET= and mouse clicks work too). Views that need more input (=T=, =m=/=M=, =s=/=S=, =#=) continue in a prompt after their key: for =#= (stuck projects) pressing =RET= at the prefilled matcher (default =+LEVEL=1=, from =stuck_match=) lists projects without a next action. Prefilled prompts (the stuck matcher, the current filter on =/=, the entry's tags on =:=) put the caret at the end of the suggested text, so =RET= accepts it as-is and typing extends it.
 
 | Dispatcher key | Core view                | Content                            |
 |----------------+--------------------------+------------------------------------|
@@ -39,7 +39,7 @@ Row format (service =AgendaHit=): category (left, truncated), time (=HH:MM= or =
 
 * Config keys that shape the panel
 
-From =init.org= (TOML blocks): =agenda_files= (default =inbox.org=, =agenda.org=), =agenda_key=, =agenda_span= (=day|week|fortnight|month|year|N=), =[[agenda_command]]= tables with =key=, =name=, =type= (=agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming=, or =block= with =parts= sub-tables), =match=, =span=, =start-day=, =settings= (a table with =dedup=, =warning-days=, =future-repeats=, =show-done=; =show-done= has no global counterpart), plus core keys =deadline_warning_days=, =future_repeats=, =agenda_dedup=, =stuck_match=, =stuck_next= (core repository, =docs/agenda.org=).
+From =init.org= (TOML blocks): =agenda_files= (default =inbox.org=, =agenda.org=), =agenda_span= (=day|week|fortnight|month|year|N=), =[[agenda_command]]= tables with =key=, =name=, =type= (=agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming=, or =block= with =parts= sub-tables), =match=, =span=, =start-day=, =settings= (a table with =dedup=, =warning-days=, =future-repeats=, =show-done=; =show-done= has no global counterpart), plus core keys =deadline_warning_days=, =future_repeats=, =agenda_dedup=, =stuck_match=, =stuck_next= (core repository, =docs/agenda.org=).
 
 * Not shown yet
 

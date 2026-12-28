@@ -51,9 +51,11 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =org-refile=               | =C-c C-w=       | -                  | -                     |
 | =org-archive-subtree=      | -               | -                  | -                     |
 | =org-capture=              | - (button, palette) | - (button, palette) | - (button, palette) |
-| =org-agenda=               | =agenda_key= (opt-in), =M-x= dispatcher | =agenda_key= (opt-in), palette dispatcher | =agenda_key= (opt-in), palette dispatcher |
-| =toggle-sidebar=           | =sidebar_key= (opt-in) | =sidebar_key= (opt-in) | =sidebar_key= (opt-in) |
-| =toggle-inspector=         | =inspector_key= (opt-in) | =inspector_key= (opt-in) | =inspector_key= (opt-in) |
+| =org-agenda=               | - (=M-x= dispatcher, modeline button) | - (palette dispatcher) | - (palette dispatcher) |
+| =toggle-agenda=            | - ([[custom]], modeline button) | - ([[custom]], modeline button) | - ([[custom]], modeline button) |
+| =toggle-sidebar=           | - ([[custom]]) | - ([[custom]]) | - ([[custom]]) |
+| =toggle-inspector=         | - ([[custom]]) | - ([[custom]]) | - ([[custom]]) |
+| =toggle-spell=             | - ([[custom]], modeline button) | - ([[custom]], modeline button) | - ([[custom]], modeline button) |
 | =exchange-point-and-mark=  | =C-x C-x=       | -                  | -                     |
 | =delete-other-windows=     | =C-x 1=         | -                  | -                     |
 | =enlarge-window= / =shrink-window= | =C-x ^=, =C-x -=, =C-x v=, =C-x <up>/<down>= | - | -                     |
@@ -61,7 +63,7 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =balance-windows=          | =C-x +=         | -                  | -                     |
 | =line-number-mode=, =global-line-number-mode= | - (palette) | - (palette) | - (palette) |
 
-The opt-in toggles (=sidebar_key=, =inspector_key=, =agenda_key= in =init.org=) have no keybinding unless set explicitly, in every profile. Values accept Emacs notation (=C-c s=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere).
+None of the panel toggles (=toggle-sidebar=, =toggle-inspector=, =toggle-agenda=, =toggle-spell=) has a profile default key in any profile: they are reachable from the modeline buttons and the command palette, and they bind through =[[keybinding]]= entries in =init.org= like any other registry command ([[custom]] documents the mechanism).
 
 Note on =org-archive-subtree=: it has no keybinding in any profile. It runs from the command palette (type =archive=) and the editor context menu.
 
@@ -78,6 +80,77 @@ Commands without a key in either profile, run from the palette (or from the plac
 | =make-directory=               | Files sidebar context menu          | create a directory                                                |
 | =org-paper-show-init-example=  | -                                   | render the default configuration into a scratch buffer            |
 | =line-number-mode=, =global-line-number-mode= | modeline "Toggle line numbers" button          | toggle gutter line numbers for the window / globally              |
+
+* Custom keybindings
+:PROPERTIES:
+:CUSTOM_ID: custom
+:END:
+
+Any registry command binds to any key sequence through =[[keybinding]]= tables in =init.org= (the plural alias =[[keybindings]]= works too). The service stores the raw entries; the keymap parses, resolves and validates them:
+
+#+begin_src toml
+[[keybinding]]
+command = "org-todo"
+keys = "C-c C-t"
+
+# keys also takes a list — several sequences for one command:
+[[keybinding]]
+command = "save-buffer"
+keys = ["C-x C-s", "M-s"]
+
+# override = true — the authoritative definition of the command's keys:
+[[keybinding]]
+command = "save-buffer"
+keys = "M-s"
+override = true
+#+end_src
+
+- =command= :: a registry command name (the =M-x= name). Palette-only commands (=rename-file=, =org-insert-heading=, =files-*=, ...) have no =Cmd= variant and are refused as unknown commands; parameterized commands (=org-todo-set=, =org-set-priority=) carry an argument the trie cannot hold and are refused too.
+- =keys= :: one sequence or a list of them. Emacs notation (=C-c C-t=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere) are both accepted. A capital letter means the key with Shift (=Ctrl-A=), a lower-case letter without (=Ctrl-a=). Function keys (=f11=) bind without a modifier; other modifier-less sequences are refused — plain keys type into the editor and would never reach a command.
+- =override = true= :: makes the entry the authoritative definition of the command's bindings (below).
+
+Validation is all-or-nothing: every entry is checked in one pass, and a single error drops every user entry (the profile defaults stay). Errors echo in the error tone with the full text as the message tooltip; duplicate-key warnings do not block. The palette (=M-x=) lists user bindings with their keys, and which-key shows them under their prefixes, without further changes.
+
+** The =override= semantics
+
+Each binding remembers its origin: profile default or user config. The origin is what separates "somebody else's default key" (replaceable under override) from "somebody else's explicit choice" (never replaceable). Applying the entries: first the profile defaults, then the entries in file order. One entry (command C, sequences S, override O) applies in two phases:
+
+1. Only with O: remove *all* current bindings of C — defaults and user entries alike. The entry becomes the authoritative definition of C's keys. An entry whose command has no bindings is fine: the value is simply set (override does not require a default to exist).
+2. Per key s in S, whoever holds s now:
+   - free: bind C to s (with or without O);
+   - C itself (only possible without phase 1, or a duplicate inside one entry): warning without O, plain redefinition with O;
+   - another command, default origin: error without O; replacement with O — the other command loses only s, its other keys stay;
+   - another command, user origin: error even with O — override replaces profile defaults, not explicit user decisions.
+
+| Situation                             | No override          | override = true                           |
+|----------------------------------------+----------------------+--------------------------------------------|
+| Free key                               | Add                  | Add                                        |
+| Default key of another command         | Error                | Replace (the other command loses only s)   |
+| User key of another command            | Error                | Error                                      |
+| Key already bound to the same command  | Warning (duplicate)  | No warning (plain redefinition)            |
+
+Override affects *all* bindings of the command (phase 1), not only the listed keys: a later override entry for the same command replaces the user keys an earlier entry added. For the *victim* command, an override entry takes only the listed keys — its other bindings stay.
+
+Examples (the emacs defaults of =save-buffer= are =C-s= and =C-x C-s=):
+
+1. =save-buffer=, =M-s= (no override) → =C-x C-s=, =C-s= and =M-s= all save; every other binding is untouched.
+2. =save-buffer=, =M-s=, override → only =M-s= saves (the defaults are gone).
+3. =save-buffer= =M-s= (no override), then =save-buffer= =C-s= (override) → only =C-s= saves; =M-s= from the first entry is removed by phase 1.
+4. =save-buffer= =M-s= (no override), then =toggle-sidebar= =C-x C-s= (override) → =C-x C-s= toggles the sidebar; =save-buffer= keeps =C-s= and =M-s= (it lost =C-x C-s= only).
+5. =save-buffer= =M-s= (no override), then =toggle-sidebar= =M-s= (override) → error: =M-s= is a user binding, and override replaces profile defaults only.
+6. A command without bindings + override → the value is simply set, no error.
+7. =save-buffer=, =C-x C-s=, override → no warning: phase 1 freed the key, assigning it back is a plain redefinition.
+8. =save-buffer=, =C-x C-s= (no override) → warning (duplicate); the binding stays single.
+
+** Reserved keys
+
+Combinations no user configuration may bind, even with =override = true=:
+
+- emacs profile :: =C-x=, =C-c=, =C-h= (the prefix heads — sequences under them, =C-x f= and =C-c t=, are bindable: they are the "C-x ..." commands), plus the standalone =C-g= (abort) and =M-x= (palette).
+- system profiles :: none of the above (the profile follows another logic).
+- every profile :: =Esc=, =Enter=, =Backspace= (the editor's standalone actions).
+
+The profile defaults keep holding these keys; the reservation blocks user config only.
 
 * Editor
 
@@ -155,7 +228,7 @@ There is no kill-line, kill-region, yank, mark, transpose, or fill-paragraph key
 
 * Agenda panel
 
-The panel is a focused widget with the Emacs =org-agenda-mode= key map, identical in both profiles. View selection lives in the dispatcher (a floating popup where one keypress runs the view: =M-x org-agenda=, the configured =agenda_key=, or a right-click on the modeline Agenda button; a left-click there shows or hides the panel exactly as it was left): pick =a= (week agenda), =t= (all TODOs), =T= (TODOs by keyword), =n= (agenda + all TODOs), =m=/=M= (tags view / TODO tags view), =s=/=S= (search / TODO search), =#= (stuck projects), or a custom =[[agenda_command]]= key. Inside the panel the same letters are commands (=t= changes the TODO state, =n= moves to the next line, =a= archives).
+The panel is a focused widget with the Emacs =org-agenda-mode= key map, identical in both profiles. View selection lives in the dispatcher (a floating popup where one keypress runs the view: =M-x org-agenda=, a =[[keybinding]]= entry on =org-agenda=, or a right-click on the modeline Agenda button; a left-click there shows or hides the panel exactly as it was left, the same body as =toggle-agenda=): pick =a= (week agenda), =t= (all TODOs), =T= (TODOs by keyword), =n= (agenda + all TODOs), =m=/=M= (tags view / TODO tags view), =s=/=S= (search / TODO search), =#= (stuck projects), or a custom =[[agenda_command]]= key. Inside the panel the same letters are commands (=t= changes the TODO state, =n= moves to the next line, =a= archives).
 
 | Key(s)               | Action                                                       |
 |----------------------+--------------------------------------------------------------|
@@ -214,5 +287,5 @@ The panel remakes itself at midnight (the today/overdue counters and the open we
 
 * See also
 
-- =keymap_profile=, =sidebar_key=, =inspector_key= and =agenda_key= in =init.org= (the settings buffer documents the notation).
+- =keymap_profile= and =[[keybinding]]= in =init.org= (the [[custom]] section above; the settings buffer documents the notation).
 - [[file:roadmap.org][docs/roadmap.org]] for the remaining Org gaps.
