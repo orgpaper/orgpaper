@@ -86,9 +86,9 @@ Commands without a key in either profile, run from the palette (or from the plac
 :CUSTOM_ID: custom
 :END:
 
-Any registry command binds to any key sequence through =[[keybinding]]= tables in =init.org= (the plural alias =[[keybindings]]= works too). The service stores the raw entries; the keymap parses, resolves and validates them:
+Any registry command binds to any key sequence through =[[keybinding]]= tables in =init.org= (the plural alias =[[keybindings]]= works too). Config tables live in =:config <channel>= blocks: the keybinding tables go in a =#+begin_src toml :config keybindings= block, blocks of the same channel are read in file order, and untagged =toml= blocks hold plain keys only — a table header in an untagged block is a settings error naming the channel. The service stores the raw entries; the keymap parses, resolves and validates them:
 
-#+begin_src toml
+#+begin_src toml :config keybindings
 [[keybinding]]
 command = "org-todo"
 keys = "C-c C-t"

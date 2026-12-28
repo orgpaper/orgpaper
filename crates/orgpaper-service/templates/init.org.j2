@@ -5,6 +5,8 @@ This file is the settings file. It's an ordinary Org file with TOML blocks: edit
 
 Lines that start with =# = inside a =toml= block are commented out. Remove the leading =# = to activate such a key.
 
+Blocks tagged =:config <name>= hold the tables of one config (=[[keybinding]]=, =[[agenda_command]]=, =[[todo]]=, =[[capture_templates]]=, =[syntax_aliases]=); blocks without a tag hold plain keys only. A table header in an untagged block is a settings error that names the channel it belongs in.
+
 * Appearance
 
 Available themes:
@@ -50,10 +52,13 @@ recent_files = {{ recent_files }}
 
 The keymap profile determines the keyboard shortcuts. =emacs= (the default) uses Emacs-style keys. =system= uses the platform convention: Cmd on macOS, Ctrl elsewhere. See the repository's =docs/keybindings.org= for the full table of both profiles.
 
-Custom keys go in =[[keybinding]]= tables: each table binds one registry command to one or more key sequences. =keys= takes a single sequence (=C-c C-t=) or a list of them (=["C-x C-s", "M-s"]=). Notation is Emacs (=C-c C-t=, =M-x=) or system (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere). =override = true= makes an entry authoritative for its command: every key the command has is replaced by the ones listed here. A TOML table must follow every bare key, so the active tables are written at the end of this file; do not uncomment the examples below here, or they would swallow the bare keys of the sections after them:
-
 #+begin_src toml
 keymap_profile = "{{ keymap_profile }}"
+#+end_src
+
+Custom keys go in =[[keybinding]]= tables, in the =:config keybindings= block below: each table binds one registry command to one or more key sequences. =keys= takes a single sequence (=C-c C-t=) or a list of them (=["C-x C-s", "M-s"]=). Notation is Emacs (=C-c C-t=, =M-x=) or system (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere). =override = true= makes an entry authoritative for its command: every key the command has is replaced by the ones listed here. Remove the leading =# = to activate an example; you may add more =:config keybindings= blocks anywhere — blocks of one channel are read in file order.
+
+#+begin_src toml :config keybindings
 # [[keybinding]]
 # command = "org-todo"
 # keys = "C-c C-t"
@@ -197,22 +202,22 @@ Template placeholders are expanded when the entry is captured. The =[[capture_te
 #+begin_src toml
 {{ capture_id }}#+end_src
 
-TOML root keys must come before any table, so every bare key is above and the tables are collected at the end of this file.
+The plain keys live in the untagged blocks above; every config table lives in its own =:config <channel>= block, collected at the end of this file.
 
 * "TODO" sequences
 
-#+begin_src toml
+#+begin_src toml :config todo
 {{ todo }}#+end_src
 
 * Capture templates
 
-#+begin_src toml
+#+begin_src toml :config capture_templates
 {{ capture }}#+end_src
 {% if agenda_commands %}
 
 * Agenda commands
 
-#+begin_src toml
+#+begin_src toml :config agenda_commands
 {{ agenda_commands }}#+end_src
 {% endif %}
 {% if keybindings %}
@@ -221,7 +226,7 @@ TOML root keys must come before any table, so every bare key is above and the ta
 
 Your =[[keybinding]]= tables, as written. Editing here edits the config.
 
-#+begin_src toml
+#+begin_src toml :config keybindings
 {{ keybindings }}#+end_src
 {% endif %}
 
@@ -229,6 +234,6 @@ Your =[[keybinding]]= tables, as written. Editing here edits the config.
 
 Source blocks (=#+begin_src ...=) and inline src bodies (=src_<lang_name>{...}=) are highlighted with per-language grammars. =syntax_aliases= maps an Org language name to a grammar name. It is consulted only after a direct grammar match on the language fails. Keys are Org language names (lowercased), values are grammar names. Add, edit or remove entries here and save to apply. A language that resolves to no grammar (and has no working alias) falls back to the language-agnostic naive highlighter.
 
-#+begin_src toml
+#+begin_src toml :config syntax_aliases
 [syntax_aliases]
 {{ syntax_aliases }}#+end_src
