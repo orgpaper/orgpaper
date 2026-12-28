@@ -984,9 +984,8 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.org_dir = dir.clone();
         cfg.agenda_files = Vec::new();
-        let text = "#+begin_src toml\norg_dir = \"x\"\n\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
-        let parsed: AppConfig =
-            toml::from_str(&crate::config::merge_org_toml_blocks(text)).unwrap();
+        let text = "#+begin_src toml\norg_dir = \"x\"\n#+end_src\n\n#+begin_src toml :config agenda_commands\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
+        let parsed = crate::config::parse_init_org(text, std::path::Path::new("init.org")).unwrap();
         cfg.agenda_commands = parsed.agenda_commands;
         assert_eq!(cfg.agenda_commands.len(), 2);
         crate::config::save_init_org(&loc, &cfg).unwrap();

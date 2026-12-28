@@ -720,39 +720,313 @@ pub fn save_window_state(path: &Path, state: &WindowState) -> Result<(), String>
     std::fs::write(path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// Merge every `#+begin_src toml` block in an Org file into a single
-/// TOML document (blocks in file order). Non-toml src blocks and all
-/// other text are ignored.
-pub fn merge_org_toml_blocks(text: &str) -> String {
-    let mut out = String::new();
-    let mut in_block = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_lowercase();
-        if !in_block {
-            if lower.starts_with("#+begin_src") {
-                let lang = lower
-                    .strip_prefix("#+begin_src")
-                    .unwrap_or("")
-                    .trim()
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("");
-                if lang == "toml" {
-                    in_block = true;
+/// A `:config <name>` channel of an `init.org` settings file.
+///
+/// Every `#+begin_src toml` block belongs to exactly one channel:
+/// blocks without `:config` are the *root* channel and hold plain
+/// keys only; a named channel holds that config's tables. Blocks of
+/// the same channel merge in file order, so one table type may span
+/// several blocks — and keys of one channel can never leak into
+/// another channel's tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigChannel {
+    Root,
+    Keybindings,
+    AgendaCommands,
+    CaptureTemplates,
+    Todo,
+    SyntaxAliases,
+}
+
+/// The channel names accepted after `:config`, for error messages.
+const CHANNEL_NAMES: &str = "keybindings, agenda_commands, capture_templates, todo, syntax_aliases";
+
+impl ConfigChannel {
+    fn from_name(name: &str) -> Option<ConfigChannel> {
+        match name {
+            "keybindings" => Some(ConfigChannel::Keybindings),
+            "agenda_commands" => Some(ConfigChannel::AgendaCommands),
+            "capture_templates" => Some(ConfigChannel::CaptureTemplates),
+            "todo" => Some(ConfigChannel::Todo),
+            "syntax_aliases" => Some(ConfigChannel::SyntaxAliases),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ConfigChannel::Root => "root",
+            ConfigChannel::Keybindings => "keybindings",
+            ConfigChannel::AgendaCommands => "agenda_commands",
+            ConfigChannel::CaptureTemplates => "capture_templates",
+            ConfigChannel::Todo => "todo",
+            ConfigChannel::SyntaxAliases => "syntax_aliases",
+        }
+    }
+
+    /// The top-level TOML table this channel holds (the root of a
+    /// dotted header such as `agenda_command.parts`), for the
+    /// root-block strictness check.
+    fn table(self) -> Option<&'static str> {
+        match self {
+            ConfigChannel::Root => None,
+            ConfigChannel::Keybindings => Some("keybinding"),
+            ConfigChannel::AgendaCommands => Some("agenda_command"),
+            ConfigChannel::CaptureTemplates => Some("capture_templates"),
+            ConfigChannel::Todo => Some("todo"),
+            ConfigChannel::SyntaxAliases => Some("syntax_aliases"),
+        }
+    }
+
+    fn channel_for_table(table: &str) -> Option<ConfigChannel> {
+        [
+            ConfigChannel::Keybindings,
+            ConfigChannel::AgendaCommands,
+            ConfigChannel::CaptureTemplates,
+            ConfigChannel::Todo,
+            ConfigChannel::SyntaxAliases,
+        ]
+        .into_iter()
+        .find(|c| c.table() == Some(table))
+    }
+}
+
+/// If `line` is a TOML table header — `[name]` or `[[name]]` with a
+/// bare-key path (dots for sub-tables) and nothing after the closing
+/// bracket but optional whitespace/comment — its `(is_array, name)`.
+/// Array-continuation lines such as `[1, 2]` do not qualify: their
+/// content is not a key path.
+fn table_header(line: &str) -> Option<(bool, String)> {
+    let t = line.trim().strip_prefix('[')?;
+    let double = t.starts_with('[');
+    let rest = if double { &t[1..] } else { t };
+    let close = rest.find(if double { "]]" } else { "]" })?;
+    let name = rest[..close].trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return None;
+    }
+    let after = rest[close + if double { 2 } else { 1 }..].trim();
+    if !after.is_empty() && !after.starts_with('#') {
+        return None;
+    }
+    Some((double, name.to_string()))
+}
+
+/// One scanned channel: the merged lines of all its blocks (file
+/// order) and the file line of its first `#+begin_src`.
+struct ChannelBuf {
+    channel: ConfigChannel,
+    first_line: usize,
+    text: String,
+}
+
+/// Split an `init.org` document into the root channel (all untagged
+/// `#+begin_src toml` blocks, merged) and one buffer per used `:config`
+/// channel (its blocks merged in file order). Non-toml src blocks
+/// (`#+begin_example` included) and all other text are ignored. A
+/// table header in a root block is refused right away: it would
+/// swallow every following plain key into its table.
+fn scan_config_blocks(text: &str, path: &Path) -> Result<(String, Vec<ChannelBuf>), ConfigError> {
+    let mut root = String::new();
+    let mut channels: Vec<ChannelBuf> = Vec::new();
+    let mut in_toml = false;
+    let mut active: Option<(ConfigChannel, usize)> = None;
+    for (i, line) in text.lines().enumerate() {
+        let file_line = i + 1;
+        let lower = line.trim().to_lowercase();
+        if !in_toml {
+            if let Some(begin_rest) = lower.strip_prefix("#+begin_src") {
+                let mut tokens = begin_rest.split_whitespace();
+                if tokens.next() == Some("toml") {
+                    // `:config <name>` (or `:config=<name>`); the first
+                    // occurrence wins, other Org header arguments are
+                    // ignored.
+                    let mut channel = ConfigChannel::Root;
+                    while let Some(tok) = tokens.next() {
+                        let value: String = if let Some(v) = tok.strip_prefix(":config=") {
+                            v.to_string()
+                        } else if tok == ":config" {
+                            match tokens.next() {
+                                Some(v) => v.to_string(),
+                                None => {
+                                    return Err(ConfigError::plain(format!(
+                                        "cannot parse {}: :config on line {file_line} has no channel name; valid channels: {CHANNEL_NAMES}",
+                                        path.display()
+                                    )));
+                                }
+                            }
+                        } else {
+                            continue;
+                        };
+                        channel = ConfigChannel::from_name(&value).ok_or_else(|| {
+                            ConfigError::plain(format!(
+                                "cannot parse {}: unknown config channel \"{}\" on line {file_line}; valid channels: {CHANNEL_NAMES}",
+                                path.display(),
+                                value
+                            ))
+                        })?;
+                        break;
+                    }
+                    in_toml = true;
+                    active = Some((channel, file_line));
                 }
             }
             continue;
         }
         if lower.starts_with("#+end_src") {
-            in_block = false;
-            out.push('\n');
+            in_toml = false;
+            active = None;
             continue;
         }
-        out.push_str(line);
-        out.push('\n');
+        let (channel, first_line) = active.expect("in_toml is only set together with a channel");
+        if channel == ConfigChannel::Root {
+            if let Some((array, name)) = table_header(line) {
+                let open = if array { "[[" } else { "[" };
+                let close = if array { "]]" } else { "]" };
+                let root_name = name.split('.').next().unwrap_or(&name);
+                return Err(match ConfigChannel::channel_for_table(root_name) {
+                    Some(ch) => ConfigError::plain(format!(
+                        "cannot parse {}: table {open}{name}{close} on line {file_line} must live in a '#+begin_src toml :config {}' block; root blocks hold plain keys only",
+                        path.display(),
+                        ch.name()
+                    )),
+                    None => ConfigError::plain(format!(
+                        "cannot parse {}: unknown table {open}{name}{close} on line {file_line}; valid tables: [[keybinding]] (:config keybindings), [[agenda_command]] (:config agenda_commands), [[capture_templates]] (:config capture_templates), [[todo]] (:config todo), [syntax_aliases] (:config syntax_aliases)",
+                        path.display()
+                    )),
+                });
+            }
+            root.push_str(line);
+            root.push('\n');
+        } else if let Some(buf) = channels.iter_mut().find(|b| b.channel == channel) {
+            buf.text.push_str(line);
+            buf.text.push('\n');
+        } else {
+            channels.push(ChannelBuf {
+                channel,
+                first_line,
+                text: format!("{line}\n"),
+            });
+        }
     }
-    out
+    Ok((root, channels))
+}
+
+/// One `:config` channel document: its single table field. Strict,
+/// so a wrong table or a stray plain key inside the channel is an
+/// error naming the field, not a confusing type mismatch.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeybindingsChannel {
+    #[serde(rename = "keybinding", alias = "keybindings", default)]
+    keybindings: Vec<KeybindingCfg>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgendaCommandsChannel {
+    #[serde(rename = "agenda_command", default)]
+    agenda_commands: Vec<AgendaCommandCfg>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureTemplatesChannel {
+    #[serde(default)]
+    capture_templates: Vec<CaptureTemplateCfg>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TodoChannel {
+    #[serde(default)]
+    todo: Vec<orgpaper_core::config::TodoSequenceCfg>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyntaxAliasesChannel {
+    #[serde(default)]
+    syntax_aliases: std::collections::BTreeMap<String, String>,
+}
+
+/// The display pair for a channel-document parse failure: the summary
+/// names the channel and its block's first file line (a toml
+/// line/column would point into the channel document, not the file).
+fn channel_error(path: &Path, buf: &ChannelBuf, e: &toml::de::Error) -> ConfigError {
+    let message: String = e.message().split_whitespace().collect::<Vec<_>>().join(" ");
+    ConfigError {
+        summary: format!(
+            "cannot parse {}: :config {} block (line {}): {message}",
+            path.display(),
+            buf.channel.name(),
+            buf.first_line
+        ),
+        detail: format!(
+            "cannot parse {}: :config {} block (starting at line {}): {e}",
+            path.display(),
+            buf.channel.name(),
+            buf.first_line
+        ),
+    }
+}
+
+/// Parse an `init.org` settings document: the untagged blocks into
+/// the plain [`AppConfig`] keys, each `:config` channel into its
+/// tables. `path` names the document in diagnostics.
+pub fn parse_init_org(text: &str, path: &Path) -> Result<AppConfig, ConfigError> {
+    let (root, channels) = scan_config_blocks(text, path)?;
+    let mut cfg: AppConfig = if root.trim().is_empty() {
+        AppConfig::default()
+    } else {
+        toml::from_str(&root).map_err(|e| toml_config_error(path, &root, &e))?
+    };
+    for buf in &channels {
+        match buf.channel {
+            ConfigChannel::Keybindings => {
+                let doc: KeybindingsChannel =
+                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
+                cfg.keybindings = doc.keybindings;
+            }
+            ConfigChannel::AgendaCommands => {
+                let doc: AgendaCommandsChannel =
+                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
+                cfg.agenda_commands = doc.agenda_commands;
+            }
+            ConfigChannel::CaptureTemplates => {
+                let doc: CaptureTemplatesChannel =
+                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
+                if !doc.capture_templates.is_empty() {
+                    cfg.capture_templates = doc.capture_templates;
+                }
+            }
+            ConfigChannel::Todo => {
+                let doc: TodoChannel =
+                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
+                if !doc.todo.is_empty() {
+                    cfg.core.todo = doc.todo;
+                }
+            }
+            ConfigChannel::SyntaxAliases => {
+                let doc: SyntaxAliasesChannel =
+                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
+                if !doc.syntax_aliases.is_empty() {
+                    cfg.syntax_aliases = doc.syntax_aliases;
+                }
+            }
+            ConfigChannel::Root => {}
+        }
+    }
+    // Older generated init.org files carry `capture_templates = []`;
+    // treat an empty list as "use the defaults".
+    if cfg.capture_templates.is_empty() {
+        cfg.capture_templates = default_capture_templates();
+    }
+    Ok(cfg)
 }
 
 /// Header written at the top of a freshly created `pinned.txt`.
@@ -1306,18 +1580,7 @@ pub fn load_config_detailed(loc: &Locations) -> Result<AppConfig, ConfigError> {
         let text = std::fs::read_to_string(&loc.init_file).map_err(|e| {
             ConfigError::plain(format!("cannot read {}: {e}", loc.init_file.display()))
         })?;
-        let merged = merge_org_toml_blocks(&text);
-        if merged.trim().is_empty() {
-            return Ok(AppConfig::default());
-        }
-        let mut cfg: AppConfig =
-            toml::from_str(&merged).map_err(|e| toml_config_error(&loc.init_file, &merged, &e))?;
-        // Older generated init.org files carry `capture_templates = []`;
-        // treat an empty list as "use the defaults".
-        if cfg.capture_templates.is_empty() {
-            cfg.capture_templates = default_capture_templates();
-        }
-        return Ok(cfg);
+        return parse_init_org(&text, &loc.init_file);
     }
     // First run: materialize init.org with current defaults so users
     // have an editable, documented example in the config directory.
@@ -1543,10 +1806,10 @@ mod tests {
         let cfg = load_config(&loc).unwrap();
         assert_eq!(cfg.org_dir, PathBuf::from("/tmp/my-org"));
         assert!(matches!(cfg.theme, ThemeChoice::Graphite));
-        // Rendered template round-trips through the merger.
+        // Rendered template round-trips through the parser.
         let rendered = render_init_org(&AppConfig::default());
-        let merged = merge_org_toml_blocks(&rendered);
-        let reparsed: AppConfig = toml::from_str(&merged).unwrap();
+        let reparsed =
+            parse_init_org(&rendered, Path::new("init.org")).expect("rendered config parses");
         assert_eq!(reparsed.org_dir, AppConfig::default().org_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1582,8 +1845,8 @@ mod tests {
         assert!(rendered.contains("org_dir = \"~/org\""), "{rendered}");
         assert!(rendered.contains("find_file_dir = \"~/\""), "{rendered}");
         // User keybindings are opt-in: the template documents them
-        // with commented examples, and no active table is rendered
-        // for the default config.
+        // with commented examples in a :config keybindings block,
+        // and no active table is rendered for the default config.
         assert!(rendered.contains("# [[keybinding]]"), "{rendered}");
         assert!(
             rendered.contains(
@@ -1591,8 +1854,19 @@ mod tests {
             ),
             "{rendered}"
         );
-        let merged = merge_org_toml_blocks(&rendered);
-        let reparsed: AppConfig = toml::from_str(&merged).unwrap();
+        // Every config table lives in a tagged channel block.
+        for tag in [
+            ":config keybindings",
+            ":config todo",
+            ":config capture_templates",
+            ":config syntax_aliases",
+        ] {
+            assert!(
+                rendered.contains(&format!("#+begin_src toml {tag}")),
+                "{tag}"
+            );
+        }
+        let reparsed = parse_init_org(&rendered, Path::new("init.org")).unwrap();
         assert!(reparsed.keybindings.is_empty());
         assert_eq!(reparsed.org_dir, AppConfig::default().org_dir);
         assert_eq!(reparsed.find_file_dir, AppConfig::default().find_file_dir);
@@ -1620,7 +1894,7 @@ mod tests {
         let rendered2 = render_init_org(&cfg);
         assert!(rendered2.contains("[[keybinding]]"), "{rendered2}");
         assert!(rendered2.contains("* User keybindings"), "{rendered2}");
-        let reparsed2: AppConfig = toml::from_str(&merge_org_toml_blocks(&rendered2)).unwrap();
+        let reparsed2 = parse_init_org(&rendered2, Path::new("init.org")).unwrap();
         assert_eq!(reparsed2.keybindings.len(), 2);
         assert_eq!(reparsed2.keybindings[0].command, "org-todo");
         assert_eq!(reparsed2.keybindings[0].keys.as_slice(), ["C-c C-t"]);
@@ -1652,6 +1926,170 @@ mod tests {
             "[[keybinding]]\ncommand = \"undo\"\nkeys = \"C-x u\"\nnope = true\n",
         );
         assert!(bad.is_err());
+    }
+
+    // The reported failure: a [[keybinding]] table before the other
+    // keys made them land inside the table ("unknown field
+    // agenda_dedup ..."). With channels the tables are isolated:
+    // plain keys of later blocks stay root keys.
+    #[test]
+    fn root_keys_after_a_channel_table_stay_root() {
+        let text = "#+begin_src toml\nkeymap_profile = \"emacs\"\n#+end_src\n\n#+begin_src toml :config keybindings\n[[keybinding]]\ncommand = \"org-todo\"\nkeys = \"C-c C-t\"\n#+end_src\n\n#+begin_src toml\nagenda_dedup = false\nspell_languages = [\"en\"]\n#+end_src\n";
+        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
+        assert_eq!(cfg.keybindings.len(), 1);
+        assert!(!cfg.core.agenda_dedup);
+        assert_eq!(cfg.spell_languages.len(), 1);
+    }
+
+    #[test]
+    fn root_table_headers_are_errors_naming_the_channel() {
+        let path = Path::new("init.org");
+        // [[keybinding]] in an untagged block: error with the channel
+        // hint and the file line of the header.
+        let err = parse_init_org(
+            "#+begin_src toml\norg_dir = \"/tmp/x\"\n\n[[keybinding]]\ncommand = \"org-todo\"\nkeys = \"C-c C-t\"\n#+end_src\n",
+            path,
+        )
+        .unwrap_err();
+        assert!(
+            err.summary.contains(":config keybindings"),
+            "{}",
+            err.summary
+        );
+        assert!(err.summary.contains("line 4"), "{}", err.summary);
+        // A single-bracket table behaves the same.
+        let err =
+            parse_init_org("#+begin_src toml\n[syntax_aliases]\n#+end_src\n", path).unwrap_err();
+        assert!(
+            err.summary.contains(":config syntax_aliases"),
+            "{}",
+            err.summary
+        );
+        // A dotted header points at its parent's channel.
+        let err =
+            parse_init_org("#+begin_src toml\n[[todo.keywords]]\n#+end_src\n", path).unwrap_err();
+        assert!(err.summary.contains(":config todo"), "{}", err.summary);
+        // An unknown table lists the valid ones.
+        let err =
+            parse_init_org("#+begin_src toml\n[[keybindingg]]\n#+end_src\n", path).unwrap_err();
+        assert!(err.summary.contains("unknown table"), "{}", err.summary);
+        assert!(err.summary.contains("keybinding"), "{}", err.summary);
+    }
+
+    #[test]
+    fn keybinding_channel_blocks_merge_in_file_order() {
+        // Several blocks of one channel concatenate in file order;
+        // prose outside blocks is never config.
+        let text = "#+begin_src toml\norg_dir = \"/tmp/x\"\n#+end_src\n\n#+begin_src toml :config keybindings\n[[keybinding]]\ncommand = \"org-todo\"\nkeys = \"C-c C-t\"\n#+end_src\n\nSome prose [[keybinding]] outside any block.\n\n#+begin_src toml :config keybindings\n[[keybinding]]\ncommand = \"save-buffer\"\nkeys = [\"C-x C-s\", \"M-s\"]\noverride = true\n#+end_src\n";
+        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
+        assert_eq!(cfg.org_dir, PathBuf::from("/tmp/x"));
+        assert_eq!(cfg.keybindings.len(), 2);
+        assert_eq!(cfg.keybindings[0].command, "org-todo");
+        assert_eq!(cfg.keybindings[1].command, "save-buffer");
+        assert!(cfg.keybindings[1].r#override);
+        // The plural alias works inside a channel too.
+        let cfg = parse_init_org(
+            "#+begin_src toml :config keybindings\n[[keybindings]]\ncommand = \"undo\"\nkeys = \"C-x u\"\n#+end_src\n",
+            Path::new("init.org"),
+        )
+        .unwrap();
+        assert_eq!(cfg.keybindings.len(), 1);
+        // #+begin_example blocks are not config, even when tagged.
+        let cfg = parse_init_org(
+            "#+begin_example toml :config keybindings\n[[keybinding]]\ncommand = \"org-todo\"\nkeys = \"C-c C-t\"\n#+end_example\n",
+            Path::new("init.org"),
+        )
+        .unwrap();
+        assert!(cfg.keybindings.is_empty());
+    }
+
+    #[test]
+    fn unknown_config_channel_is_an_error() {
+        let path = Path::new("init.org");
+        let err = parse_init_org(
+            "#+begin_src toml :config widgets\n[[keybinding]]\n#+end_src\n",
+            path,
+        )
+        .unwrap_err();
+        assert!(
+            err.summary.contains("unknown config channel"),
+            "{}",
+            err.summary
+        );
+        assert!(err.summary.contains("widgets"), "{}", err.summary);
+        // :config without a channel name.
+        let err = parse_init_org("#+begin_src toml :config\n#+end_src\n", path).unwrap_err();
+        assert!(err.summary.contains("no channel name"), "{}", err.summary);
+        // The `:config=name` form works.
+        let cfg = parse_init_org(
+            "#+begin_src toml :config=keybindings\n[[keybinding]]\ncommand = \"undo\"\nkeys = \"C-x u\"\n#+end_src\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(cfg.keybindings.len(), 1);
+    }
+
+    #[test]
+    fn wrong_content_inside_a_channel_is_an_error() {
+        let path = Path::new("init.org");
+        // A table of another channel: the strict single-field document
+        // names the channel and its block line.
+        let err = parse_init_org(
+            "#+begin_src toml :config keybindings\n[[agenda_command]]\nkey = \"d\"\ntype = \"todo\"\n#+end_src\n",
+            path,
+        )
+        .unwrap_err();
+        assert!(
+            err.summary.contains(":config keybindings"),
+            "{}",
+            err.summary
+        );
+        assert!(err.summary.contains("line 1"), "{}", err.summary);
+        // A stray plain key inside a channel block.
+        let err = parse_init_org(
+            "#+begin_src toml :config keybindings\norg_dir = \"/tmp/x\"\n[[keybinding]]\ncommand = \"undo\"\nkeys = \"C-x u\"\n#+end_src\n",
+            path,
+        )
+        .unwrap_err();
+        assert!(err.summary.contains("org_dir"), "{}", err.summary);
+    }
+
+    #[test]
+    fn channel_parts_span_blocks_of_the_same_channel() {
+        // [[agenda_command.parts]] in a separate block attaches to
+        // its parent: the channel's blocks merge in file order.
+        let text = "#+begin_src toml :config agenda_commands\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n#+end_src\n\n#+begin_src toml :config agenda_commands\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n#+end_src\n";
+        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
+        assert_eq!(cfg.agenda_commands.len(), 1);
+        assert_eq!(cfg.agenda_commands[0].parts.len(), 1);
+    }
+
+    #[test]
+    fn todo_and_capture_channels_replace_the_defaults() {
+        let text = "#+begin_src toml :config todo\n[[todo]]\nactive = [\"WAIT\"]\ndone = [\"DONE\"]\n#+end_src\n\n#+begin_src toml :config capture_templates\n[[capture_templates]]\nkey = \"t\"\nname = \"Mine\"\nfile = \"inbox.org\"\ntemplate = \"* TODO %?\"\n#+end_src\n";
+        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
+        assert_eq!(cfg.core.todo.len(), 1);
+        assert_eq!(cfg.core.todo[0].active, vec!["WAIT".to_string()]);
+        assert_eq!(cfg.capture_templates.len(), 1);
+        assert_eq!(cfg.capture_templates[0].name, "Mine");
+        // An empty channel keeps the defaults.
+        let cfg = parse_init_org(
+            "#+begin_src toml :config todo\n# nothing yet\n#+end_src\n",
+            Path::new("init.org"),
+        )
+        .unwrap();
+        assert_eq!(cfg.core.todo, CoreConfig::default().todo);
+        // The syntax_aliases channel replaces the default map.
+        let cfg = parse_init_org(
+            "#+begin_src toml :config syntax_aliases\n[syntax_aliases]\nmylang = \"lisp\"\n#+end_src\n",
+            Path::new("init.org"),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.syntax_aliases.get("mylang").map(String::as_str),
+            Some("lisp")
+        );
+        assert!(!cfg.syntax_aliases.contains_key("emacs-lisp"));
     }
 
     #[test]
@@ -1782,24 +2220,23 @@ mod tests {
 
     #[test]
     fn agenda_commands_parse_block_and_upcoming() {
-        let text = "#+begin_src toml\norg_dir = \"/tmp/opencode/agenda-manual-test/org\"\nagenda_files = [\"inbox.org\", \"projects.org\"]\nagenda_span = \"week\"\n\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
-        let merged = merge_org_toml_blocks(text);
-        let cfg: AppConfig = toml::from_str(&merged).unwrap();
+        let text = "#+begin_src toml\norg_dir = \"/tmp/opencode/agenda-manual-test/org\"\nagenda_files = [\"inbox.org\", \"projects.org\"]\nagenda_span = \"week\"\n#+end_src\n\n#+begin_src toml :config agenda_commands\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
+        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
         let keys: Vec<&str> = cfg.agenda_commands.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(keys, vec!["d", "u"], "{:?}", cfg.agenda_commands);
         assert_eq!(cfg.agenda_commands[0].parts.len(), 3);
         assert_eq!(cfg.agenda_commands[0].display_name(), "My day");
         assert_eq!(cfg.agenda_commands[1].typ, "upcoming");
         // The rendered init.org round-trips back to the same commands
-        // and to non-default bare keys (all root keys precede the
-        // [[table]] headers, or TOML would swallow them into the
-        // preceding table).
+        // and to non-default bare keys (the tables live in their
+        // :config channel blocks, the plain keys in the untagged
+        // ones).
         let mut cfg = cfg;
         cfg.core.deadline_warning_days = 99;
         cfg.capture_id = "id".to_string();
         let rendered = render_init_org(&cfg);
         assert!(rendered.contains("[[agenda_command]]"), "{rendered}");
-        let reparsed: AppConfig = toml::from_str(&merge_org_toml_blocks(&rendered)).unwrap();
+        let reparsed = parse_init_org(&rendered, Path::new("init.org")).unwrap();
         let keys2: Vec<&str> = reparsed
             .agenda_commands
             .iter()
