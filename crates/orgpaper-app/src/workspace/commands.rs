@@ -6,6 +6,13 @@ use super::*;
 pub(crate) fn make_keymap(service: &OrgService) -> (Keymap, KeybindingReport) {
     let cfg = service.config();
     let profile = KeymapProfile::from_config(&cfg.keymap_profile);
+    if cfg.keybindings.is_empty() {
+        // No user entries: the profile defaults as they are.
+        return (
+            Keymap::new_for_profile(profile),
+            KeybindingReport::default(),
+        );
+    }
     let (bindings, report) = crate::keymap::apply_user_keybindings(profile, &cfg.keybindings);
     (Keymap::build(bindings, profile), report)
 }
