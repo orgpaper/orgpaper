@@ -4,7 +4,9 @@ impl OrgService {
     // -- capture --------------------------------------------------------------
 
     /// Expand and insert a capture template (by key from config, or an
-    /// ad-hoc template). Returns the target path and cursor byte offset.
+    /// ad-hoc template). Returns the target path, cursor byte
+    /// offset, and the target's text before insertion (empty when
+    /// the file did not exist) for caller-side undo snapshots.
     pub fn capture_add(
         &self,
         template_key: Option<&str>,
@@ -12,7 +14,7 @@ impl OrgService {
         target_file: Option<&Path>,
         target_headline: Option<&str>,
         ctx: CaptureCtx,
-    ) -> Result<(PathBuf, usize), String> {
+    ) -> Result<(PathBuf, usize, String), String> {
         let (tmpl, file, headline) = match template_key {
             Some(key) => {
                 let t = self
@@ -79,7 +81,7 @@ impl OrgService {
                 }
             }
         }
-        Ok((file, inserted.cursor))
+        Ok((file, inserted.cursor, existing))
     }
 
     /// The file's `#+TITLE:` keyword (before the first heading),

@@ -678,7 +678,7 @@ mod tests {
             base_dir: Some(dir.clone()),
             ..Default::default()
         };
-        let (path, _cursor) = svc
+        let (path, _cursor, _before) = svc
             .capture_add(
                 None,
                 Some("* TODO %[frag.org] done"),
@@ -745,7 +745,7 @@ mod tests {
             now: Some(DateTime::new(today, Some((9, 0)))),
             ..Default::default()
         };
-        let (cfile, _cursor) = svc
+        let (cfile, _cursor, _before) = svc
             .capture_add(
                 None,
                 Some("* TODO Captured %?"),
