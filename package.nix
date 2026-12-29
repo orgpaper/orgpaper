@@ -23,17 +23,15 @@ rustPlatform.buildRustPackage (finalAttrs: {
   pname = "orgpaper";
   version = "0.12.0";
 
-  # TODO: fill in the real hashes after tagging v0.12.0 (the tagged
-  # tree contains this file, so the hashes cannot match themselves).
   src = fetchFromGitHub {
     owner = "orgpaper";
     repo = "orgpaper";
     tag = "v${finalAttrs.version}";
-    hash = lib.fakeHash;
+    hash = "sha256-EMUEoiG58dAQvAcwbM7AVuu0tXFLp8UeSFE2BZcE5lU=";
   };
 
   useFetchCargoVendor = true;
-  cargoHash = lib.fakeHash;
+  cargoHash = "sha256-Na8MCq5uCJxU5f9avL1Y8i/McyPyzup8g+QyvOAkbI8=";
 
   nativeBuildInputs = [
     makeWrapper
