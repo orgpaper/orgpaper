@@ -114,7 +114,7 @@ pub fn bind_editor_keys(cx: &mut App) {
         // copy, C-w kill — all via the workspace interceptor. The
         // system profile's clipboard/select-all keys are handled
         // there too (see `handle_keystroke`), so switching profiles
-        // in `init.org` needs no rebinding at startup. Word and
+        // in `keybindings.toml` needs no rebinding at startup. Word and
         // paragraph motion below rides Ctrl on every platform; the
         // macOS system profile's Option variants are intercepted
         // in the workspace before these actions can fire.

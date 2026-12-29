@@ -522,7 +522,6 @@ impl WorkspaceView {
                 self.repeat_cmd = None;
                 self.repeat_kind = None;
             }
-            Cmd::ShowInitExample => self.show_init_example(window, cx),
             Cmd::LineNumberMode => {
                 let win = self.focused_leaf();
                 let cur = self.line_numbers_local.get(&win).copied().unwrap_or(false);
@@ -775,7 +774,6 @@ impl WorkspaceView {
             "enlarge-window-horizontally" => Some(Cmd::EnlargeWindowHorizontally),
             "shrink-window-horizontally" => Some(Cmd::ShrinkWindowHorizontally),
             "balance-windows" => Some(Cmd::BalanceWindows),
-            "org-paper-show-init-example" | "org-paper-show-example" => Some(Cmd::ShowInitExample),
             "line-number-mode" => Some(Cmd::LineNumberMode),
             "global-line-number-mode" => Some(Cmd::GlobalLineNumberMode),
             "rename-file" => {

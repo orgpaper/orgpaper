@@ -3,12 +3,12 @@
 #+options: toc:nil num:nil
 #+snapshot_date: 2026-12-25
 
-The keyboard shortcuts are selected by =keymap_profile= in =init.org=:
+The keyboard shortcuts are selected by =keymap_profile= in =keybindings.toml=:
 
 - =emacs= (the default) :: Emacs-style keys (=C-x C-f=, =M-x=, =C-c C-t=).
 - =system= :: platform-convention keys. On macOS the primary modifier is Cmd. On Linux and other platforms it is Ctrl; Super is never claimed there.
 
-Saving =init.org= applies a profile change immediately. The command palette (=M-x= in the Emacs profile, =Cmd+Shift+P= / =Ctrl+Shift+P= in the system profile) lists every command by its Emacs-command name, and matching considers the description too, so typing =open file= finds =find-file=. Commands with no key in the active profile stay available from the palette, the modeline buttons, and the context menus.
+Saving =keybindings.toml= applies a profile change immediately. The command palette (=M-x= in the Emacs profile, =Cmd+Shift+P= / =Ctrl+Shift+P= in the system profile) lists every command by its Emacs-command name, and matching considers the description too, so typing =open file= finds =find-file=. Commands with no key in the active profile stay available from the palette, the modeline buttons, and the context menus.
 
 In the tables below, =P= stands for the system primary modifier (Cmd on macOS, Ctrl elsewhere), and a dash means there is deliberately no keybinding in that profile.
 
@@ -63,7 +63,7 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =balance-windows=          | =C-x +=         | -                  | -                     |
 | =line-number-mode=, =global-line-number-mode= | - (palette) | - (palette) | - (palette) |
 
-None of the panel toggles (=toggle-sidebar=, =toggle-inspector=, =toggle-agenda=, =toggle-spell=) has a profile default key in any profile: they are reachable from the modeline buttons and the command palette, and they bind through =[[keybinding]]= entries in =init.org= like any other registry command ([[custom]] documents the mechanism).
+None of the panel toggles (=toggle-sidebar=, =toggle-inspector=, =toggle-agenda=, =toggle-spell=) has a profile default key in any profile: they are reachable from the modeline buttons and the command palette, and they bind through =[[keybinding]]= entries in =keybindings.toml= like any other registry command ([[custom]] documents the mechanism).
 
 Note on =org-archive-subtree=: it has no keybinding in any profile. It runs from the command palette (type =archive=) and the editor context menu.
 
@@ -78,7 +78,6 @@ Commands without a key in either profile, run from the palette (or from the plac
 | =search-entries=               | titlebar Search button                                   | standalone entry search; =b:= prefix searches bodies (FTS)        |
 | =rename-file=                  | Files sidebar context menu          | rename the current file or a sidebar entry                        |
 | =make-directory=               | Files sidebar context menu          | create a directory                                                |
-| =org-paper-show-init-example=  | -                                   | render the default configuration into a scratch buffer            |
 | =line-number-mode=, =global-line-number-mode= | modeline "Toggle line numbers" button          | toggle gutter line numbers for the window / globally              |
 
 * Custom keybindings
@@ -86,9 +85,9 @@ Commands without a key in either profile, run from the palette (or from the plac
 :CUSTOM_ID: custom
 :END:
 
-Any registry command binds to any key sequence through =[[keybinding]]= tables in =init.org= (the plural alias =[[keybindings]]= works too). Config tables live in =:config <channel>= blocks: the keybinding tables go in a =#+begin_src toml :config keybindings= block, blocks of the same channel are read in file order, and untagged =toml= blocks hold plain keys only — a table header in an untagged block is a settings error naming the channel. The service stores the raw entries; the keymap parses, resolves and validates them:
+Any registry command binds to any key sequence through =[[keybinding]]= tables in =keybindings.toml= (the plural alias =[[keybindings]]= works too). The service stores the raw entries; the keymap parses, resolves and validates them:
 
-#+begin_src toml :config keybindings
+#+begin_example toml
 [[keybinding]]
 command = "org-todo"
 keys = "C-c C-t"
@@ -103,7 +102,7 @@ keys = ["C-x C-s", "M-s"]
 command = "save-buffer"
 keys = "M-s"
 override = true
-#+end_src
+#+end_example
 
 - =command= :: a registry command name (the =M-x= name). Palette-only commands (=rename-file=, =org-insert-heading=, =files-*=, ...) have no =Cmd= variant and are refused as unknown commands; parameterized commands (=org-todo-set=, =org-set-priority=) carry an argument the trie cannot hold and are refused too.
 - =keys= :: one sequence or a list of them. Emacs notation (=C-c C-t=, =M-x=) and system notation (=Cmd-S=, =Ctrl-Shift-P=, =Primary-Q=; =Primary-= is Cmd on macOS and Ctrl elsewhere) are both accepted. A capital letter means the key with Shift (=Ctrl-A=), a lower-case letter without (=Ctrl-a=). Function keys (=f11=) bind without a modifier; other modifier-less sequences are refused — plain keys type into the editor and would never reach a command.
@@ -288,5 +287,5 @@ The panel remakes itself at midnight (the today/overdue counters and the open we
 
 * See also
 
-- =keymap_profile= and =[[keybinding]]= in =init.org= (the [[custom]] section above; the settings buffer documents the notation).
+- =keymap_profile= and =[[keybinding]]= in =keybindings.toml= (the [[custom]] section above; the settings brochure documents the notation).
 - [[file:roadmap.org][docs/roadmap.org]] for the remaining Org gaps.

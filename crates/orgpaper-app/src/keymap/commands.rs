@@ -540,11 +540,6 @@ pub(crate) const COMMAND_REGISTRY: &[CmdEntry] = &[
         description: "Toggle line numbers in all windows",
     },
     CmdEntry {
-        cmd: Cmd::ShowInitExample,
-        name: "org-paper-show-init-example",
-        description: "Show example settings (init.org) in a split",
-    },
-    CmdEntry {
         cmd: Cmd::TableRecalculate,
         name: "org-table-recalculate",
         description: "Recalculate current row",

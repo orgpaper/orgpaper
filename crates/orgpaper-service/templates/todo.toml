@@ -1,0 +1,14 @@
+priority_default = "B"
+
+[[todo]]
+active = [
+    "TODO",
+    "NEXT",
+]
+done = [
+    "DONE",
+    "CANCELED",
+]
+
+interpretation = "sequence"
+keywords = []

@@ -110,30 +110,6 @@ impl WorkspaceView {
         );
     }
 
-    /// `M-x org-paper-show-init-example`: show a freshly rendered
-    /// example settings document in a split to the right. The example
-    /// is the default config, not the user's current values: the real
-    /// init.org is opened from the modeline menu. It is a scratch-like
-    /// buffer with no file: saving it prompts for a file
-    /// (write-file), like any other scratch buffer.
-    pub(crate) fn show_init_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = orgpaper_service::config::render_init_org();
-        let id = self.next_buffer_id;
-        self.next_buffer_id += 1;
-        let buffer = Buffer::new_named_scratch(id, "init.org (example)".to_string(), text);
-        let entity = self.make_editor(buffer, cx);
-        self.editors.push(entity);
-        let idx = self.editors.len() - 1;
-        if self.split_focused_with(true, idx, cx).is_none() {
-            let win = self.focused_leaf();
-            self.set_leaf_buffer(win, idx);
-            self.win_focus = win;
-            self.ensure_pane_editors(cx);
-        }
-        self.focus_editor_view(window, cx);
-        cx.notify();
-    }
-
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Title is the command name (find-file), the annotation
         // carries the description; matching considers both (like
@@ -234,11 +210,6 @@ impl WorkspaceView {
             "Search entries by heading",
             Payload::Command("search-entries".to_string()),
         ));
-        cands.push(Candidate::new(
-            "org-paper-show-init-example",
-            "Show example settings (init.org) in a split",
-            Payload::Command("org-paper-show-init-example".to_string()),
-        ));
         // Commands with no keybinding still belong in M-x: the
         // line-number toggles never have one, and the
         // agenda/sidebar/inspector toggles have one only through a
@@ -298,7 +269,7 @@ impl WorkspaceView {
             })
             .collect();
         if cands.is_empty() {
-            self.set_status("No capture templates configured (see init.org)", cx);
+            self.set_status("No capture templates configured (see capture.toml)", cx);
             return;
         }
         self.open_minibuffer(MiniMode::Capture, "Capture: ", cands, window, cx);

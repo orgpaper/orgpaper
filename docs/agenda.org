@@ -39,7 +39,7 @@ Row format (service =AgendaHit=): category (left, truncated), time (=HH:MM= or =
 
 * Config keys that shape the panel
 
-From =init.org= (TOML blocks): =agenda_files= (default =inbox.org=, =agenda.org=), =agenda_span= (=day|week|fortnight|month|year|N=), =[[agenda_command]]= tables (in a =:config agenda_commands= block) with =key=, =name=, =type= (=agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming=, or =block= with =parts= sub-tables), =match=, =span=, =start-day=, =settings= (a table with =dedup=, =warning-days=, =future-repeats=, =show-done=; =show-done= has no global counterpart), plus core keys =deadline_warning_days=, =future_repeats=, =agenda_dedup=, =stuck_match=, =stuck_next= (core repository, =docs/agenda.org=).
+From =agenda.toml= and =behavior.toml=: =agenda_files= (default =inbox.org=, =agenda.org=), =agenda_span= (=day|week|fortnight|month|year|N=), =[[agenda_command]]= tables with =key=, =name=, =type= (=agenda=, =todo=, =alltodo=, =tags=, =tags-todo=, =search=, =stuck=, =upcoming=, or =block= with =parts= sub-tables), =match=, =span=, =start-day=, =settings= (a table with =dedup=, =warning-days=, =future-repeats=, =show-done=; =show-done= has no global counterpart), plus core keys =deadline_warning_days=, =future_repeats=, =agenda_dedup=, =stuck_match=, =stuck_next= (core repository, =docs/agenda.org=).
 
 * Not shown yet
 

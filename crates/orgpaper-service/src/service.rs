@@ -185,8 +185,8 @@ fn bump_frecency(map: &mut HashMap<String, (f64, i64)>, key: &str, now: i64) {
 }
 
 pub struct OrgService {
-    /// RwLock so the settings file (`init.org`) can be reloaded live
-    /// after the user saves it, without restarting the app.
+    /// RwLock so the settings files (`*.toml`) can be reloaded live
+    /// after the user saves one, without restarting the app.
     config: RwLock<AppConfig>,
     locations: Locations,
     platform: Box<dyn orgpaper_platform::Platform>,
@@ -262,7 +262,7 @@ impl OrgService {
     }
 
     /// Owned snapshot of the core config (the live one is behind a
-    /// lock so `init.org` edits can reload it).
+    /// lock so settings-file edits can reload it).
     pub fn core_config(&self) -> CoreConfig {
         self.config().core.clone()
     }
@@ -289,7 +289,7 @@ impl OrgService {
         &self.locations
     }
 
-    /// Effective pinned files: `pinned_docs` from `init.org` first
+    /// Effective pinned files: `pinned_docs` from `sidebar.toml` first
     /// (in their written order), then the runtime list in
     /// `pinned.txt`, minus `- ` exclusions from that file.
     pub fn pinned_docs(&self) -> Vec<PathBuf> {
@@ -297,11 +297,11 @@ impl OrgService {
     }
 
     /// Pin/unpin one file in the runtime pinned list (`pinned.txt`,
-    /// one path per line; `init.org` is never rewritten). Returns
+    /// one path per line; no settings file is ever rewritten). Returns
     /// the new effective pinned list.
     pub fn set_pin(&self, path: &Path, pinned: bool) -> Result<Vec<PathBuf>, String> {
-        let init_pins = self.config().pinned_docs.clone();
-        crate::config::set_pin(&self.locations, &init_pins, path, pinned)
+        let sidebar_pins = self.config().pinned_docs.clone();
+        crate::config::set_pin(&self.locations, &sidebar_pins, path, pinned)
     }
 
     pub fn platform_name(&self) -> &'static str {
@@ -482,24 +482,28 @@ fn remove_path(p: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
     use orgpaper_core::date::Date;
 
-    /// Write a minimal init.org for a test service: the given
-    /// org_dir and agenda files, everything else from the parsed
-    /// template defaults (serde fallbacks for absent keys).
+    /// Write minimal settings files for a test service: the given
+    /// org_dir (sidebar.toml) and agenda files (agenda.toml),
+    /// everything else generated from the templates on load.
     fn write_test_init(loc: &Locations, org_dir: &Path, agenda_files: &[&str]) {
         std::fs::create_dir_all(loc.init_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            loc.settings_path("sidebar.toml"),
+            format!("org_dir = {:?}\n", org_dir.display().to_string()),
+        )
+        .unwrap();
         let files = agenda_files
             .iter()
             .map(|f| format!("{f:?}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let text = format!(
-            "#+begin_src toml\norg_dir = {:?}\nagenda_files = [{files}]\n#+end_src\n",
-            org_dir.display().to_string()
-        );
-        std::fs::write(&loc.init_file, text).unwrap();
+        std::fs::write(
+            loc.settings_path("agenda.toml"),
+            format!("agenda_files = [{files}]\n"),
+        )
+        .unwrap();
     }
 
     fn test_service(dir: &Path) -> OrgService {
@@ -982,18 +986,19 @@ mod tests {
             welcome_file: cfg_base.join("welcome.org"),
             pinned_file: cfg_base.join("pinned.txt"),
         };
-        let text = "#+begin_src toml\norg_dir = \"x\"\n#+end_src\n\n#+begin_src toml :config agenda_commands\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
-        let parsed = crate::config::parse_init_org(text, std::path::Path::new("init.org")).unwrap();
-        assert_eq!(parsed.agenda_commands.len(), 2);
         std::fs::create_dir_all(loc.init_file.parent().unwrap()).unwrap();
-        let text = text.replace(
-            "org_dir = \"x\"",
-            &format!(
-                "org_dir = {:?}\nagenda_files = []",
-                dir.display().to_string()
-            ),
-        );
-        std::fs::write(&loc.init_file, text).unwrap();
+        std::fs::write(
+            loc.settings_path("sidebar.toml"),
+            format!("org_dir = {:?}\n", dir.display().to_string()),
+        )
+        .unwrap();
+        std::fs::write(
+            loc.settings_path("agenda.toml"),
+            "agenda_files = []\n\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n",
+        )
+        .unwrap();
+        let parsed = crate::config::load_config(&loc).unwrap();
+        assert_eq!(parsed.agenda_commands.len(), 2);
         let svc = OrgService::new(loc).unwrap();
         svc.rescan_all().unwrap();
         let today = Date::new(2026, 12, 24).unwrap();

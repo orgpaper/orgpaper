@@ -6,7 +6,7 @@
 //! regions span lines — so a block body is highlighted as a whole and
 //! split back into per-line segments. Each grammar is resolved from the
 //! block's language token; a user-editable alias table
-//! (`AppConfig::syntax_aliases`, rendered into `init.org`) maps Org
+//! (`AppConfig::syntax_aliases`, from `syntax.toml`) maps Org
 //! language names onto grammar names before giving up. When no grammar
 //! resolves the caller falls back to the language-agnostic naive
 //! highlighter in `decorations`.
@@ -327,15 +327,26 @@ mod tests {
         assert!(resolve_syntax(&eng.syntax_set, Some("  "), &a).is_none());
     }
 
-    /// The syntax_aliases table shipped in the generated init.org:
-    /// there is no code-side copy, the template is the source.
+    /// The syntax_aliases table shipped in the generated
+    /// syntax.toml: there is no code-side copy, the template file
+    /// is the source.
     fn shipped_aliases() -> BTreeMap<String, String> {
-        orgpaper_service::config::parse_init_org(
-            &orgpaper_service::config::render_init_org(),
-            std::path::Path::new("init.org"),
-        )
-        .expect("rendered init.org parses")
-        .syntax_aliases
+        let dir =
+            std::env::temp_dir().join(format!("orgpaper-syntax-aliases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let loc = orgpaper_service::config::Locations {
+            config_file: dir.join("config.toml"),
+            init_file: dir.join("init.org"),
+            index_db: dir.join("index.sqlite"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
+            welcome_file: dir.join("welcome.org"),
+            pinned_file: dir.join("pinned.txt"),
+        };
+        let cfg = orgpaper_service::config::load_config(&loc).expect("generated settings load");
+        let aliases = cfg.syntax_aliases;
+        let _ = std::fs::remove_dir_all(&dir);
+        aliases
     }
 
     #[test]

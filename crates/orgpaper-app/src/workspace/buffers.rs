@@ -1035,14 +1035,14 @@ impl WorkspaceView {
                     self.sync_buffer_saved(bid, h, cx);
                 }
                 // Re-resolve spell languages from the now-saved header
-                // (and reload config when the saved file is init.org,
-                // which sets its own status).
-                let is_init = saved_path
+                // (and reload config when the saved file is a settings
+                // TOML file, which sets its own status).
+                let is_settings = saved_path
                     .as_deref()
-                    .map(|p| self.saved_path_is_init(p))
+                    .map(|p| self.saved_path_is_settings_toml(p))
                     .unwrap_or(false);
                 self.after_saved_path(saved_path.as_deref(), cx);
-                if !is_init {
+                if !is_settings {
                     self.set_status("Saved", cx);
                 }
             }
@@ -1080,10 +1080,10 @@ impl WorkspaceView {
                 self.touch_recent(canon.clone());
                 self.refresh_files();
                 // Re-resolve spell languages from the saved header
-                // (init.org reload inside sets its own status).
-                let is_init = self.saved_path_is_init(&canon);
+                // (a settings-TOML reload inside sets its own status).
+                let is_settings = self.saved_path_is_settings_toml(&canon);
                 self.after_saved_path(Some(&canon), cx);
-                if !is_init {
+                if !is_settings {
                     self.set_status(format!("Saved {}", canon.display()), cx);
                 }
             }

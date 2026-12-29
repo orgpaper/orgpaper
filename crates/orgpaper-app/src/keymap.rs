@@ -1,5 +1,5 @@
 //! Keymap engine: normalized chords + a prefix trie, for the
-//! `emacs` and `system` profiles (`keymap_profile` in `init.org`).
+//! `emacs` and `system` profiles (`keymap_profile` in `keybindings.toml`).
 //! `system` resolves per platform: macOS uses Cmd as the primary
 //! modifier, every other platform uses Ctrl.
 //!
@@ -138,7 +138,7 @@ fn shift_matters(key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Keybinding profile selected by `keymap_profile` in `init.org`.
+/// Keybinding profile selected by `keymap_profile` in `keybindings.toml`.
 /// `system` is split at build time: the macOS build claims Cmd
 /// (`platform`) chords, every other build claims Ctrl chords and
 /// never touches Super (which the window manager owns there).
@@ -307,9 +307,6 @@ pub enum Cmd {
     BalanceWindows,
     LineNumberMode,
     GlobalLineNumberMode,
-    /// `M-x org-paper-show-init-example`: open a generated example
-    /// settings buffer in a split (no keybinding, M-x only).
-    ShowInitExample,
     /// The actions the contextual C-c sequences run, by caret
     /// context (C-c * recalculates the row in a table, toggles the
     /// heading on a plain line; C-c C-c / C-c * on a formula line

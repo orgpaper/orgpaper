@@ -73,7 +73,7 @@ Topic docs: core repo =docs/{agenda,table,capture,link,semantics}.org=; this rep
 | Mouse click follows links                                    | Done                            | Ctrl+click follows (plain click = caret reveal); pointer cursor under Ctrl |
 | Images: standalone line (described / captioned / missing)    | Done                            | #+CAPTION line shows as chip + caption text above the image; placeholder box |
 | Images: mid-paragraph / in-table                             | Missing                         | stays link-styled text (v1 scope limit)     |
-| Per-language src highlighting                                | Done (visual)                   | two-face/syntect grammar per language token; editable alias table in init.org; naive fallback for unknown languages; no tree-sitter |
+| Per-language src highlighting                                | Done (visual)                   | two-face/syntect grammar per language token; editable alias table in syntax.toml; naive fallback for unknown languages; no tree-sitter |
 
 Example of the block end state (now implemented):
 

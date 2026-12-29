@@ -990,7 +990,7 @@ impl WorkspaceView {
         }
 
         // System-profile editor keys, handled here (not via GPUI
-        // KeyBindings) so switching `keymap_profile` in `init.org`
+        // KeyBindings) so switching `keymap_profile` in `keybindings.toml`
         // takes effect without rebinding at startup: clipboard and
         // select-all on the primary modifier, Cmd+Left/Right to the
         // line ends on macOS, and word/paragraph motion plus word

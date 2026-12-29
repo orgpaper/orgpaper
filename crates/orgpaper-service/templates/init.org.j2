@@ -1,25 +1,26 @@
 #+title: Org Paper settings
 #+version: {{ version }}
 
-This is the Org Paper configuration file. Edit the =toml= blocks and save the file to apply your changes. Use =M-x org-paper-show-init-example= to see the default configuration.
+This file is an overview of Org Paper settings. The actual settings are stored in =*.toml= files in the same configuration directory. Each section shows the contents of one of these files using a transclude.
 
-* Configuration format
+Edit the TOML files and save them to apply changes. Saving this file does not change any settings. Use the =[[file:...]]= link or the Open button on a transclude directive to open the corresponding file.
 
-Settings are written in TOML blocks. Each block can contain plain keys or config tables.
+* Configuration files
 
-Lines starting with =#= inside a =toml= block are comments. Remove the leading =#= to enable a setting.
+Every setting belongs to exactly one file, and a key written in the wrong file is an error naming that file:
 
-Blocks tagged =:config <name>= contain tables for that config. The supported configs are:
+- =appearance.toml=: =theme=
+- =sidebar.toml=: =org_dir=, =startup_doc=, =find_file_dir=, =pinned_docs=, =recent_files=
+- =editor.toml=: =line_numbers=
+- =behavior.toml=: entry, timestamp, tag and statistics keys (see /Behavior/)
+- =keybindings.toml=: =keymap_profile= and =[[keybinding]]= tables
+- =spell.toml=: =spell_languages=, =spell_path=, =spell_save_languages=
+- =agenda.toml=: =agenda_files= and =[[agenda_command]]= tables
+- =todo.toml=: =priority_default= and =[[todo]]= sequences
+- =capture.toml=: =capture_id= and =[[capture_templates]]= tables
+- =syntax.toml=: the =[syntax_aliases]]= table
 
-- =keybindings=: =[[keybinding]]= tables
-- =agenda_commands=: =[[agenda_command]]= tables
-- =todo=: =[[todo]]= tables
-- =capture_templates=: =[[capture_templates]]= tables
-- =syntax_aliases=: =[syntax_aliases]= table
-
-Untagged blocks can contain plain keys only. Table headers in untagged blocks are errors. The error message identifies the config the table belongs to.
-
-You can use multiple blocks for the same config. They are read in file order.
+A missing file is recreated with the defaults shown below on the next launch. A file that does not parse is a settings error naming the file and the line; the previous settings stay in effect.
 
 * Appearance
 
@@ -29,11 +30,9 @@ You can use multiple blocks for the same config. They are read in file order.
 - =graphite= dark theme
 - =system= follow the system appearance
 
-#+begin_src toml
-theme = "paper"
-#+end_src
+#+transclude: [[file:./appearance.toml][appearance.toml]] :src toml
 
-* Files
+* Sidebar and Files
 
 =org_dir= is the directory used for Org files.
 
@@ -41,11 +40,13 @@ theme = "paper"
 
 =find_file_dir= sets the starting directory for =C-x C-f= when the current buffer has no file. Defaults to =$HOME=.
 
-#+begin_src toml
-org_dir = "~/org"
-# startup_doc = "/path/to/startup.org"
-find_file_dir = "~/"
-#+end_src
+=pinned_docs= lists files pinned to the top of the sidebar. You can also manage pins through the right-click menu.
+
+Pins added in the UI are stored in =pinned.txt= next to this file and appear after the entries listed below.
+
+=recent_files= controls the recent files list.
+
+#+transclude: [[file:./sidebar.toml][sidebar.toml]] :src toml
 
 * Editor
 
@@ -53,22 +54,33 @@ find_file_dir = "~/"
 
 Use =M-x line-number-mode= to toggle line numbers in the current window. Use the mode-line button or =M-x global-line-number-mode= to change the global setting.
 
-#+begin_src toml
-line_numbers = false
-#+end_src
+#+transclude: [[file:./editor.toml][editor.toml]] :src toml
 
-* Sidebar
+* Behavior
 
-=pinned_docs= lists files pinned to the top of the sidebar. You can also manage pins through the right-click menu.
+These settings control how Org Paper handles entries, timestamps, tags and completed tasks.
 
-Pins added in the UI are stored in =pinned.txt= next to this file and appear after the entries listed below.
+| Key                                | Meaning                                                                    |
+|------------------------------------+----------------------------------------------------------------------------|
+| =org-log-done=                     | =none= (default), =time= (write =CLOSED:= on done), =note= (also prompt for a state-change note) |
+| =log_into_drawer=                  | store state-change notes and clocks in a =:LOGBOOK:= drawer                 |
+| =log_state_time=                   | include the timestamp in state-change notes                                 |
+| =log_repeat=                       | stamp =LAST_REPEAT:= when a repeater fires                                  |
+| =clock_out_when_done=              | clock out the running clock when the entry enters a done state              |
+| =deadline_warning_days=            | how early an upcoming deadline appears in the agenda (default 14)           |
+| =future_repeats=                   | =all= (default), =next= or =none=; which future repeater occurrences the agenda shows |
+| =agenda_dedup=                     | collapse the scheduled and deadline rows of one entry into one row (default on; Emacs default is off) |
+| =agenda_span=                      | default agenda span: =day=, =week= (default), =fortnight=, =month=, =year= or a number of days |
+| =stuck_match=                      | matcher that selects candidate projects for the stuck view (default =+LEVEL=1=) |
+| =stuck_next=                       | keywords that count as a next action in the stuck view (default =NEXT=)     |
+| =tag_inheritance=                  | tags inherit from parent headings and =#+FILETAGS:=                         |
+| =tags_exclude_from_inheritance=    | tags that never inherit                                                     |
+| =align_tags_column=                | column to align tags at (like =org-tags-column=); commented =off= by default |
+| =fold_drawers=                     | drawers start folded in the editor (default on; Emacs default is off)       |
+| =todo_hierarchical_statistics=     | parent TODO cookies count their subtree                                     |
+| =checkbox_hierarchical_statistics= | parent checkbox cookies count their subtree                                 |
 
-=recent_files= controls the recent files list.
-
-#+begin_src toml
-pinned_docs = []
-recent_files = []
-#+end_src
+#+transclude: [[file:./behavior.toml][behavior.toml]] :src toml
 
 * Keybindings
 
@@ -79,13 +91,11 @@ recent_files = []
 
 See [[https://github.com/orgpaper/orgpaper/blob/v{{ version }}/docs/keybindings.org][docs/keybindings.org]] for the full list of shortcuts in both profiles.
 
-#+begin_src toml
-keymap_profile = "emacs"
-#+end_src
+#+transclude: [[file:./keybindings.toml][keybindings.toml]] :src toml
 
 ** Custom keybindings
 
-Custom keys are defined in =[[keybinding]]= tables inside =:config keybindings= blocks.
+Custom keys are defined in =[[keybinding]]= tables in =keybindings.toml=.
 
 Each table binds a registry command to one or more key sequences.
 
@@ -97,29 +107,7 @@ Keys can use Emacs notation (=C-c C-t=, =M-x=) or system notation (=Cmd-S=, =Ctr
 
 ~override = true~ replaces all existing keys for that command with the keys listed in the table.
 
-Remove the leading =#= to enable an example. You can add more =:config keybindings= blocks anywhere in the file.
-
-#+begin_src toml :config keybindings
-[[keybinding]]
-command = "toggle-agenda"
-keys = "C-c a"
-
-# [[keybinding]]
-# command = "toggle-sidebar"
-# keys = "C-c s"
-
-# [[keybinding]]
-# command = "toggle-inspector"
-# keys = "C-c i"
-
-[[keybinding]]
-command = "org-capture"
-keys = "C-c c"
-
-# [[keybinding]]
-# command = "focus-mode"
-# keys = "C-c C-f"
-#+end_src
+Remove the leading =#= to enable an example. You can add more tables anywhere in the file.
 
 The save shortcut depends on the selected keymap profile:
 
@@ -130,9 +118,7 @@ The save shortcut depends on the selected keymap profile:
 
 =spell_languages= sets the default dictionaries used when a file does not specify its own spelling languages.
 
-#+begin_src toml
-spell_languages = ["en"]
-#+end_src
+#+transclude: [[file:./spell.toml][spell.toml]] :src toml
 
 ** Language selection
 
@@ -170,12 +156,6 @@ Words added by the user are saved to =<config>/enchant/<Lang>.dic= if that file 
 
 An invalid explicit path is reported as an error.
 
-Edit the TOML block below. The examples that follow are for reference only.
-
-#+begin_src toml
-spell_path = {}
-#+end_src
-
 The map form:
 
 #+begin_example toml
@@ -196,17 +176,11 @@ spell_path = "/path/to/dicts/"
 - =always= writes =#+SPELL_LANGUAGES:= to the file
 - =never= keeps the choice for the current buffer only
 
-#+begin_src toml
-spell_save_languages = "ask"
-#+end_src
-
 * Agenda
 
 =agenda_files= lists the files searched by the agenda. Paths are relative to =org_dir= unless they are absolute.
 
-#+begin_src toml
-agenda_files = ["inbox.org", "agenda.org"]
-#+end_src
+#+transclude: [[file:./agenda.toml][agenda.toml]] :src toml
 
 ** Custom agenda commands
 
@@ -227,83 +201,13 @@ Each =[[agenda_command]]= table has the following fields:
 
 A =block= command concatenates the sections of its =parts= under one key.
 
-#+begin_src toml :config agenda_commands
-# This adds a "Waiting" view to the agenda dispatcher. Press =w= to open it.
-# [[agenda_command]]
-# key = "w"
-# name = "Waiting"
-# type = "todo"
-# match = "WAITING"
-#+end_src
-
-* Behavior
-
-These settings control how Org Paper handles entries, timestamps, tags and completed tasks.
-
-| Key                                | Meaning                                                                    |
-|------------------------------------+----------------------------------------------------------------------------|
-| =org-log-done=                     | =none= (default), =time= (write =CLOSED:= on done), =note= (also prompt for a state-change note) |
-| =log_into_drawer=                  | store state-change notes and clocks in a =:LOGBOOK:= drawer                 |
-| =log_state_time=                   | include the timestamp in state-change notes                                 |
-| =log_repeat=                       | stamp =LAST_REPEAT:= when a repeater fires                                  |
-| =clock_out_when_done=              | clock out the running clock when the entry enters a done state              |
-| =deadline_warning_days=            | how early an upcoming deadline appears in the agenda (default 14)           |
-| =future_repeats=                   | =all= (default), =next= or =none=; which future repeater occurrences the agenda shows |
-| =agenda_dedup=                     | collapse the scheduled and deadline rows of one entry into one row (default on; Emacs default is off) |
-| =agenda_span=                      | default agenda span: =day=, =week= (default), =fortnight=, =month=, =year= or a number of days |
-| =stuck_match=                      | matcher that selects candidate projects for the stuck view (default =+LEVEL=1=) |
-| =stuck_next=                       | keywords that count as a next action in the stuck view (default =NEXT=)     |
-| =tag_inheritance=                  | tags inherit from parent headings and =#+FILETAGS:=                         |
-| =tags_exclude_from_inheritance=    | tags that never inherit                                                     |
-| =align_tags_column=                | column to align tags at (like =org-tags-column=); commented =off= by default |
-| =fold_drawers=                     | drawers start folded in the editor (default on; Emacs default is off)       |
-| =todo_hierarchical_statistics=     | parent TODO cookies count their subtree                                     |
-| =checkbox_hierarchical_statistics= | parent checkbox cookies count their subtree                                 |
-
-#+begin_src toml
-org-log-done = "none"
-log_into_drawer = true
-log_state_time = false
-log_repeat = true
-clock_out_when_done = true
-deadline_warning_days = 14
-future_repeats = "all"
-agenda_dedup = true
-agenda_span = "week"
-stuck_match = "+LEVEL=1"
-stuck_next = ["NEXT"]
-tag_inheritance = true
-tags_exclude_from_inheritance = []
-align_tags_column = -77
-fold_drawers = true
-todo_hierarchical_statistics = true
-checkbox_hierarchical_statistics = true
-#+end_src
-
 * TO-DO
 
 =priority_default= is the effective priority of a heading without a =[#X]= cookie. It applies in the agenda and inspector, not just to new entries.
 
 =todo= defines the TODO keywords and their order. Each sequence has active and done states.
 
-#+begin_src toml
-priority_default = "B"
-#+end_src
-
-#+begin_src toml :config todo
-[[todo]]
-active = [
-    "TODO",
-    "NEXT",
-]
-done = [
-    "DONE",
-    "CANCELED",
-]
-
-interpretation = "sequence"
-keywords = []
-#+end_src
+#+transclude: [[file:./todo.toml][todo.toml]] :src toml
 
 * Capture
 
@@ -318,32 +222,7 @@ Entries can still get IDs on demand with =M-x org-id-get-create=.
 
 Template placeholders are expanded when the entry is captured.
 
-#+begin_src toml
-capture_id = "off"
-#+end_src
-
-#+begin_src toml :config capture_templates
-[[capture_templates]]
-key = "t"
-name = "Task (Inbox)"
-file = "inbox.org"
-headline = "Tasks"
-template = "* TODO %^{Task title}\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?"
-
-[[capture_templates]]
-key = "s"
-name = "Scheduled Task"
-file = "inbox.org"
-headline = "Tasks"
-template = "* TODO %^{Task title}\nSCHEDULED: %^t\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?"
-
-# [[capture_templates]]
-# key = "l"
-# name = "Link / Bookmark (with context)"
-# file = "inbox.org"
-# headline = "Bookmarks"
-# template = "* TODO Review: %a\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?"
-#+end_src
+#+transclude: [[file:./capture.toml][capture.toml]] :src toml
 
 * Syntax highlighting
 
@@ -353,21 +232,4 @@ Source blocks (=#+begin_src ...=) and inline source bodies (=src_<lang_name>{...
 
 An alias is used only when no grammar matches the language name directly. If neither the language name nor its alias resolves to a grammar, Org Paper falls back to the language-agnostic naive highlighter.
 
-Add, edit or remove aliases below and save the file to apply the changes.
-
-#+begin_src toml :config syntax_aliases
-[syntax_aliases]
-"babel" = "javascript"
-"console" = "bash"
-"docker" = "dockerfile"
-"elisp" = "lisp"
-"emacs-lisp" = "lisp"
-"jsx" = "javascript"
-"node" = "javascript"
-"nodejs" = "javascript"
-"python2" = "python"
-"python3" = "python"
-"shell" = "bash"
-"sqlite" = "sql"
-"sqlite3" = "sql"
-#+end_src
+#+transclude: [[file:./syntax.toml][syntax.toml]] :src toml

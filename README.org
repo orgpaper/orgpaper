@@ -84,7 +84,7 @@ The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces, rena
 
 ** Paths
 
-- Configuration: =config_dir/orgpaper/init.org=. Here =config_dir= is =$XDG_CONFIG_HOME= on Linux (default =~/.config=) and =~/Library/Application Support= on macOS.
+- Configuration: the =*.toml= files in =config_dir/orgpaper/= (=appearance.toml=, =sidebar.toml=, =editor.toml=, =behavior.toml=, =keybindings.toml=, =spell.toml=, =agenda.toml=, =todo.toml=, =capture.toml=, =syntax.toml=), plus the =init.org= brochure next to them that documents each file. Saving any =*.toml= settings file applies it live. Here =config_dir= is =$XDG_CONFIG_HOME= on Linux (default =~/.config=) and =~/Library/Application Support= on macOS.
 - SQLite index: =data_dir/orgpaper/index.sqlite=. Here =data_dir= is =$XDG_DATA_HOME= on Linux (default =~/.local/share=) and =~/Library/Application Support= on macOS.
 - Org directory: =~/org= by default (=org_dir=).
 
@@ -92,7 +92,8 @@ The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces, rena
 
 | File                             | Written when                     | Purpose                                                              |
 |----------------------------------+----------------------------------+----------------------------------------------------------------------|
-| =config_dir/orgpaper/init.org=   | first launch, if missing         | settings; the rendered default documents every configuration key      |
+| =config_dir/orgpaper/*.toml=     | startup, when missing            | settings, one file per area; recreated with defaults when deleted     |
+| =config_dir/orgpaper/init.org=   | first launch, if missing         | settings brochure: prose plus a transclude of every =*.toml= file     |
 | =data_dir/orgpaper/welcome.org=   | first launch, if missing        | welcome document; pinned in the sidebar, never rewritten afterwards   |
 | =config_dir/orgpaper/pinned.txt= | sidebar pin changes in the UI    | pinned files, merged after the =pinned_docs= setting                  |
 | =data_dir/orgpaper/frecency.tsv= | file opens and directory navigation | frecency ranking used to sort =C-x C-f=, =M-x= and other candidates (commands, files, directories) |
@@ -163,7 +164,7 @@ The following features are not planned for the first version:
 
 Topic references live in =docs/=:
 
-- This repo: =docs/editor.org= (rendering map), =docs/agenda.org= (agenda panel), =docs/roadmap.org= (known-gaps index), =docs/build-and-packaging.org= (source builds, packaging, Nix, releases), [[file:docs/keybindings.org][docs/keybindings.org]] (the Emacs and system keybinding tables; select with =keymap_profile= in =init.org=).
+- This repo: =docs/editor.org= (rendering map), =docs/agenda.org= (agenda panel), =docs/roadmap.org= (known-gaps index), =docs/build-and-packaging.org= (source builds, packaging, Nix, releases), [[file:docs/keybindings.org][docs/keybindings.org]] (the Emacs and system keybinding tables; select with =keymap_profile= in =keybindings.toml=).
 - =orgpaper-core= repo: =docs/agenda.org=, =docs/table.org=, =docs/capture.org=, =docs/link.org=, =docs/semantics.org=.
 - =DEFERRED.org= in this repo lists the current known limitations.
 

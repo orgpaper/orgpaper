@@ -43,7 +43,7 @@ use super::*;
 pub enum BindingOrigin {
     /// From the profile default table (`bindings_for_profile`).
     Default,
-    /// From a `[[keybinding]]` entry in `init.org`.
+    /// From a `[[keybinding]]` entry in `keybindings.toml`.
     User,
 }
 

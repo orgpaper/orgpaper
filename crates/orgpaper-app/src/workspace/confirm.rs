@@ -100,14 +100,14 @@ impl WorkspaceView {
                             Some(Ok(Some(h))) => {
                                 self.sync_buffer_saved(bid, h, cx);
                                 // Re-resolve spell languages from the
-                                // now-saved header (init.org reload
-                                // inside sets its own status).
-                                let is_init = saved_path
+                                // now-saved header (a settings-TOML
+                                // reload inside sets its own status).
+                                let is_settings = saved_path
                                     .as_deref()
-                                    .map(|p| self.saved_path_is_init(p))
+                                    .map(|p| self.saved_path_is_settings_toml(p))
                                     .unwrap_or(false);
                                 self.after_saved_path(saved_path.as_deref(), cx);
-                                if !is_init {
+                                if !is_settings {
                                     self.set_status("Saved", cx);
                                 }
                             }

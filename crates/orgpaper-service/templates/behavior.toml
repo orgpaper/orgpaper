@@ -1,0 +1,17 @@
+org-log-done = "none"
+log_into_drawer = true
+log_state_time = false
+log_repeat = true
+clock_out_when_done = true
+deadline_warning_days = 14
+future_repeats = "all"
+agenda_dedup = true
+agenda_span = "week"
+stuck_match = "+LEVEL=1"
+stuck_next = ["NEXT"]
+tag_inheritance = true
+tags_exclude_from_inheritance = []
+align_tags_column = -77
+fold_drawers = true
+todo_hierarchical_statistics = true
+checkbox_hierarchical_statistics = true

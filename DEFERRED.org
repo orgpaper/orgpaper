@@ -19,7 +19,7 @@ This file lists features that are not yet supported or are planned for later ver
 
 ** Org keywords and file settings
 
-- =#+SETUPFILE:= TODO sequences are merged (setup chains are resolved by the service with cycle protection and a depth cap), but =#+TAGS:=, =#+PRIORITIES:=, =#+FILETAGS:= and =#+PROPERTY:= declarations inside setup files are not merged yet. Define those globally in =init.org= meanwhile.
+- =#+SETUPFILE:= TODO sequences are merged (setup chains are resolved by the service with cycle protection and a depth cap), but =#+TAGS:=, =#+PRIORITIES:=, =#+FILETAGS:= and =#+PROPERTY:= declarations inside setup files are not merged yet. Define those globally in =behavior.toml= / =todo.toml= meanwhile.
 
 - =#+PROPERTY:= defaults appear in effective property reads (inherited =Effort=, =CATEGORY=, matcher properties), but inspector completion lists do not yet offer =Effort_ALL= values.
 

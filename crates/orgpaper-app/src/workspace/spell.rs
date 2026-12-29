@@ -116,8 +116,8 @@ impl WorkspaceView {
         }
     }
 
-    /// Re-resolve every known buffer (init.org changed the user
-    /// defaults / dictionaries).
+    /// Re-resolve every known buffer (a settings reload changed
+    /// the user defaults / dictionaries).
     pub(super) fn refresh_all_spell_states(&mut self, cx: &mut Context<Self>) {
         let mut seen: HashSet<usize> = HashSet::new();
         for ed in self.all_editor_entities() {
@@ -297,7 +297,7 @@ impl WorkspaceView {
                         continue;
                     }
                     let why = if resolved.ambiguous.is_empty() {
-                        format!("{id}: no dictionary found. See init.org spell_path.")
+                        format!("{id}: no dictionary found. See spell.toml spell_path.")
                     } else {
                         format!("{id}: multiple dictionaries — pick one from the list")
                     };

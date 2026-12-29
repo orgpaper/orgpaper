@@ -1,0 +1,5 @@
+org_dir = "~/org" # (~ is expanded)
+# startup_doc = "/path/to/startup.org"
+find_file_dir = "~/"
+pinned_docs = []
+recent_files = []

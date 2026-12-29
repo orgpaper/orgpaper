@@ -1,0 +1,21 @@
+keymap_profile = "emacs"
+
+[[keybinding]]
+command = "toggle-agenda"
+keys = "C-c a"
+
+# [[keybinding]]
+# command = "toggle-sidebar"
+# keys = "C-c s"
+
+# [[keybinding]]
+# command = "toggle-inspector"
+# keys = "C-c i"
+
+[[keybinding]]
+command = "org-capture"
+keys = "C-c c"
+
+# [[keybinding]]
+# command = "focus-mode"
+# keys = "C-c C-f"

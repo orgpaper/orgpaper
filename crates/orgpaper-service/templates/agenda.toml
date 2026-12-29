@@ -1,0 +1,9 @@
+agenda_files = ["inbox.org", "agenda.org"]
+
+# Custom agenda commands
+# The example below adds a "Waiting" view; press w to open it.
+# [[agenda_command]]
+# key = "w"
+# name = "Waiting"
+# type = "todo"
+# match = "WAITING"

@@ -28,11 +28,11 @@ Documents live in your Org directory (default =~/org=). This welcome file lives 
 
 * Settings
 
-Open the settings with the mode-line button at the bottom-right corner of the window: it opens =init.org= in the editor. You can change the theme, Org directory, keyboard profile and shortcuts, spelling dictionaries and agenda files there.
+Open the settings with the mode-line button at the bottom-right corner of the window: it opens =init.org= in the editor. That file is a brochure: it explains every setting and shows each settings file inline. You can change the theme, Org directory, keyboard profile and shortcuts, spelling dictionaries and agenda files in those files.
 
-The settings are TOML blocks inside an Org file. Changes take effect when you save the file. =M-x org-paper-show-init-example= shows an example with the default values in a split buffer.
+The settings live in plain =*.toml= files next to =init.org=. Changes take effect when you save the file.
 
-If Emacs shortcuts are not for you, set =keymap_profile = "system"= in the Keybindings block of the settings.
+If Emacs shortcuts are not for you, set =keymap_profile = "system"= in =keybindings.toml=.
 
 * A quick look at Org
 

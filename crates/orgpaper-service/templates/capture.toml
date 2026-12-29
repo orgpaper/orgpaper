@@ -1,0 +1,22 @@
+capture_id = "off"
+
+[[capture_templates]]
+key = "t"
+name = "Task (Inbox)"
+file = "inbox.org"
+headline = "Tasks"
+template = "* TODO %^{Task title}\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?"
+
+[[capture_templates]]
+key = "s"
+name = "Scheduled Task"
+file = "inbox.org"
+headline = "Tasks"
+template = "* TODO %^{Task title}\nSCHEDULED: %^t\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?"
+
+# [[capture_templates]]
+# key = "l"
+# name = "Link / Bookmark (with context)"
+# file = "inbox.org"
+# headline = "Bookmarks"
+# template = "* TODO Review: %a\n:PROPERTIES:\n:CREATED: %U\n:END:\n%?"

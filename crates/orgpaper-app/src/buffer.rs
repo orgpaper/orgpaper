@@ -32,8 +32,7 @@ pub struct Buffer {
     pub id: usize,
     /// `None` = scratch/untitled (never prompted to save on quit).
     pub path: Option<PathBuf>,
-    /// Display name for path-less buffers other than `*scratch*`
-    /// (e.g. the generated init.org example buffer).
+    /// Display name for path-less buffers other than `*scratch*`.
     pub name_override: Option<String>,
     rope: Rope,
     pub saved_hash: Option<u64>,

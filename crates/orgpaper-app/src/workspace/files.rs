@@ -35,16 +35,17 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn saved_path_is_init(&self, path: &Path) -> bool {
-        canon_or(path.to_path_buf()) == canon_or(self.service.locations().init_file.clone())
+    pub(super) fn saved_path_is_settings_toml(&self, path: &Path) -> bool {
+        self.service.locations().is_settings_toml(path)
     }
 
-    /// When the saved buffer is the settings file, reload config and
-    /// re-apply theme/core/pinned live. For any other file, re-resolve
-    /// that buffer's spell languages from its (now saved) header.
+    /// When the saved buffer is a settings file (`*.toml` in the
+    /// config dir), reload config and re-apply theme/core/pinned
+    /// live. For any other file, re-resolve that buffer's spell
+    /// languages from its (now saved) header.
     pub(super) fn after_saved_path(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
         let Some(path) = path else { return };
-        if !self.saved_path_is_init(path) {
+        if !self.saved_path_is_settings_toml(path) {
             let canon = canon_or(path.to_path_buf());
             let bid = self
                 .editors

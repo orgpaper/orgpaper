@@ -1,18 +1,21 @@
 //! Application configuration and on-disk locations.
 //!
-//! The settings live in an Org file (`init.org` in the config dir)
-//! whose `#+begin_src toml` blocks are merged into one TOML document
-//! (Beorg-style): each block documents one section and edits apply
-//! when the file is saved.
+//! The settings live in plain TOML files in the config dir (one
+//! file per area: `appearance.toml`, `sidebar.toml`, …; see
+//! [`SETTINGS_FILES`]), read directly by the loader below. Missing
+//! files are recreated from the embedded defaults on startup.
+//! `init.org` in the same directory is a generated brochure: prose
+//! plus one transclude per settings file. It holds no settings
+//! itself; saving it changes nothing.
 //!
 //! Layout (via the `dirs` crate, never hardcoded):
-//! config: `config_dir/orgpaper/init.org`
+//! config: `config_dir/orgpaper/*.toml` (+ the `init.org` brochure)
 //! data:   `data_dir/orgpaper/index.sqlite`
-//! user dictionary: next to the config file.
+//! user dictionary: next to the config files.
 
 use std::path::{Path, PathBuf};
 
-use orgpaper_core::config::CoreConfig;
+use orgpaper_core::config::{CoreConfig, FutureRepeats, LogDone, TodoSequenceCfg};
 use orgpaper_core::spell::LanguageId;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +23,75 @@ use serde::{Deserialize, Serialize};
 /// `templates/` so the document layout is easy to read and edit.
 const INIT_ORG_TEMPLATE: &str = include_str!("../templates/init.org.j2");
 const WELCOME_ORG_TEMPLATE: &str = include_str!("../templates/welcome.org.j2");
+
+/// One settings file in the config dir: its name and the default
+/// content written when it is missing. The order is the loader's
+/// error-reporting order (first broken file wins).
+struct SettingsFile {
+    name: &'static str,
+    template: &'static str,
+}
+
+/// The settings files, in load order. Each holds exactly the keys
+/// of its area; a key in the wrong file is an unknown-field error
+/// naming that file.
+const SETTINGS_FILES: &[SettingsFile] = &[
+    SettingsFile {
+        name: "appearance.toml",
+        template: include_str!("../templates/appearance.toml"),
+    },
+    SettingsFile {
+        name: "sidebar.toml",
+        template: include_str!("../templates/sidebar.toml"),
+    },
+    SettingsFile {
+        name: "editor.toml",
+        template: include_str!("../templates/editor.toml"),
+    },
+    SettingsFile {
+        name: "behavior.toml",
+        template: include_str!("../templates/behavior.toml"),
+    },
+    SettingsFile {
+        name: "keybindings.toml",
+        template: include_str!("../templates/keybindings.toml"),
+    },
+    SettingsFile {
+        name: "spell.toml",
+        template: include_str!("../templates/spell.toml"),
+    },
+    SettingsFile {
+        name: "agenda.toml",
+        template: include_str!("../templates/agenda.toml"),
+    },
+    SettingsFile {
+        name: "todo.toml",
+        template: include_str!("../templates/todo.toml"),
+    },
+    SettingsFile {
+        name: "capture.toml",
+        template: include_str!("../templates/capture.toml"),
+    },
+    SettingsFile {
+        name: "syntax.toml",
+        template: include_str!("../templates/syntax.toml"),
+    },
+];
+
+/// The settings file names, for callers that only need to know
+/// whether a path is one of them (the save-reload trigger).
+pub const SETTINGS_TOML_NAMES: &[&str] = &[
+    "appearance.toml",
+    "sidebar.toml",
+    "editor.toml",
+    "behavior.toml",
+    "keybindings.toml",
+    "spell.toml",
+    "agenda.toml",
+    "todo.toml",
+    "capture.toml",
+    "syntax.toml",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -94,7 +166,7 @@ impl Serialize for SpellPathConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             // An empty map serializes as an (empty) inline table:
-            // `spell_path = {}` in the rendered init.org.
+            // `spell_path = {}` in spell.toml.
             SpellPathConfig::Map(m) => m.serialize(serializer),
             SpellPathConfig::Paths(p) if p.len() == 1 => p[0].serialize(serializer),
             SpellPathConfig::Paths(p) => p.serialize(serializer),
@@ -306,7 +378,7 @@ pub struct AppConfig {
     /// this map, then the mapped name retried as a grammar token. Keys
     /// are lowercased Org language names; values are grammar names from
     /// the bundled (two-face/syntect) set. Rendered as an editable
-    /// table in `init.org` so the aliases can be reviewed and adjusted
+    /// table in `syntax.toml` so the aliases can be reviewed and adjusted
     /// without a code change. An unresolvable language falls back to
     /// the language-agnostic naive highlighter.
     #[serde(default)]
@@ -314,6 +386,174 @@ pub struct AppConfig {
     /// Core (parsing/agenda) settings, flattened into the same file.
     #[serde(flatten)]
     pub core: CoreConfig,
+}
+
+// -- per-file settings documents -------------------------------------------
+//
+// Each settings file parses into its own strict partial struct and
+// merges into the aggregate [`AppConfig`] (which stays the in-memory
+// model). Field defaults mirror `AppConfig::default()` /
+// `CoreConfig::default()`, so an absent key — or an absent file,
+// which parses from its generated template — means the default.
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppearanceCfg {
+    #[serde(default)]
+    theme: ThemeChoice,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SidebarCfg {
+    #[serde(default = "default_org_dir", deserialize_with = "expand_tilde")]
+    org_dir: PathBuf,
+    #[serde(default, deserialize_with = "expand_tilde_opt")]
+    startup_doc: Option<PathBuf>,
+    #[serde(default = "default_find_file_dir", deserialize_with = "expand_tilde")]
+    find_file_dir: PathBuf,
+    #[serde(default, deserialize_with = "expand_tilde_list")]
+    pinned_docs: Vec<PathBuf>,
+    #[serde(default, deserialize_with = "expand_tilde_list")]
+    recent_files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditorCfg {
+    #[serde(default)]
+    line_numbers: bool,
+}
+
+fn behavior_default_true() -> bool {
+    true
+}
+
+fn behavior_default_warning_days() -> i64 {
+    14
+}
+
+fn behavior_default_stuck_match() -> String {
+    "+LEVEL=1".to_string()
+}
+
+fn behavior_default_stuck_next() -> Vec<String> {
+    vec!["NEXT".to_string()]
+}
+
+fn behavior_default_align_tags_column() -> Option<i32> {
+    Some(-77)
+}
+
+/// The behavior keys: the core settings except the TODO sequences
+/// and `priority_default`, which live in `todo.toml`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BehaviorCfg {
+    #[serde(default, rename = "org-log-done")]
+    org_log_done: LogDone,
+    #[serde(default = "behavior_default_warning_days")]
+    deadline_warning_days: i64,
+    #[serde(default)]
+    future_repeats: FutureRepeats,
+    #[serde(default = "behavior_default_true")]
+    agenda_dedup: bool,
+    #[serde(default)]
+    agenda_span: orgpaper_core::config::AgendaSpan,
+    #[serde(default = "behavior_default_true")]
+    log_into_drawer: bool,
+    #[serde(default)]
+    log_state_time: bool,
+    #[serde(default = "behavior_default_stuck_match")]
+    stuck_match: String,
+    #[serde(default = "behavior_default_stuck_next")]
+    stuck_next: Vec<String>,
+    #[serde(default = "behavior_default_true")]
+    tag_inheritance: bool,
+    #[serde(default)]
+    tags_exclude_from_inheritance: Vec<String>,
+    #[serde(default = "behavior_default_align_tags_column")]
+    align_tags_column: Option<i32>,
+    #[serde(default = "behavior_default_true")]
+    log_repeat: bool,
+    #[serde(default = "behavior_default_true")]
+    clock_out_when_done: bool,
+    #[serde(default = "behavior_default_true")]
+    fold_drawers: bool,
+    #[serde(default = "behavior_default_true")]
+    todo_hierarchical_statistics: bool,
+    #[serde(default = "behavior_default_true")]
+    checkbox_hierarchical_statistics: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeybindingsFileCfg {
+    #[serde(default = "default_keymap")]
+    keymap_profile: String,
+    #[serde(default, rename = "keybinding", alias = "keybindings")]
+    keybindings: Vec<KeybindingCfg>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpellCfg {
+    #[serde(default = "default_spell_languages")]
+    spell_languages: Vec<LanguageId>,
+    #[serde(default)]
+    spell_path: SpellPathConfig,
+    #[serde(default)]
+    spell_save_languages: SpellSaveLanguages,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgendaFileCfg {
+    #[serde(
+        default = "default_agenda_files",
+        deserialize_with = "expand_tilde_list"
+    )]
+    agenda_files: Vec<PathBuf>,
+    #[serde(default, rename = "agenda_command", alias = "agenda_commands")]
+    agenda_commands: Vec<AgendaCommandCfg>,
+}
+
+fn todo_default_priority() -> char {
+    'B'
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TodoFileCfg {
+    #[serde(default = "todo_default_priority")]
+    priority_default: char,
+    #[serde(default)]
+    todo: Vec<TodoSequenceCfg>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureFileCfg {
+    #[serde(default = "default_capture_id")]
+    capture_id: String,
+    #[serde(default)]
+    capture_templates: Vec<CaptureTemplateCfg>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyntaxFileCfg {
+    #[serde(default)]
+    syntax_aliases: std::collections::BTreeMap<String, String>,
+}
+
+/// Parse one settings file's text into its partial struct, with the
+/// failure split by [`toml_config_error`] (file name + line/column).
+fn parse_settings_file<T: serde::de::DeserializeOwned>(
+    text: &str,
+    path: &Path,
+) -> Result<T, ConfigError> {
+    toml::from_str(text).map_err(|e| toml_config_error(path, text, &e))
 }
 
 fn default_org_dir() -> PathBuf {
@@ -487,7 +727,9 @@ pub fn doc_title_from_text(text: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct Locations {
     pub config_file: PathBuf,
-    /// Org settings file (`init.org`) — the primary config store.
+    /// Org settings brochure (`init.org`): prose plus a transclude
+    /// per settings file. Holds no settings itself; also the anchor
+    /// for the settings files' directory (see [`Locations::settings_path`]).
     pub init_file: PathBuf,
     pub index_db: PathBuf,
     /// Org Paper's own per-language personal dictionaries
@@ -500,9 +742,9 @@ pub struct Locations {
     /// created (`data_dir/orgpaper/welcome.org`).
     pub welcome_file: PathBuf,
     /// Runtime-pinned files, one path per line, merged *after* the
-    /// `pinned_docs` list from `init.org` (`config_dir/orgpaper/pinned.txt`).
-    /// Pin/unpin from the UI writes here, never to `init.org`; a line
-    /// `- <path>` suppresses a pin that comes from `init.org`.
+    /// `pinned_docs` list from `sidebar.toml` (`config_dir/orgpaper/pinned.txt`).
+    /// Pin/unpin from the UI writes here, never to a settings file; a line
+    /// `- <path>` suppresses a pin that comes from `sidebar.toml`.
     pub pinned_file: PathBuf,
 }
 
@@ -542,6 +784,28 @@ impl Locations {
             .parent()
             .map(|p| p.join("window-state.toml"))
             .unwrap_or_else(|| PathBuf::from("window-state.toml"))
+    }
+
+    /// Path of one settings file (`appearance.toml`, …) in the
+    /// config directory (the `init.org` brochure's directory).
+    pub fn settings_path(&self, name: &str) -> PathBuf {
+        self.init_file
+            .parent()
+            .map(|p| p.join(name))
+            .unwrap_or_else(|| PathBuf::from(name))
+    }
+
+    /// Whether `path` is one of the settings files (by canonical
+    /// path when both exist, else by spelling): the save-reload
+    /// trigger for settings edits.
+    pub fn is_settings_toml(&self, path: &Path) -> bool {
+        fn norm(p: &Path) -> PathBuf {
+            std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+        }
+        let target = norm(path);
+        SETTINGS_TOML_NAMES
+            .iter()
+            .any(|name| norm(&self.settings_path(name)) == target)
     }
 
     pub fn ensure_dirs(&self) -> Result<(), String> {
@@ -663,308 +927,8 @@ pub fn save_window_state(path: &Path, state: &WindowState) -> Result<(), String>
     std::fs::write(path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// A `:config <name>` channel of an `init.org` settings file.
-///
-/// Every `#+begin_src toml` block belongs to exactly one channel:
-/// blocks without `:config` are the *root* channel and hold plain
-/// keys only; a named channel holds that config's tables. Blocks of
-/// the same channel merge in file order, so one table type may span
-/// several blocks — and keys of one channel can never leak into
-/// another channel's tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigChannel {
-    Root,
-    Keybindings,
-    AgendaCommands,
-    CaptureTemplates,
-    Todo,
-    SyntaxAliases,
-}
-
-/// The channel names accepted after `:config`, for error messages.
-const CHANNEL_NAMES: &str = "keybindings, agenda_commands, capture_templates, todo, syntax_aliases";
-
-impl ConfigChannel {
-    fn from_name(name: &str) -> Option<ConfigChannel> {
-        match name {
-            "keybindings" => Some(ConfigChannel::Keybindings),
-            "agenda_commands" => Some(ConfigChannel::AgendaCommands),
-            "capture_templates" => Some(ConfigChannel::CaptureTemplates),
-            "todo" => Some(ConfigChannel::Todo),
-            "syntax_aliases" => Some(ConfigChannel::SyntaxAliases),
-            _ => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            ConfigChannel::Root => "root",
-            ConfigChannel::Keybindings => "keybindings",
-            ConfigChannel::AgendaCommands => "agenda_commands",
-            ConfigChannel::CaptureTemplates => "capture_templates",
-            ConfigChannel::Todo => "todo",
-            ConfigChannel::SyntaxAliases => "syntax_aliases",
-        }
-    }
-
-    /// The top-level TOML table this channel holds (the root of a
-    /// dotted header such as `agenda_command.parts`), for the
-    /// root-block strictness check.
-    fn table(self) -> Option<&'static str> {
-        match self {
-            ConfigChannel::Root => None,
-            ConfigChannel::Keybindings => Some("keybinding"),
-            ConfigChannel::AgendaCommands => Some("agenda_command"),
-            ConfigChannel::CaptureTemplates => Some("capture_templates"),
-            ConfigChannel::Todo => Some("todo"),
-            ConfigChannel::SyntaxAliases => Some("syntax_aliases"),
-        }
-    }
-
-    fn channel_for_table(table: &str) -> Option<ConfigChannel> {
-        [
-            ConfigChannel::Keybindings,
-            ConfigChannel::AgendaCommands,
-            ConfigChannel::CaptureTemplates,
-            ConfigChannel::Todo,
-            ConfigChannel::SyntaxAliases,
-        ]
-        .into_iter()
-        .find(|c| c.table() == Some(table))
-    }
-}
-
-/// If `line` is a TOML table header — `[name]` or `[[name]]` with a
-/// bare-key path (dots for sub-tables) and nothing after the closing
-/// bracket but optional whitespace/comment — its `(is_array, name)`.
-/// Array-continuation lines such as `[1, 2]` do not qualify: their
-/// content is not a key path.
-fn table_header(line: &str) -> Option<(bool, String)> {
-    let t = line.trim().strip_prefix('[')?;
-    let double = t.starts_with('[');
-    let rest = if double { &t[1..] } else { t };
-    let close = rest.find(if double { "]]" } else { "]" })?;
-    let name = rest[..close].trim();
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
-        return None;
-    }
-    let after = rest[close + if double { 2 } else { 1 }..].trim();
-    if !after.is_empty() && !after.starts_with('#') {
-        return None;
-    }
-    Some((double, name.to_string()))
-}
-
-/// One scanned channel: the merged lines of all its blocks (file
-/// order) and the file line of its first `#+begin_src`.
-struct ChannelBuf {
-    channel: ConfigChannel,
-    first_line: usize,
-    text: String,
-}
-
-/// Split an `init.org` document into the root channel (all untagged
-/// `#+begin_src toml` blocks, merged) and one buffer per used `:config`
-/// channel (its blocks merged in file order). Non-toml src blocks
-/// (`#+begin_example` included) and all other text are ignored. A
-/// table header in a root block is refused right away: it would
-/// swallow every following plain key into its table.
-fn scan_config_blocks(text: &str, path: &Path) -> Result<(String, Vec<ChannelBuf>), ConfigError> {
-    let mut root = String::new();
-    let mut channels: Vec<ChannelBuf> = Vec::new();
-    let mut in_toml = false;
-    let mut active: Option<(ConfigChannel, usize)> = None;
-    for (i, line) in text.lines().enumerate() {
-        let file_line = i + 1;
-        let lower = line.trim().to_lowercase();
-        if !in_toml {
-            if let Some(begin_rest) = lower.strip_prefix("#+begin_src") {
-                let mut tokens = begin_rest.split_whitespace();
-                if tokens.next() == Some("toml") {
-                    // `:config <name>` (or `:config=<name>`); the first
-                    // occurrence wins, other Org header arguments are
-                    // ignored.
-                    let mut channel = ConfigChannel::Root;
-                    while let Some(tok) = tokens.next() {
-                        let value: String = if let Some(v) = tok.strip_prefix(":config=") {
-                            v.to_string()
-                        } else if tok == ":config" {
-                            match tokens.next() {
-                                Some(v) => v.to_string(),
-                                None => {
-                                    return Err(ConfigError::plain(format!(
-                                        "cannot parse {}: :config on line {file_line} has no channel name; valid channels: {CHANNEL_NAMES}",
-                                        path.display()
-                                    )));
-                                }
-                            }
-                        } else {
-                            continue;
-                        };
-                        channel = ConfigChannel::from_name(&value).ok_or_else(|| {
-                            ConfigError::plain(format!(
-                                "cannot parse {}: unknown config channel \"{}\" on line {file_line}; valid channels: {CHANNEL_NAMES}",
-                                path.display(),
-                                value
-                            ))
-                        })?;
-                        break;
-                    }
-                    in_toml = true;
-                    active = Some((channel, file_line));
-                }
-            }
-            continue;
-        }
-        if lower.starts_with("#+end_src") {
-            in_toml = false;
-            active = None;
-            continue;
-        }
-        let (channel, first_line) = active.expect("in_toml is only set together with a channel");
-        if channel == ConfigChannel::Root {
-            if let Some((array, name)) = table_header(line) {
-                let open = if array { "[[" } else { "[" };
-                let close = if array { "]]" } else { "]" };
-                let root_name = name.split('.').next().unwrap_or(&name);
-                return Err(match ConfigChannel::channel_for_table(root_name) {
-                    Some(ch) => ConfigError::plain(format!(
-                        "cannot parse {}: table {open}{name}{close} on line {file_line} must live in a '#+begin_src toml :config {}' block; root blocks hold plain keys only",
-                        path.display(),
-                        ch.name()
-                    )),
-                    None => ConfigError::plain(format!(
-                        "cannot parse {}: unknown table {open}{name}{close} on line {file_line}; valid tables: [[keybinding]] (:config keybindings), [[agenda_command]] (:config agenda_commands), [[capture_templates]] (:config capture_templates), [[todo]] (:config todo), [syntax_aliases] (:config syntax_aliases)",
-                        path.display()
-                    )),
-                });
-            }
-            root.push_str(line);
-            root.push('\n');
-        } else if let Some(buf) = channels.iter_mut().find(|b| b.channel == channel) {
-            buf.text.push_str(line);
-            buf.text.push('\n');
-        } else {
-            channels.push(ChannelBuf {
-                channel,
-                first_line,
-                text: format!("{line}\n"),
-            });
-        }
-    }
-    Ok((root, channels))
-}
-
-/// One `:config` channel document: its single table field. Strict,
-/// so a wrong table or a stray plain key inside the channel is an
-/// error naming the field, not a confusing type mismatch.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeybindingsChannel {
-    #[serde(rename = "keybinding", alias = "keybindings", default)]
-    keybindings: Vec<KeybindingCfg>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AgendaCommandsChannel {
-    #[serde(rename = "agenda_command", default)]
-    agenda_commands: Vec<AgendaCommandCfg>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CaptureTemplatesChannel {
-    #[serde(default)]
-    capture_templates: Vec<CaptureTemplateCfg>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TodoChannel {
-    #[serde(default)]
-    todo: Vec<orgpaper_core::config::TodoSequenceCfg>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SyntaxAliasesChannel {
-    #[serde(default)]
-    syntax_aliases: std::collections::BTreeMap<String, String>,
-}
-
-/// The display pair for a channel-document parse failure: the summary
-/// names the channel and its block's first file line (a toml
-/// line/column would point into the channel document, not the file).
-fn channel_error(path: &Path, buf: &ChannelBuf, e: &toml::de::Error) -> ConfigError {
-    let message: String = e.message().split_whitespace().collect::<Vec<_>>().join(" ");
-    ConfigError {
-        summary: format!(
-            "cannot parse {}: :config {} block (line {}): {message}",
-            path.display(),
-            buf.channel.name(),
-            buf.first_line
-        ),
-        detail: format!(
-            "cannot parse {}: :config {} block (starting at line {}): {e}",
-            path.display(),
-            buf.channel.name(),
-            buf.first_line
-        ),
-    }
-}
-
-/// Parse an `init.org` settings document: the untagged blocks into
-/// the plain [`AppConfig`] keys, each `:config` channel into its
-/// tables. `path` names the document in diagnostics.
-pub fn parse_init_org(text: &str, path: &Path) -> Result<AppConfig, ConfigError> {
-    let (root, channels) = scan_config_blocks(text, path)?;
-    let mut cfg: AppConfig = if root.trim().is_empty() {
-        AppConfig::default()
-    } else {
-        toml::from_str(&root).map_err(|e| toml_config_error(path, &root, &e))?
-    };
-    for buf in &channels {
-        match buf.channel {
-            ConfigChannel::Keybindings => {
-                let doc: KeybindingsChannel =
-                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
-                cfg.keybindings = doc.keybindings;
-            }
-            ConfigChannel::AgendaCommands => {
-                let doc: AgendaCommandsChannel =
-                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
-                cfg.agenda_commands = doc.agenda_commands;
-            }
-            ConfigChannel::CaptureTemplates => {
-                let doc: CaptureTemplatesChannel =
-                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
-                cfg.capture_templates = doc.capture_templates;
-            }
-            ConfigChannel::Todo => {
-                let doc: TodoChannel =
-                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
-                if !doc.todo.is_empty() {
-                    cfg.core.todo = doc.todo;
-                }
-            }
-            ConfigChannel::SyntaxAliases => {
-                let doc: SyntaxAliasesChannel =
-                    toml::from_str(&buf.text).map_err(|e| channel_error(path, buf, &e))?;
-                cfg.syntax_aliases = doc.syntax_aliases;
-            }
-            ConfigChannel::Root => {}
-        }
-    }
-    Ok(cfg)
-}
-
 /// Header written at the top of a freshly created `pinned.txt`.
-pub const PINNED_FILE_HEADER: &str = "# Pinned files, one path per line. This list is merged after the\n# pinned_docs list from init.org (init pins first, in their written\n# order, then these, in file order; duplicates keep the first).\n# A line starting with '- ' removes a pin that comes from init.org.\n# Blank lines and lines starting with # are ignored. ~ is expanded.\n";
+pub const PINNED_FILE_HEADER: &str = "# Pinned files, one path per line. This list is merged after the\n# pinned_docs list from sidebar.toml (sidebar pins first, in their written\n# order, then these, in file order; duplicates keep the first).\n# A line starting with '- ' removes a pin that comes from sidebar.toml.\n# Blank lines and lines starting with # are ignored. ~ is expanded.\n";
 
 /// Compare two pin paths spelling-insensitively: tilde-expanded,
 /// made absolute against `base` when relative, and canonicalized
@@ -1014,17 +978,17 @@ pub fn parse_pinned_file(text: &str, base_dir: &Path) -> (Vec<PathBuf>, Vec<Path
     (pins, excludes)
 }
 
-/// Effective pinned list: `init.org` pins first (in their written
+/// Effective pinned list: `sidebar.toml` pins first (in their written
 /// order), then `pinned.txt` pins (in file order), minus `- `
 /// exclusions, duplicates keeping the first occurrence.
 pub fn merged_pinned_docs(
-    init_pins: &[PathBuf],
+    sidebar_pins: &[PathBuf],
     file_pins: &[PathBuf],
     excludes: &[PathBuf],
     base_dir: &Path,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for p in init_pins.iter().chain(file_pins.iter()) {
+    for p in sidebar_pins.iter().chain(file_pins.iter()) {
         if excludes.iter().any(|e| same_pin_path(e, p, base_dir)) {
             continue;
         }
@@ -1036,7 +1000,7 @@ pub fn merged_pinned_docs(
     out
 }
 
-/// Read and merge the pinned list for `loc` against the `init.org`
+/// Read and merge the pinned list for `loc` against the `sidebar.toml`
 /// pins (`cfg_pinned`, already tilde-expanded by the config load).
 pub fn effective_pinned_docs(loc: &Locations, cfg_pinned: &[PathBuf]) -> Vec<PathBuf> {
     let base = loc
@@ -1050,13 +1014,13 @@ pub fn effective_pinned_docs(loc: &Locations, cfg_pinned: &[PathBuf]) -> Vec<Pat
 }
 
 /// Apply one pin/unpin to `pinned.txt` content (pure): pinning
-/// appends a plain line (unless `init.org` already pins the path,
+/// appends a plain line (unless `sidebar.toml` already pins the path,
 /// in which case any `- ` exclusion is just dropped); unpinning
-/// drops the plain line and, for paths pinned from `init.org`,
+/// drops the plain line and, for paths pinned from `sidebar.toml`,
 /// appends a `- ` exclusion so the unpin survives the merge.
 pub fn apply_pin_change(
     text: &str,
-    init_pins: &[PathBuf],
+    sidebar_pins: &[PathBuf],
     path: &Path,
     pinned: bool,
     base_dir: &Path,
@@ -1083,12 +1047,14 @@ pub fn apply_pin_change(
         };
         Some((neg, p))
     };
-    let in_init = init_pins.iter().any(|p| same_pin_path(p, path, base_dir));
+    let in_sidebar = sidebar_pins
+        .iter()
+        .any(|p| same_pin_path(p, path, base_dir));
     if pinned {
         lines.retain(
             |l| !matches!(line_path(l), Some((true, p)) if same_pin_path(&p, path, base_dir)),
         );
-        if !in_init
+        if !in_sidebar
             && !lines.iter().any(
                 |l| matches!(line_path(l), Some((false, p)) if same_pin_path(&p, path, base_dir)),
             )
@@ -1099,7 +1065,7 @@ pub fn apply_pin_change(
         lines.retain(
             |l| !matches!(line_path(l), Some((false, p)) if same_pin_path(&p, path, base_dir)),
         );
-        if in_init
+        if in_sidebar
             && !lines.iter().any(
                 |l| matches!(line_path(l), Some((true, p)) if same_pin_path(&p, path, base_dir)),
             )
@@ -1115,11 +1081,11 @@ pub fn apply_pin_change(
 }
 
 /// Pin or unpin `path` in the runtime pinned list file, returning
-/// the new effective (merged) pinned list. `init_pins` is the
-/// current `pinned_docs` list from `init.org`.
+/// the new effective (merged) pinned list. `sidebar_pins` is the
+/// current `pinned_docs` list from `sidebar.toml`.
 pub fn set_pin(
     loc: &Locations,
-    init_pins: &[PathBuf],
+    sidebar_pins: &[PathBuf],
     path: &Path,
     pinned: bool,
 ) -> Result<Vec<PathBuf>, String> {
@@ -1131,13 +1097,13 @@ pub fn set_pin(
         .unwrap_or_else(|| PathBuf::from("."));
     let existed = loc.pinned_file.exists();
     let text = std::fs::read_to_string(&loc.pinned_file).unwrap_or_default();
-    let mut new_text = apply_pin_change(&text, init_pins, path, pinned, &base);
+    let mut new_text = apply_pin_change(&text, sidebar_pins, path, pinned, &base);
     if !existed {
         new_text = format!("{PINNED_FILE_HEADER}{new_text}");
     }
     std::fs::write(&loc.pinned_file, &new_text)
         .map_err(|e| format!("cannot write {}: {e}", loc.pinned_file.display()))?;
-    Ok(effective_pinned_docs(loc, init_pins))
+    Ok(effective_pinned_docs(loc, sidebar_pins))
 }
 
 /// Render an embedded minijinja template. A template failure is a
@@ -1152,11 +1118,9 @@ fn render_embedded(template: &str, ctx: &minijinja::Value) -> String {
     tmpl.render(ctx).expect("embedded template renders")
 }
 
-/// Render the settings Org file from the embedded template
-/// (`templates/init.org.j2`). The template carries the default
-/// values as literals; the only substituted variable is the
-/// version, so the example shown by `M-x org-paper-show-init-example`
-/// is byte-identical to a freshly generated `init.org`.
+/// Render the settings brochure from the embedded template
+/// (`templates/init.org.j2`): prose plus one transclude per
+/// settings file. The only substituted variable is the version.
 pub fn render_init_org() -> String {
     render_embedded(
         INIT_ORG_TEMPLATE,
@@ -1164,7 +1128,7 @@ pub fn render_init_org() -> String {
     )
 }
 
-/// Write the settings Org file from [`render_init_org`] (first run).
+/// Write the settings brochure from [`render_init_org`].
 pub fn save_init_org(loc: &Locations) -> Result<(), String> {
     loc.ensure_dirs()?;
     std::fs::write(&loc.init_file, render_init_org())
@@ -1256,38 +1220,120 @@ pub fn load_config(loc: &Locations) -> Result<AppConfig, String> {
 
 /// Like [`load_config`], but keeps the full diagnostic alongside the
 /// one-line summary (see [`ConfigError`]).
+///
+/// Missing settings files (and the `init.org` brochure) are written
+/// from their embedded defaults first, best-effort: a file that
+/// cannot be written still parses from its template text, so the
+/// shipped values (capture templates, keybindings, syntax aliases)
+/// apply. An existing `init.org` still in the old settings format
+/// (it carries TOML source blocks) is replaced by the brochure; its
+/// values are not carried over (pre-v1, no migration).
 pub fn load_config_detailed(loc: &Locations) -> Result<AppConfig, ConfigError> {
+    loc.ensure_dirs().map_err(ConfigError::plain)?;
     if loc.init_file.exists() {
-        let text = std::fs::read_to_string(&loc.init_file).map_err(|e| {
-            ConfigError::plain(format!("cannot read {}: {e}", loc.init_file.display()))
-        })?;
-        return parse_init_org(&text, &loc.init_file);
+        let legacy = std::fs::read_to_string(&loc.init_file).is_ok_and(|text| {
+            text.lines().any(|l| {
+                l.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("#+begin_src toml")
+            })
+        });
+        if legacy {
+            let _ = save_init_org(loc);
+        }
+    } else {
+        let _ = save_init_org(loc);
     }
-    // First run: materialize init.org from the embedded template so
-    // users have an editable, documented example in the config
-    // directory, then parse it back: the file is the config, and
-    // values the template ships (capture templates, keybindings,
-    // syntax aliases) must apply from this first launch already.
-    // (No legacy config.toml migration: there is no released version
-    // with existing user configs yet.)
-    let text = render_init_org();
-    let _ = save_init_org(loc);
-    Ok(parse_init_org(&text, &loc.init_file).unwrap_or_default())
-}
-
-/// Legacy TOML writer (kept for tests/backcompat; the primary store is
-/// now `init.org` via [`save_init_org`]).
-pub fn save_config(loc: &Locations, cfg: &AppConfig) -> Result<(), String> {
-    loc.ensure_dirs()?;
-    let body = toml::to_string_pretty(cfg).map_err(|e| format!("cannot serialize config: {e}"))?;
-    let text =
-        format!("# Org Paper configuration (generated defaults — edit and restart).\n{body}");
-    std::fs::write(&loc.config_file, text)
-        .map_err(|e| format!("cannot write {}: {e}", loc.config_file.display()))
-}
-
-pub fn toml_path() -> PathBuf {
-    Locations::default().config_file
+    for file in SETTINGS_FILES {
+        let path = loc.settings_path(file.name);
+        if !path.exists() {
+            let _ = std::fs::write(&path, file.template);
+        }
+    }
+    let mut cfg = AppConfig::default();
+    for file in SETTINGS_FILES {
+        let path = loc.settings_path(file.name);
+        let text = if path.exists() {
+            std::fs::read_to_string(&path)
+                .map_err(|e| ConfigError::plain(format!("cannot read {}: {e}", path.display())))?
+        } else {
+            // The write above failed (unwritable config dir): fall
+            // back to the template text so defaults still apply.
+            file.template.to_string()
+        };
+        match file.name {
+            "appearance.toml" => {
+                let f: AppearanceCfg = parse_settings_file(&text, &path)?;
+                cfg.theme = f.theme;
+            }
+            "sidebar.toml" => {
+                let f: SidebarCfg = parse_settings_file(&text, &path)?;
+                cfg.org_dir = f.org_dir;
+                cfg.startup_doc = f.startup_doc;
+                cfg.find_file_dir = f.find_file_dir;
+                cfg.pinned_docs = f.pinned_docs;
+                cfg.recent_files = f.recent_files;
+            }
+            "editor.toml" => {
+                let f: EditorCfg = parse_settings_file(&text, &path)?;
+                cfg.line_numbers = f.line_numbers;
+            }
+            "behavior.toml" => {
+                let f: BehaviorCfg = parse_settings_file(&text, &path)?;
+                cfg.core.org_log_done = f.org_log_done;
+                cfg.core.deadline_warning_days = f.deadline_warning_days;
+                cfg.core.future_repeats = f.future_repeats;
+                cfg.core.agenda_dedup = f.agenda_dedup;
+                cfg.core.agenda_span = f.agenda_span;
+                cfg.core.log_into_drawer = f.log_into_drawer;
+                cfg.core.log_state_time = f.log_state_time;
+                cfg.core.stuck_match = f.stuck_match;
+                cfg.core.stuck_next = f.stuck_next;
+                cfg.core.tag_inheritance = f.tag_inheritance;
+                cfg.core.tags_exclude_from_inheritance = f.tags_exclude_from_inheritance;
+                cfg.core.align_tags_column = f.align_tags_column;
+                cfg.core.log_repeat = f.log_repeat;
+                cfg.core.clock_out_when_done = f.clock_out_when_done;
+                cfg.core.fold_drawers = f.fold_drawers;
+                cfg.core.todo_hierarchical_statistics = f.todo_hierarchical_statistics;
+                cfg.core.checkbox_hierarchical_statistics = f.checkbox_hierarchical_statistics;
+            }
+            "keybindings.toml" => {
+                let f: KeybindingsFileCfg = parse_settings_file(&text, &path)?;
+                cfg.keymap_profile = f.keymap_profile;
+                cfg.keybindings = f.keybindings;
+            }
+            "spell.toml" => {
+                let f: SpellCfg = parse_settings_file(&text, &path)?;
+                cfg.spell_languages = f.spell_languages;
+                cfg.spell_path = f.spell_path;
+                cfg.spell_save_languages = f.spell_save_languages;
+            }
+            "agenda.toml" => {
+                let f: AgendaFileCfg = parse_settings_file(&text, &path)?;
+                cfg.agenda_files = f.agenda_files;
+                cfg.agenda_commands = f.agenda_commands;
+            }
+            "todo.toml" => {
+                let f: TodoFileCfg = parse_settings_file(&text, &path)?;
+                cfg.core.priority_default = f.priority_default;
+                if !f.todo.is_empty() {
+                    cfg.core.todo = f.todo;
+                }
+            }
+            "capture.toml" => {
+                let f: CaptureFileCfg = parse_settings_file(&text, &path)?;
+                cfg.capture_id = f.capture_id;
+                cfg.capture_templates = f.capture_templates;
+            }
+            "syntax.toml" => {
+                let f: SyntaxFileCfg = parse_settings_file(&text, &path)?;
+                cfg.syntax_aliases = f.syntax_aliases;
+            }
+            _ => unreachable!("registry names are matched exhaustively above"),
+        }
+    }
+    Ok(cfg)
 }
 
 pub fn path_is_org(p: &Path) -> bool {
@@ -1361,12 +1407,14 @@ mod tests {
             enchant_dir: dir.join("enchant"),
         };
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            &loc.init_file,
-            "#+begin_src toml\nthis is not = toml\n#+end_src\n",
-        )
-        .unwrap();
+        std::fs::write(loc.settings_path("editor.toml"), "this is not = toml\n").unwrap();
         let err = load_config_detailed(&loc).unwrap_err();
+        // The summary names the broken file, not a merged document.
+        assert!(
+            err.summary.contains("editor.toml"),
+            "summary: {}",
+            err.summary
+        );
         // Summary is a single echo-ready line with the position and
         // the short message; detail keeps the full snippet.
         assert!(!err.summary.contains('\n'), "summary: {}", err.summary);
@@ -1400,8 +1448,8 @@ mod tests {
         };
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            &loc.init_file,
-            "#+begin_src toml\norg_dir = \"/tmp/my-org\"\npinned_docs = [\"/tmp/my-org/index.org\"]\n#+end_src\n",
+            loc.settings_path("sidebar.toml"),
+            "org_dir = \"/tmp/my-org\"\npinned_docs = [\"/tmp/my-org/index.org\"]\n",
         )
         .unwrap();
         let loaded = load_config(&loc).unwrap();
@@ -1428,8 +1476,16 @@ mod tests {
         assert!(loc.init_file.exists());
         let text = std::fs::read_to_string(&loc.init_file).unwrap();
         assert!(text.contains("#+title:"), "{text}");
-        assert!(text.contains("org_dir"), "{text}");
-        assert!(text.contains("#+begin_src toml"), "{text}");
+        // The brochure transcludes every settings file and holds
+        // no TOML blocks of its own.
+        for name in SETTINGS_TOML_NAMES {
+            assert!(
+                text.contains(&format!("#+transclude: [[file:./{name}][{name}]]")),
+                "{name} missing from brochure:\n{text}"
+            );
+            assert!(loc.settings_path(name).exists(), "{name} not generated");
+        }
+        assert!(!text.contains("#+begin_src toml"), "{text}");
         assert_eq!(cfg.org_dir, AppConfig::default().org_dir);
         // The first load parses the just-written template back, so
         // the values it ships apply from the first launch: the two
@@ -1461,22 +1517,21 @@ mod tests {
             welcome_file: dir.join("welcome.org"),
             pinned_file: dir.join("pinned.txt"),
         };
-        // The generated file carries the editable `[syntax_aliases]`
-        // table shipped by the template.
-        save_init_org(&loc).unwrap();
-        let text = std::fs::read_to_string(&loc.init_file).unwrap();
+        // The generated syntax.toml carries the editable
+        // `[syntax_aliases]` table shipped by the template.
+        let loaded = load_config(&loc).unwrap();
+        let text = std::fs::read_to_string(loc.settings_path("syntax.toml")).unwrap();
         assert!(text.contains("[syntax_aliases]"), "{text}");
         assert!(text.contains("\"emacs-lisp\" = \"lisp\""), "{text}");
-        let loaded = load_config(&loc).unwrap();
         assert_eq!(
             loaded.syntax_aliases.get("emacs-lisp").map(String::as_str),
             Some("lisp")
         );
-        // A hand-written channel block is the whole table: entries
+        // A hand-written syntax.toml is the whole table: entries
         // not listed there simply do not exist (no code defaults).
         std::fs::write(
-            &loc.init_file,
-            "#+begin_src toml :config syntax_aliases\n[syntax_aliases]\nmylang = \"lisp\"\n#+end_src\n",
+            loc.settings_path("syntax.toml"),
+            "[syntax_aliases]\nmylang = \"lisp\"\n",
         )
         .unwrap();
         let loaded = load_config(&loc).unwrap();
@@ -1489,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn init_org_blocks_merge_and_parse() {
+    fn settings_files_merge_into_one_config() {
         let dir = std::env::temp_dir().join(format!("orgpaper-init-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1503,18 +1558,49 @@ mod tests {
             pinned_file: dir.join("pinned.txt"),
         };
         std::fs::write(
-            &loc.init_file,
-            "#+TITLE: Org Paper settings\n\n* Theme\n#+begin_src toml\ntheme = \"graphite\"\n#+end_src\n\n* Files\n#+begin_src toml\norg_dir = \"/tmp/my-org\"\n#+end_src\n\n#+begin_src python\nignored = true\n#+end_src\n",
+            loc.settings_path("appearance.toml"),
+            "theme = \"graphite\"\n",
         )
         .unwrap();
+        std::fs::write(
+            loc.settings_path("sidebar.toml"),
+            "org_dir = \"/tmp/my-org\"\n",
+        )
+        .unwrap();
+        std::fs::write(loc.settings_path("behavior.toml"), "agenda_dedup = false\n").unwrap();
         let cfg = load_config(&loc).unwrap();
         assert_eq!(cfg.org_dir, PathBuf::from("/tmp/my-org"));
         assert!(matches!(cfg.theme, ThemeChoice::Graphite));
-        // Rendered template round-trips through the parser.
-        let rendered = render_init_org();
-        let reparsed =
-            parse_init_org(&rendered, Path::new("init.org")).expect("rendered config parses");
-        assert_eq!(reparsed.org_dir, AppConfig::default().org_dir);
+        assert!(!cfg.core.agenda_dedup);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_init_org_is_replaced_by_the_brochure() {
+        let dir = std::env::temp_dir().join(format!("orgpaper-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let loc = Locations {
+            config_file: dir.join("config.toml"),
+            init_file: dir.join("init.org"),
+            index_db: dir.join("index.sqlite"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
+            welcome_file: dir.join("welcome.org"),
+            pinned_file: dir.join("pinned.txt"),
+        };
+        std::fs::write(
+            &loc.init_file,
+            "#+begin_src toml\ntheme = \"graphite\"\n#+end_src\n",
+        )
+        .unwrap();
+        let cfg = load_config(&loc).unwrap();
+        // The old blocks are ignored (no migration) and the file
+        // becomes the brochure; settings come from the TOML files.
+        assert!(matches!(cfg.theme, ThemeChoice::Paper));
+        let text = std::fs::read_to_string(&loc.init_file).unwrap();
+        assert!(text.contains("#+transclude:"), "{text}");
+        assert!(!text.contains("#+begin_src toml"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1531,47 +1617,46 @@ mod tests {
     }
 
     #[test]
-    fn rendered_init_org_shape_and_roundtrip() {
+    fn generated_brochure_and_settings_roundtrip() {
         let rendered = render_init_org();
-        // Header + save hint use C-x C-s (not C-c C-s).
         assert!(
             rendered.contains("#+title: Org Paper settings"),
             "{rendered}"
         );
         assert!(rendered.contains("#+version:"), "{rendered}");
-        assert!(
-            rendered.contains("org-paper-show-init-example"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("=C-x C-s="), "{rendered}");
-        assert!(!rendered.contains("C-c C-s"), "{rendered}");
-        assert!(
-            rendered.contains("Edit the =toml= blocks and save the file to apply your changes"),
-            "{rendered}"
-        );
-        // Home-relative defaults use ~, not a baked $HOME.
-        assert!(rendered.contains("org_dir = \"~/org\""), "{rendered}");
-        assert!(rendered.contains("find_file_dir = \"~/\""), "{rendered}");
-        // The template ships two active keybindings (the Emacs
-        // defaults) plus commented examples to uncomment.
-        assert!(rendered.contains("# [[keybinding]]"), "{rendered}");
-        // Every config table lives in a tagged channel block.
-        for tag in [
-            ":config keybindings",
-            ":config agenda_commands",
-            ":config todo",
-            ":config capture_templates",
-            ":config syntax_aliases",
-        ] {
+        // The brochure holds no settings: one transclude per file.
+        assert!(!rendered.contains("#+begin_src toml"), "{rendered}");
+        for name in SETTINGS_TOML_NAMES {
             assert!(
-                rendered.contains(&format!("#+begin_src toml {tag}")),
-                "{tag}"
+                rendered.contains(&format!(
+                    "#+transclude: [[file:./{name}][{name}]] :src toml"
+                )),
+                "{name} missing from brochure:\n{rendered}"
             );
         }
-        // The rendered file parses back to exactly the shipped
-        // values: this template is the config, there are no
-        // code-side defaults for the channel tables.
-        let reparsed = parse_init_org(&rendered, Path::new("init.org")).unwrap();
+        // Home-relative defaults use ~, not a baked $HOME.
+        let sidebar = SETTINGS_FILES
+            .iter()
+            .find(|f| f.name == "sidebar.toml")
+            .unwrap()
+            .template;
+        assert!(sidebar.contains("org_dir = \"~/org\""), "{sidebar}");
+        assert!(sidebar.contains("find_file_dir = \"~/\""), "{sidebar}");
+        // The generated settings files parse back to exactly the
+        // shipped values on a first load.
+        let dir =
+            std::env::temp_dir().join(format!("orgpaper-cfg-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let loc = Locations {
+            config_file: dir.join("config.toml"),
+            init_file: dir.join("init.org"),
+            index_db: dir.join("index.sqlite"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
+            welcome_file: dir.join("welcome.org"),
+            pinned_file: dir.join("pinned.txt"),
+        };
+        let reparsed = load_config(&loc).unwrap();
         assert_eq!(reparsed.keybindings.len(), 2);
         assert_eq!(reparsed.keybindings[0].command, "toggle-agenda");
         assert_eq!(reparsed.keybindings[0].keys.as_slice(), ["C-c a"]);
@@ -1601,6 +1686,7 @@ mod tests {
                 .map(String::as_str),
             Some("lisp")
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1627,184 +1713,98 @@ mod tests {
         assert!(bad.is_err());
     }
 
-    // The reported failure: a [[keybinding]] table before the other
-    // keys made them land inside the table ("unknown field
-    // agenda_dedup ..."). With channels the tables are isolated:
-    // plain keys of later blocks stay root keys.
-    #[test]
-    fn root_keys_after_a_channel_table_stay_root() {
-        let text = "#+begin_src toml\nkeymap_profile = \"emacs\"\n#+end_src\n\n#+begin_src toml :config keybindings\n[[keybinding]]\ncommand = \"org-todo\"\nkeys = \"C-c C-t\"\n#+end_src\n\n#+begin_src toml\nagenda_dedup = false\nspell_languages = [\"en\"]\n#+end_src\n";
-        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
-        assert_eq!(cfg.keybindings.len(), 1);
-        assert!(!cfg.core.agenda_dedup);
-        assert_eq!(cfg.spell_languages.len(), 1);
+    fn temp_locations(label: &str) -> (PathBuf, Locations) {
+        let dir = std::env::temp_dir().join(format!("orgpaper-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let loc = Locations {
+            config_file: dir.join("config.toml"),
+            init_file: dir.join("init.org"),
+            index_db: dir.join("index.sqlite"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
+            welcome_file: dir.join("welcome.org"),
+            pinned_file: dir.join("pinned.txt"),
+        };
+        (dir, loc)
     }
 
     #[test]
-    fn root_table_headers_are_errors_naming_the_channel() {
-        let path = Path::new("init.org");
-        // [[keybinding]] in an untagged block: error with the channel
-        // hint and the file line of the header.
-        let err = parse_init_org(
-            "#+begin_src toml\norg_dir = \"/tmp/x\"\n\n[[keybinding]]\ncommand = \"org-todo\"\nkeys = \"C-c C-t\"\n#+end_src\n",
-            path,
-        )
-        .unwrap_err();
-        assert!(
-            err.summary.contains(":config keybindings"),
-            "{}",
-            err.summary
-        );
-        assert!(err.summary.contains("line 4"), "{}", err.summary);
-        // A single-bracket table behaves the same.
-        let err =
-            parse_init_org("#+begin_src toml\n[syntax_aliases]\n#+end_src\n", path).unwrap_err();
-        assert!(
-            err.summary.contains(":config syntax_aliases"),
-            "{}",
-            err.summary
-        );
-        // A dotted header points at its parent's channel.
-        let err =
-            parse_init_org("#+begin_src toml\n[[todo.keywords]]\n#+end_src\n", path).unwrap_err();
-        assert!(err.summary.contains(":config todo"), "{}", err.summary);
-        // An unknown table lists the valid ones.
-        let err =
-            parse_init_org("#+begin_src toml\n[[keybindingg]]\n#+end_src\n", path).unwrap_err();
-        assert!(err.summary.contains("unknown table"), "{}", err.summary);
-        assert!(err.summary.contains("keybinding"), "{}", err.summary);
-    }
-
-    #[test]
-    fn keybinding_channel_blocks_merge_in_file_order() {
-        // Several blocks of one channel concatenate in file order;
-        // prose outside blocks is never config.
-        let text = "#+begin_src toml\norg_dir = \"/tmp/x\"\n#+end_src\n\n#+begin_src toml :config keybindings\n[[keybinding]]\ncommand = \"org-todo\"\nkeys = \"C-c C-t\"\n#+end_src\n\nSome prose [[keybinding]] outside any block.\n\n#+begin_src toml :config keybindings\n[[keybinding]]\ncommand = \"save-buffer\"\nkeys = [\"C-x C-s\", \"M-s\"]\noverride = true\n#+end_src\n";
-        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
-        assert_eq!(cfg.org_dir, PathBuf::from("/tmp/x"));
-        assert_eq!(cfg.keybindings.len(), 2);
-        assert_eq!(cfg.keybindings[0].command, "org-todo");
-        assert_eq!(cfg.keybindings[1].command, "save-buffer");
-        assert!(cfg.keybindings[1].r#override);
-        // The plural alias works inside a channel too.
-        let cfg = parse_init_org(
-            "#+begin_src toml :config keybindings\n[[keybindings]]\ncommand = \"undo\"\nkeys = \"C-x u\"\n#+end_src\n",
-            Path::new("init.org"),
-        )
-        .unwrap();
-        assert_eq!(cfg.keybindings.len(), 1);
-        // #+begin_example blocks are not config, even when tagged.
-        let cfg = parse_init_org(
-            "#+begin_example toml :config keybindings\n[[keybinding]]\ncommand = \"org-todo\"\nkeys = \"C-c C-t\"\n#+end_example\n",
-            Path::new("init.org"),
-        )
-        .unwrap();
-        assert!(cfg.keybindings.is_empty());
-    }
-
-    #[test]
-    fn unknown_config_channel_is_an_error() {
-        let path = Path::new("init.org");
-        let err = parse_init_org(
-            "#+begin_src toml :config widgets\n[[keybinding]]\n#+end_src\n",
-            path,
-        )
-        .unwrap_err();
-        assert!(
-            err.summary.contains("unknown config channel"),
-            "{}",
-            err.summary
-        );
-        assert!(err.summary.contains("widgets"), "{}", err.summary);
-        // :config without a channel name.
-        let err = parse_init_org("#+begin_src toml :config\n#+end_src\n", path).unwrap_err();
-        assert!(err.summary.contains("no channel name"), "{}", err.summary);
-        // The `:config=name` form works.
-        let cfg = parse_init_org(
-            "#+begin_src toml :config=keybindings\n[[keybinding]]\ncommand = \"undo\"\nkeys = \"C-x u\"\n#+end_src\n",
-            path,
-        )
-        .unwrap();
-        assert_eq!(cfg.keybindings.len(), 1);
-    }
-
-    #[test]
-    fn wrong_content_inside_a_channel_is_an_error() {
-        let path = Path::new("init.org");
-        // A table of another channel: the strict single-field document
-        // names the channel and its block line.
-        let err = parse_init_org(
-            "#+begin_src toml :config keybindings\n[[agenda_command]]\nkey = \"d\"\ntype = \"todo\"\n#+end_src\n",
-            path,
-        )
-        .unwrap_err();
-        assert!(
-            err.summary.contains(":config keybindings"),
-            "{}",
-            err.summary
-        );
-        assert!(err.summary.contains("line 1"), "{}", err.summary);
-        // A stray plain key inside a channel block.
-        let err = parse_init_org(
-            "#+begin_src toml :config keybindings\norg_dir = \"/tmp/x\"\n[[keybinding]]\ncommand = \"undo\"\nkeys = \"C-x u\"\n#+end_src\n",
-            path,
-        )
-        .unwrap_err();
+    fn unknown_key_in_a_settings_file_is_an_error_naming_the_file() {
+        let (dir, loc) = temp_locations("cfg-wrongfile");
+        // org_dir belongs in sidebar.toml, not behavior.toml.
+        std::fs::write(loc.settings_path("behavior.toml"), "org_dir = \"/tmp/x\"\n").unwrap();
+        let err = load_config_detailed(&loc).unwrap_err();
+        assert!(err.summary.contains("behavior.toml"), "{}", err.summary);
         assert!(err.summary.contains("org_dir"), "{}", err.summary);
+        // A table of another area's file is likewise refused.
+        std::fs::write(loc.settings_path("behavior.toml"), "# fixed\n").unwrap();
+        std::fs::write(
+            loc.settings_path("keybindings.toml"),
+            "keymap_profile = \"emacs\"\n\n[[agenda_command]]\nkey = \"d\"\n",
+        )
+        .unwrap();
+        let err = load_config_detailed(&loc).unwrap_err();
+        assert!(err.summary.contains("keybindings.toml"), "{}", err.summary);
+        assert!(err.summary.contains("agenda_command"), "{}", err.summary);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn channel_parts_span_blocks_of_the_same_channel() {
-        // [[agenda_command.parts]] in a separate block attaches to
-        // its parent: the channel's blocks merge in file order.
-        let text = "#+begin_src toml :config agenda_commands\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n#+end_src\n\n#+begin_src toml :config agenda_commands\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n#+end_src\n";
-        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
-        assert_eq!(cfg.agenda_commands.len(), 1);
-        assert_eq!(cfg.agenda_commands[0].parts.len(), 1);
-    }
-
-    #[test]
-    fn todo_and_capture_channels_replace_the_defaults() {
-        let text = "#+begin_src toml :config todo\n[[todo]]\nactive = [\"WAIT\"]\ndone = [\"DONE\"]\n#+end_src\n\n#+begin_src toml :config capture_templates\n[[capture_templates]]\nkey = \"t\"\nname = \"Mine\"\nfile = \"inbox.org\"\ntemplate = \"* TODO %?\"\n#+end_src\n";
-        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
+    fn todo_and_capture_files_replace_the_defaults() {
+        let (dir, loc) = temp_locations("cfg-todocap");
+        // priority_default alone: the core default sequences stay.
+        std::fs::write(loc.settings_path("todo.toml"), "priority_default = \"A\"\n").unwrap();
+        let cfg = load_config(&loc).unwrap();
+        assert_eq!(cfg.core.priority_default, 'A');
+        assert_eq!(cfg.core.todo, CoreConfig::default().todo);
+        // A [[todo]] table replaces the sequences wholesale.
+        std::fs::write(
+            loc.settings_path("todo.toml"),
+            "[[todo]]\nactive = [\"WAIT\"]\ndone = [\"DONE\"]\n",
+        )
+        .unwrap();
+        let cfg = load_config(&loc).unwrap();
         assert_eq!(cfg.core.todo.len(), 1);
         assert_eq!(cfg.core.todo[0].active, vec!["WAIT".to_string()]);
-        assert_eq!(cfg.capture_templates.len(), 1);
-        assert_eq!(cfg.capture_templates[0].name, "Mine");
-        // An empty todo channel keeps the core default sequences:
-        // the channel only overrides.
-        let cfg = parse_init_org(
-            "#+begin_src toml :config todo\n# nothing yet\n#+end_src\n",
-            Path::new("init.org"),
-        )
-        .unwrap();
-        assert_eq!(cfg.core.todo, CoreConfig::default().todo);
-        // Empty capture/syntax channels are just empty: those
-        // tables have no code-side defaults, init.org is the config.
-        let cfg = parse_init_org(
-            "#+begin_src toml :config capture_templates\n# nothing yet\n#+end_src\n\n#+begin_src toml :config syntax_aliases\n# nothing yet\n#+end_src\n",
-            Path::new("init.org"),
-        )
-        .unwrap();
+        assert_eq!(cfg.core.priority_default, 'B');
+        // An empty capture.toml is just empty: the generated file
+        // carried the shipped templates, a hand-emptied one has none.
+        std::fs::write(loc.settings_path("capture.toml"), "# nothing yet\n").unwrap();
+        let cfg = load_config(&loc).unwrap();
         assert!(cfg.capture_templates.is_empty());
-        assert!(cfg.syntax_aliases.is_empty());
-        // The syntax_aliases channel is the whole map.
-        let cfg = parse_init_org(
-            "#+begin_src toml :config syntax_aliases\n[syntax_aliases]\nmylang = \"lisp\"\n#+end_src\n",
-            Path::new("init.org"),
+        assert_eq!(cfg.capture_id, "off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agenda_parts_attach_within_agenda_toml() {
+        let f: AgendaFileCfg = toml::from_str(
+            "[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n",
         )
         .unwrap();
+        assert_eq!(f.agenda_commands.len(), 1);
+        assert_eq!(f.agenda_commands[0].parts.len(), 1);
         assert_eq!(
-            cfg.syntax_aliases.get("mylang").map(String::as_str),
-            Some("lisp")
+            f.agenda_commands[0].parts[0].name.as_deref(),
+            Some("Waiting")
         );
-        assert!(!cfg.syntax_aliases.contains_key("emacs-lisp"));
+        // The generated agenda.toml (commented example only) has
+        // no commands and the default agenda files.
+        let template = SETTINGS_FILES
+            .iter()
+            .find(|f| f.name == "agenda.toml")
+            .unwrap()
+            .template;
+        let f: AgendaFileCfg = toml::from_str(template).unwrap();
+        assert!(f.agenda_commands.is_empty());
+        assert_eq!(f.agenda_files, default_agenda_files());
     }
 
     #[test]
     fn behavior_keys_follow_the_documented_table_order() {
         // The order is the table in `templates/init.org.j2`
-        // (* Behavior); keep the rendered block and the table in sync.
+        // (* Behavior); keep behavior.toml and the table in sync.
         let keys = [
             "org-log-done",
             "log_into_drawer",
@@ -1824,7 +1824,17 @@ mod tests {
             "todo_hierarchical_statistics",
             "checkbox_hierarchical_statistics",
         ];
-        let rendered = render_init_org();
+        // Leading newline so the first key (at the template's
+        // start, with no header comment) matches the `\nkey =`
+        // search below like every other key.
+        let rendered = format!(
+            "\n{}",
+            SETTINGS_FILES
+                .iter()
+                .find(|f| f.name == "behavior.toml")
+                .unwrap()
+                .template
+        );
         let mut last = 0usize;
         for key in keys {
             // The commented-out default form counts for this key.
@@ -1859,13 +1869,13 @@ mod tests {
     }
 
     #[test]
-    fn pinned_file_merges_after_init_pins() {
+    fn pinned_file_merges_after_sidebar_pins() {
         let base = PathBuf::from("/tmp");
         let init = vec![PathBuf::from("/a.org"), PathBuf::from("/b.org")];
         let text = "/c.org\n/a.org\n- /b.org\n# comment\n\n/d.org\n";
         let (pins, excludes) = parse_pinned_file(text, &base);
         let merged = merged_pinned_docs(&init, &pins, &excludes, &base);
-        // Init order first (b excluded), then file order, deduped.
+        // Sidebar order first (b excluded), then file order, deduped.
         assert_eq!(
             merged,
             vec![
@@ -1877,11 +1887,11 @@ mod tests {
         // Pinning a new path appends one plain line.
         let text2 = apply_pin_change(text, &init, Path::new("/e.org"), true, &base);
         assert!(text2.contains("/e.org"), "{text2}");
-        // Unpinning an init pin adds an exclusion, keeps everybody else.
+        // Unpinning a sidebar pin adds an exclusion, keeps everybody else.
         let text3 = apply_pin_change(text, &init, Path::new("/a.org"), false, &base);
         assert!(text3.contains("- /a.org"), "{text3}");
         assert!(text3.contains("/c.org"), "{text3}");
-        // Re-pinning an excluded init pin drops the exclusion only.
+        // Re-pinning an excluded sidebar pin drops the exclusion only.
         let text4 = apply_pin_change(&text3, &init, Path::new("/a.org"), true, &base);
         assert!(!text4.contains("- /a.org"), "{text4}");
     }
@@ -1909,7 +1919,7 @@ mod tests {
             text.contains(&format!("#+version: {}", env!("CARGO_PKG_VERSION"))),
             "{text}"
         );
-        // Pinned via pinned.txt (init.org itself untouched).
+        // Pinned via pinned.txt (no settings file is rewritten).
         let effective = effective_pinned_docs(&loc, &cfg.pinned_docs);
         assert_eq!(effective, vec![welcome.clone()]);
         // Idempotent: a user-edited welcome.org is never overwritten.
@@ -1921,17 +1931,20 @@ mod tests {
 
     #[test]
     fn agenda_commands_parse_block_and_upcoming() {
-        let text = "#+begin_src toml\norg_dir = \"/tmp/opencode/agenda-manual-test/org\"\nagenda_files = [\"inbox.org\", \"projects.org\"]\nagenda_span = \"week\"\n#+end_src\n\n#+begin_src toml :config agenda_commands\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n#+end_src\n";
-        let cfg = parse_init_org(text, Path::new("init.org")).unwrap();
+        let text = "agenda_files = [\"inbox.org\", \"projects.org\"]\n\n[[agenda_command]]\nkey = \"d\"\nname = \"My day\"\ntype = \"block\"\n\n[[agenda_command.parts]]\ntype = \"agenda\"\nspan = 1\nstart-day = \"today\"\n\n[[agenda_command.parts]]\ntype = \"tags-todo\"\nname = \"Work TODOs\"\nmatch = \"+work\"\n\n[[agenda_command.parts]]\ntype = \"todo\"\nname = \"Waiting\"\nmatch = \"WAIT\"\n\n[[agenda_command]]\nkey = \"u\"\nname = \"Upcoming 30d\"\ntype = \"upcoming\"\nspan = 30\n";
+        let cfg: AgendaFileCfg = toml::from_str(text).unwrap();
         let keys: Vec<&str> = cfg.agenda_commands.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(keys, vec!["d", "u"], "{:?}", cfg.agenda_commands);
         assert_eq!(cfg.agenda_commands[0].parts.len(), 3);
         assert_eq!(cfg.agenda_commands[0].display_name(), "My day");
         assert_eq!(cfg.agenda_commands[1].typ, "upcoming");
+        assert_eq!(
+            cfg.agenda_files,
+            vec![PathBuf::from("inbox.org"), PathBuf::from("projects.org")]
+        );
         // The shipped template carries only a commented agenda
-        // example, so it parses to no custom commands.
-        let reparsed = parse_init_org(&render_init_org(), Path::new("init.org")).unwrap();
-        assert!(reparsed.agenda_commands.is_empty());
+        // example, so it parses to no custom commands (covered
+        // against the generated file in the roundtrip test).
     }
 
     #[test]

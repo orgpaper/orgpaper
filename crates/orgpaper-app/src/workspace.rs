@@ -553,7 +553,7 @@ impl WorkspaceView {
             find_base_dir: dirs_home(),
             find_base_shared: Arc::new(std::sync::Mutex::new(dirs_home())),
             org_display_root: lex_abs(&service.config().org_dir),
-            // Effective pins: init.org list merged with pinned.txt.
+            // Effective pins: sidebar.toml list merged with pinned.txt.
             pinned: service.pinned_docs(),
             recent: Vec::new(),
             // Buffers (like Pinned) start expanded.
