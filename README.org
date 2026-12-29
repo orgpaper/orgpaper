@@ -93,8 +93,8 @@ The application embeds subsetted Iosevka Aile and Iosevka Term Curly faces, rena
 | File                             | Written when                     | Purpose                                                              |
 |----------------------------------+----------------------------------+----------------------------------------------------------------------|
 | =config_dir/orgpaper/*.toml=     | startup, when missing            | settings, one file per area; recreated with defaults when deleted     |
-| =config_dir/orgpaper/init.org=   | first launch, if missing         | settings brochure: prose plus a transclude of every =*.toml= file     |
-| =data_dir/orgpaper/welcome.org=   | first launch, if missing        | welcome document; pinned in the sidebar, never rewritten afterwards   |
+| =config_dir/orgpaper/init.org=   | first launch, if missing; regenerated when its =#+version:= is older | settings brochure: prose plus a transclude of every =*.toml= file     |
+| =data_dir/orgpaper/welcome.org=   | first launch, if missing; regenerated when its =#+version:= is older        | welcome document; pinned in the sidebar, rewritten in place on a version change   |
 | =config_dir/orgpaper/pinned.txt= | sidebar pin changes in the UI    | pinned files, merged after the =pinned_docs= setting                  |
 | =data_dir/orgpaper/frecency.tsv= | file opens and directory navigation | frecency ranking used to sort =C-x C-f=, =M-x= and other candidates (commands, files, directories) |
 | =data_dir/orgpaper/window-state.toml= | window resizes and maximizes | main window size (and maximized state) restored on the next launch |

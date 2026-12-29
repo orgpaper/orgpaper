@@ -1135,6 +1135,47 @@ pub fn save_init_org(loc: &Locations) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", loc.init_file.display()))
 }
 
+/// Parse a dotted version ("0.12.0") into a comparable numeric
+/// tuple. `None` for anything else, so a malformed version never
+/// counts as older.
+fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.trim().split('.');
+    let major = parts.next()?.trim().parse().ok()?;
+    let minor = parts.next()?.trim().parse().ok()?;
+    let patch = parts.next()?.trim().parse().ok()?;
+    // Exactly three numeric components; anything else (a suffix,
+    // extra dots) is not a version this check understands.
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Whether the text of a generated Org file (`init.org`,
+/// `welcome.org`) was written by an older version: it carries a
+/// `#+version:` line older than the running one. Text without a
+/// parsable version line (the user's own file, or a file from
+/// before the line was introduced) is not outdated.
+fn org_text_is_outdated(text: &str) -> bool {
+    let current = parse_version(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0));
+    text.lines().any(|line| {
+        line.trim_start()
+            .to_ascii_lowercase()
+            .strip_prefix("#+version:")
+            .and_then(parse_version)
+            .is_some_and(|written| written < current)
+    })
+}
+
+/// Whether the generated Org file at `path` should be regenerated:
+/// its `#+version:` line is older than the running version. A
+/// missing file or one without the line is not outdated; the
+/// callers create missing files and keep the line-less case as the
+/// user's own.
+fn generated_org_is_outdated(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| org_text_is_outdated(&text))
+}
+
 /// First-run welcome document, written to the data directory when
 /// `init.org` is first created and pinned (in `pinned.txt`) so a new
 /// user finds a guided tour in the sidebar. It is not opened
@@ -1225,24 +1266,34 @@ pub fn load_config(loc: &Locations) -> Result<AppConfig, String> {
 /// from their embedded defaults first, best-effort: a file that
 /// cannot be written still parses from its template text, so the
 /// shipped values (capture templates, keybindings, syntax aliases)
-/// apply. An existing `init.org` still in the old settings format
-/// (it carries TOML source blocks) is replaced by the brochure; its
-/// values are not carried over (pre-v1, no migration).
+/// apply. The generated Org files follow the app version: an
+/// existing `init.org` in the old settings format (it carries TOML
+/// source blocks) or one carrying an older `#+version:` is replaced
+/// by the brochure, and its values are not carried over (pre-v1, no
+/// migration). An existing `welcome.org` carrying an older
+/// `#+version:` is regenerated in place; a file the user replaced
+/// (no version line) is left alone.
 pub fn load_config_detailed(loc: &Locations) -> Result<AppConfig, ConfigError> {
     loc.ensure_dirs().map_err(ConfigError::plain)?;
-    if loc.init_file.exists() {
-        let legacy = std::fs::read_to_string(&loc.init_file).is_ok_and(|text| {
+    if !loc.init_file.exists() {
+        let _ = save_init_org(loc);
+    } else {
+        let replace = std::fs::read_to_string(&loc.init_file).is_ok_and(|text| {
             text.lines().any(|l| {
                 l.trim_start()
                     .to_ascii_lowercase()
                     .starts_with("#+begin_src toml")
-            })
+            }) || org_text_is_outdated(&text)
         });
-        if legacy {
+        if replace {
             let _ = save_init_org(loc);
         }
-    } else {
-        let _ = save_init_org(loc);
+    }
+    // `welcome.org` follows the version like the brochure does, but
+    // is only refreshed when it exists: creating and pinning it is
+    // the first-run path (see [`ensure_first_run_files`]).
+    if generated_org_is_outdated(&loc.welcome_file) {
+        let _ = std::fs::write(&loc.welcome_file, welcome_org());
     }
     for file in SETTINGS_FILES {
         let path = loc.settings_path(file.name);
@@ -1926,6 +1977,81 @@ mod tests {
         std::fs::write(&welcome, "mine\n").unwrap();
         ensure_first_run_files(&loc, &cfg).unwrap();
         assert_eq!(std::fs::read_to_string(&welcome).unwrap(), "mine\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_version_compares_numerically() {
+        assert_eq!(parse_version("0.9.0"), Some((0, 9, 0)));
+        assert_eq!(parse_version(" 1.2.3 "), Some((1, 2, 3)));
+        // Numeric order, not lexicographic.
+        assert!(parse_version("0.9.0") < parse_version("0.10.0"));
+        assert_eq!(parse_version("not-a-version"), None);
+        assert_eq!(parse_version("0.12"), None);
+        assert_eq!(parse_version("0.12.0.1"), None);
+    }
+
+    #[test]
+    fn org_text_outdated_follows_the_running_version() {
+        let current = env!("CARGO_PKG_VERSION");
+        assert!(org_text_is_outdated("#+version: 0.0.1\n"));
+        // The keyword is matched case-insensitively.
+        assert!(org_text_is_outdated("#+VERSION: 0.0.1\n"));
+        assert!(!org_text_is_outdated(&format!("#+version: {current}\n")));
+        // A newer file (an app downgrade) is not overwritten.
+        assert!(!org_text_is_outdated("#+version: 999.0.0\n"));
+        // No version line, or an unparsable one: left alone.
+        assert!(!org_text_is_outdated("#+title: mine\n"));
+        assert!(!org_text_is_outdated("#+version: not-a-version\n"));
+    }
+
+    #[test]
+    fn generated_org_files_refresh_when_their_version_is_older() {
+        let dir = std::env::temp_dir().join(format!("orgpaper-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let loc = Locations {
+            config_file: dir.join("config.toml"),
+            init_file: dir.join("init.org"),
+            index_db: dir.join("index.sqlite"),
+            spell_personal_dir: dir.join("spell"),
+            enchant_dir: dir.join("enchant"),
+            welcome_file: dir.join("welcome.org"),
+            pinned_file: dir.join("pinned.txt"),
+        };
+        let current = env!("CARGO_PKG_VERSION");
+        // Both files come from an older version.
+        std::fs::write(
+            &loc.init_file,
+            "#+title: Org Paper settings\n#+version: 0.0.1\n\nold brochure\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &loc.welcome_file,
+            "#+title: Welcome to Org Paper\n#+version: 0.0.1\n\nold tour\n",
+        )
+        .unwrap();
+        load_config(&loc).unwrap();
+        let init = std::fs::read_to_string(&loc.init_file).unwrap();
+        assert!(init.contains(&format!("#+version: {current}")), "{init}");
+        assert!(
+            init.contains("#+transclude: [[file:./appearance.toml][appearance.toml]]"),
+            "{init}"
+        );
+        let welcome = std::fs::read_to_string(&loc.welcome_file).unwrap();
+        assert!(
+            welcome.contains(&format!("#+version: {current}")),
+            "{welcome}"
+        );
+        assert!(!welcome.contains("old tour"), "{welcome}");
+        // A file carrying the running version is left alone, even
+        // when the user edited it.
+        let edited = format!("#+version: {current}\n\nmine\n");
+        std::fs::write(&loc.init_file, &edited).unwrap();
+        std::fs::write(&loc.welcome_file, &edited).unwrap();
+        load_config(&loc).unwrap();
+        assert_eq!(std::fs::read_to_string(&loc.init_file).unwrap(), edited);
+        assert_eq!(std::fs::read_to_string(&loc.welcome_file).unwrap(), edited);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
