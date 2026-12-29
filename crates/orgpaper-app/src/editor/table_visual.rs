@@ -306,6 +306,7 @@ pub(super) fn block_rel_key(block: BlockClass, line_start: usize) -> (u8, u8, i6
         BlockClass::CommentLine => (17, 0, 0),
         BlockClass::FootnoteDef { def_start } => (18, 0, def_start as i64 - line_start as i64),
         BlockClass::ClockLine => (19, 0, 0),
+        BlockClass::TranscludeHeader => (22, 0, 0),
     }
 }
 
@@ -1306,9 +1307,39 @@ pub(super) struct ImageLineInfo {
     pub(super) caption: Option<String>,
 }
 
+/// Display line height (pixels) of transclude block rows — shared by
+/// the layout estimate and the shaped visual.
+pub(super) const TRANS_LINE_HEIGHT: f32 = 20.0;
+
+/// One shaped display line of a transclude block. The gutter shows
+/// the line's own number in the target file (not the Org file's);
+/// `number == 0` marks the error line of an unreadable target (no
+/// number painted).
+pub(super) struct TransRow {
+    /// `None` for an empty line (nothing to shape or paint).
+    pub(super) shaped: Option<Rc<gpui::ShapedLine>>,
+    pub(super) width: f32,
+    pub(super) number: usize,
+}
+
+/// The read-only content of a `#+transclude:` block: shaped display
+/// lines inserted after the directive line's entry. The content is
+/// not buffer text — editing, search and saving never see it.
+pub(super) struct TranscludeVisual {
+    /// Index into `Decorations::transcludes`.
+    pub(super) block_idx: usize,
+    /// Directive line range (the block's anchor).
+    pub(super) anchor: usize,
+    pub(super) anchor_end: usize,
+    pub(super) rows: Vec<TransRow>,
+    pub(super) line_height: f32,
+    pub(super) height: f32,
+}
+
 pub(super) enum LayoutEntry {
     Text(TextVisual),
     Table(TableVisual),
+    Transclude(Rc<TranscludeVisual>),
     Image {
         src_line_start: usize,
         src_line_end: usize,
@@ -1340,6 +1371,7 @@ impl LayoutEntry {
                     .unwrap_or(tv.table_start);
                 (first, last)
             }
+            LayoutEntry::Transclude(tv) => (tv.anchor, tv.anchor_end),
             LayoutEntry::Image {
                 src_line_start,
                 src_line_end,
@@ -1352,6 +1384,7 @@ impl LayoutEntry {
         match self {
             LayoutEntry::Text(t) => t.height,
             LayoutEntry::Table(tv) => tv.row_heights.iter().sum::<f32>() + 8.0,
+            LayoutEntry::Transclude(tv) => tv.height,
             LayoutEntry::Image { bounds_h, .. } => *bounds_h,
         }
         .max(line_height_default * 0.0)

@@ -307,6 +307,85 @@ pub(super) fn keyword_segs(
     segs
 }
 
+/// `#+transclude:` directive line: key muted, the `[[file:…]]` link
+/// in the link style, the `:lines`/`:src` properties monospace muted.
+/// The link element follows the body-link rule: with a description
+/// the description is the link's name until the caret or selection
+/// touches the link, then the raw `[[file:…][desc]]` shows; without
+/// one the whole bracket link is the link's face (always visible —
+/// there is nothing to hide). The rest of the line stays raw (it is
+/// editable text; there are no other hidden markers).
+pub(super) fn transclude_header_segs(
+    ls: usize,
+    le: usize,
+    text: &str,
+    reveal: RevealCtx,
+) -> Vec<Seg> {
+    let mut segs = Vec::new();
+    let colon = text.find(':').unwrap_or(text.len());
+    let key_end = (colon + 1).min(text.len());
+    if key_end > 0 {
+        segs.push(Seg::plain(
+            ls,
+            ls + key_end,
+            &text[..key_end],
+            RunStyle::Muted,
+        ));
+    }
+    let rest_start = key_end;
+    if let Some((rel_start, rel_end)) = crate::transclude::link_span(&text[rest_start..]) {
+        let link_start = rest_start + rel_start;
+        let link_end = (rest_start + rel_end).min(le);
+        if link_start > rest_start {
+            segs.push(Seg::plain(
+                ls + rest_start,
+                ls + link_start,
+                &text[rest_start..link_start],
+                RunStyle::Muted,
+            ));
+        }
+        let link_text = &text[link_start..link_end];
+        let desc = crate::transclude::desc_span(link_text);
+        if let Some((ds, de)) = desc.filter(|_| !reveal.on_element(ls + link_start, ls + link_end))
+        {
+            // The description is the link's name; the brackets and
+            // path hide around it like a body link.
+            segs.push(Seg::hidden(ls + link_start, ls + link_start + ds));
+            segs.push(Seg::plain(
+                ls + link_start + ds,
+                ls + link_start + de,
+                &link_text[ds..de],
+                RunStyle::LinkText,
+            ));
+            segs.push(Seg::hidden(ls + link_start + de, ls + link_end));
+        } else {
+            // No description, or the caret reveals the raw link.
+            let style = if desc.is_some() {
+                RunStyle::LinkPathRaw
+            } else {
+                RunStyle::LinkText
+            };
+            segs.push(Seg::plain(ls + link_start, ls + link_end, link_text, style));
+        }
+        if link_end < text.len() {
+            segs.push(Seg::plain(
+                ls + link_end,
+                le,
+                &text[link_end..],
+                RunStyle::MetaMono,
+            ));
+        }
+    } else if rest_start < text.len() {
+        segs.push(Seg::plain(
+            ls + rest_start,
+            le,
+            &text[rest_start..],
+            RunStyle::MetaMono,
+        ));
+    }
+    segs
+}
+
 /// `#+call:name(args)` element line: callee name as a chip, rest meta.
 /// Visual only — babel execution is a non-goal in v1. Like the other
 /// chips, the name reveals raw when the caret is on the line (and in

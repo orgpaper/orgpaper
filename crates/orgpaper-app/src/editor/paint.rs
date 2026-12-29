@@ -106,7 +106,10 @@ pub(super) fn paint_layout(
     let scroll = view.scroll_y;
     let viewport_h = f32::from(bounds.bottom() - bounds.top());
     let caret = view.buffer.cursor();
-    let (sel_start, sel_end) = view.buffer.selection_range();
+    // An active virtual selection contributes its block's directive
+    // boundary, so the physical lines between the two endpoints stay
+    // highlighted while the block paints its own rows.
+    let (sel_start, sel_end) = view.effective_selection_range();
     let focused = view.focus_handle.is_focused(window);
     let theme = &view.theme;
     // Single caret rect per frame: entries only *propose* a rect;
@@ -144,6 +147,9 @@ pub(super) fn paint_layout(
         if cache.numbers_w > 0.0 {
             let num = match entry {
                 LayoutEntry::Text(t) => Some(t.line_idx + 1),
+                // Transclude blocks paint their rows' own target-file
+                // numbers inside the entry arm.
+                LayoutEntry::Transclude(_) => None,
                 other => view.line_number_at(other.src_range().0),
             };
             if let Some(num) = num {
@@ -257,6 +263,15 @@ pub(super) fn paint_layout(
                     .is_some_and(|s| s.tblfm_table_start(t.src_start).is_some())
             {
                 paint_recalc_button(view, t, entry_origin, cache.content_w, window, cx);
+            }
+            // Right-edge Open button on #+transclude: directive lines.
+            if !view.source_mode
+                && view
+                    .decorations
+                    .as_ref()
+                    .is_some_and(|d| d.transclude_at(t.src_start).is_some())
+            {
+                paint_open_button(view, t, entry_origin, cache.content_w, window, cx);
             }
         }
         match entry {
@@ -713,6 +728,9 @@ pub(super) fn paint_layout(
                     }
                 }
             }
+            LayoutEntry::Transclude(tv) => {
+                paint_transclude(view, tv, entry_origin, cache, window, cx);
+            }
         }
     }
     if focused {
@@ -903,6 +921,8 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Typed/IME text never lands in a transclude block (the
+        // content is display-only).
         self.last_was_kill = false;
         self.yank_span = None;
         self.mark_mode = false;

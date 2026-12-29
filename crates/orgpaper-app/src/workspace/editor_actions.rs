@@ -17,6 +17,15 @@ impl WorkspaceView {
     ) {
         let ed = self.focused_editor();
         let Some(link_ctx) = ed.update(cx, |e, _| e.link_context_at_caret()) else {
+            // A `#+transclude:` directive's file link opens its target
+            // like any link. Keyword values hold no CST objects, so
+            // `link_context_at_caret` never matches it: this is the
+            // shared fallback for RET, ctrl+click and the OpenLink
+            // menu item.
+            if let Some(path) = ed.update(cx, |e, _| e.transclude_link_target_at_caret()) {
+                ed.update(cx, |e, ecx| e.open_transclude_target(&path, ecx));
+                return;
+            }
             // Caret on a footnote reference/definition jumps between them.
             if let Some(target) = ed.update(cx, |e, _| e.footnote_target_at_caret()) {
                 ed.update(cx, |e, ecx| {
@@ -629,6 +638,12 @@ impl WorkspaceView {
             }
             EditorMenuAction::OpenLink => self.open_link_at_caret(window, cx),
             EditorMenuAction::CopyLinkAddress => self.copy_link_at_caret(cx),
+            EditorMenuAction::TranscludeOpen(path) => {
+                ed.update(cx, |e, ecx| e.open_transclude_target(&path, ecx));
+            }
+            EditorMenuAction::TranscludeCopy(anchor) => {
+                ed.update(cx, |e, ecx| e.copy_transclude_block(anchor, ecx));
+            }
             EditorMenuAction::CycleTodo => {
                 ed.update(cx, |e, ecx| e.cycle_todo_at_caret(ecx));
                 self.refresh_stats(cx);

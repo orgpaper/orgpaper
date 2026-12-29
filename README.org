@@ -130,6 +130,8 @@ The editor buffer stores plain text. Syntax highlighting and other visual change
 
 Org markers are hidden where possible and become visible when the caret moves over them. Wrapped lines are rendered by a custom GPUI element and =shape_text=. Editing operations return line-level changes, so only affected lines need to be repainted.
 
+=#+transclude:= directives render a target file's content below the directive line as read-only display lines (=:src= highlighting, =:lines A-B= ranges). The content is not part of the buffer: the caret never enters it — keyboard motion skips the block — while the mouse selects its lines and the copy commands (plus a right-click Open/Copy menu on the block) copy them; saving never writes it. The gutter shows the target file's own line numbers, TAB folds the block, and an Open button on the directive line opens Org targets in place (like =C-x C-f=; in =init.org=, in a split to the right) and other files with the system default handler. The =[[file:…]]= link itself opens its target on Ctrl+click, RET or the menu, like any link: a =[[file:…][desc]]= shows the description as the link's name until the caret reveals the raw link. See =docs/editor.org=.
+
 ** Org compatibility
 
 Org syntax and existing file contents are preserved wherever possible. Planning timestamps follow the canonical =DEADLINE=, =SCHEDULED=, =CLOSED= order.

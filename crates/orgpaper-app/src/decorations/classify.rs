@@ -27,6 +27,16 @@ pub(super) fn classify_line(
             },
             planning_segs(store, doc, ls, le, reveal, today),
         )
+    } else if store.transclude_lines.contains(&ls) {
+        // `#+transclude:` directive line: an editable Org line. Its
+        // target content renders below as read-only display lines
+        // (the editor's Transclude layout entry), never as buffer
+        // text. Checked before the keyword branch: orgcst classifies
+        // the line as a plain keyword.
+        (
+            BlockClass::TranscludeHeader,
+            transclude_header_segs(ls, le, line_text, reveal),
+        )
     } else if store.src_header_lines.contains_key(&ls) {
         (
             BlockClass::SrcHeader,

@@ -11,6 +11,10 @@ The file is written in Org syntax, like the rest of the project documentation (=
 
 ** [[compare:v0.11.0...HEAD][Unreleased]]
 
+*** Added
+
+- =#+transclude:= directives (org-transclusion syntax): =#+transclude: [[file:path]]= with =:src lang= and =:lines A-B= properties (1-based, inclusive; open ends allowed). The target file's content renders below the directive line as read-only display lines with syntax highlighting and occupies no line of the file itself. The caret never enters a block — keyboard motion skips it — while the mouse selects its lines (drag, Shift+click, double-click for the line, triple-click for the block) and the copy commands, plus a right-click Open/Copy menu on the block, copy them. The gutter shows the target file's own line numbers, TAB on the directive line folds the block, and an unreadable target renders as a single =cannot read …= line. An Open button at the directive line's right edge opens Org targets in place like find-file does (=init.org= opens them in a split to the right) and other files with the system default handler. The =[[file:…]]= link behaves like any link: Ctrl+hover shows a pointer, and Ctrl+click, RET and the menu's Open item open the target. A =[[file:…][desc]]= shows the description as the link's name until the caret touches the link, then the raw bracket link appears. External changes to a target re-render the block on the next rebuild. Only =file:= links are supported; the rest of the org-transclusion vocabulary is in =DEFERRED.org=.
+
 *** Changed
 
 - The first-run =welcome.org= is written to =data_dir/orgpaper/= (=XDG_DATA_HOME/orgpaper= on Linux) instead of next to =init.org= in the configuration directory. On macOS the path is unchanged: =config_dir= and =data_dir= are both =~/Library/Application Support= there. Files generated earlier keep working; the old copy in the configuration directory is left in place (pre-v1, no migration).

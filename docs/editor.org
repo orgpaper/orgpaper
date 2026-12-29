@@ -28,6 +28,7 @@ Markers are hidden Typora-style and revealed when the caret or selection touches
 | =HorizontalRule=            | 5+ dashes only (text test, not CST)                                | faint empty line (hidden unless reveal-all) |
 | =Keyword=                   | every =#+KEY:= line except =#+TITLE:=                                | key muted, value mono muted; `#+RESULTS:` gets a chip |
 | =TitleKeyword=              | =#+TITLE:= lines                                                     | key muted, value in heading style (bold, heading ink); whole line at the second-level heading size |
+| =TranscludeHeader=          | =#+transclude:= directive lines                                      | whole line mono at the src-body size; key muted, =[[file:…]]= link-styled (a =[desc]= shows as the link's name, the raw link at the caret), properties mono muted; the rest always raw (editable text); right-edge Open button; foldable (see Transclusion) |
 | =GreaterBlock= / =CenterBlock= | quote/center/special/verse block lines                            | left bar + 12px indent; begin line is a label chip (` Note `, warning/tip colored) only while the caret is outside the block (raw `#+begin_…` inside), end line mono raw text at meta size; center lines centered in live mode only (no bar); foldable |
 | =CommentBlock=              | =#+BEGIN_COMMENT= … =#+END_COMMENT=                                 | header like src; body muted mono            |
 | =ExportBlock=               | =#+BEGIN_EXPORT= … =#+END_EXPORT=                                   | header like src; body highlighted like src (raw, never exported) |
@@ -89,6 +90,7 @@ x₂ and α and see note¹ text        (click/RET on the ¹ jumps to [fn:1])
 | Fold indicators (heading/drawer/src)                    | fold / unfold                                                   | Full - drawers start folded by default (config); =:VISIBILITY:= honored at load; =#+STARTUP: overview/folded= folds every heading, =content/showall/showeverything= opens all and suppresses the drawer default, other values ignored |
 | Table row/column icons                                  | insert/delete row or column                                     | Full (core structural ops)                                                                        |
 | #+TBLFM: right-edge Recalculate button                  | apply that formula line only                                    | Full; hidden in source mode and on lines reaching the right edge                                  |
+| #+transclude: right-edge Open button                    | open the target: system default handler, or a split right in =init.org= | Full; hidden in source mode and on lines reaching the right edge                            |
 
 * Entry IDs (=org-id=)
 
@@ -121,9 +123,30 @@ Languages that resolve to no grammar (and have no working alias) fall back to th
 
 The alias table lives in =init.org= under /Syntax highlighting/ as a =syntax_aliases= table (Org language name = grammar name, e.g. =emacs-lisp = "lisp"=); edit it and save to apply. Most short forms already resolve as grammar file extensions (=rs=, =py=, =js=, =ts= etc) and need no entry. Unresolved highlights are memoized per (language, block text), so typing inside one code block re-highlights only that block, not every block in the buffer.
 
+* Transclusion
+
+=#+transclude:= directives (org-transclusion syntax) render a target file's content below the directive line as read-only display lines:
+
+#+begin_example
+#+transclude: [[file:./todo.toml]] :src toml
+#+transclude: [[file:./main.rs]] :lines 5-30 :src rust
+#+end_example
+
+- The content is not buffer text: it is never saved, searched, spell-checked or indexed, and it occupies no physical line (the line after the directive keeps its own number).
+- :src names the highlighting language; without it the target's file extension picks one (=toml=, =rs=, …), else the lines render plain. =:lines A-B= transcludes a 1-based inclusive range; open ends (=A-=, =-B=) and a bare =A= are allowed.
+- Only =file:= links are supported (v1); a directive-looking line inside a block body (src, export, comment, latex, drawer, fixed width) is body text, not a directive.
+- The =[[file:…]]= link behaves like any link: Ctrl+hover shows a pointer, and Ctrl+click, RET and the menu's Open item open the target (the same opener as the right-edge button). A =[[file:…][desc]]= shows =desc= as the link's name until the caret or selection touches the link, then the raw =[[file:…][desc]]= appears.
+- The caret never enters a block: keyboard motion skips it — =C-n= from the directive line lands on the next real line, =C-p= from the line below the block lands on the directive line. Navigation never edits the buffer; a new line after a directive is ordinary editing of the directive's own lines. The mouse selects the display lines (drag, Shift+click, double-click for the line, triple-click for the block); the copy commands (M-w / C-w in the emacs profile, Ctrl-C / Ctrl-X in the system profile) and the block's right-click menu copy the selection or the whole block. The buffer is never modified by any of this. The gutter shows the target file's own line numbers when line numbers are on — italic and muted, distinct from the Org file's upright faint numbers.
+- Right-click on a block: a minimal Open / Copy menu (Copy takes the active selection when it touches the block, else the whole block).
+- An unreadable target renders as a single muted =cannot read …= line. External changes to the target re-render on the next decorations rebuild (a stat-stamp check per build; the file content is read through a per-path cache).
+- TAB on the directive line folds the block (the directive line stays, chevron and "…" chip as for other folds).
+- The right-edge Open button opens the target by type: an Org target replaces the current buffer like find-file (=C-x C-f=) does — the old buffer stays alive with its edits; =init.org= opens it in a split to the right instead (the settings brochure is edited in place); any other file goes to the system default handler, like the Files menu's "Open externally".
+
+Limits (globs, =id:= links, search options, the remaining org-transclusion properties, recursive Org parsing of targets, wrapping of long lines) are in =DEFERRED.org=.
+
 * Folding
 
-Subtree, drawer, src/example and greater-block folds (quote, center, special, verse, comment, export, dynamic) exist as =FoldRange=s and toggle at the caret (TAB = =org-cycle=); the begin line stays visible as the label/header chip. Footnote definitions do not fold.
+Subtree, drawer, src/example, greater-block (quote, center, special, verse, comment, export, dynamic) and transclude folds exist as =FoldRange=s and toggle at the caret (TAB = =org-cycle=); the begin line stays visible as the label/header chip. Footnote definitions do not fold. A transclude fold hides the display lines only; the directive line keeps its own fold chevron.
 
 * Spelling
 

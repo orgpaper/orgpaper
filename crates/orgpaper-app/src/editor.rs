@@ -159,6 +159,8 @@ mod spell;
 mod tables;
 mod view;
 mod visual;
+mod vnav;
+use vnav::*;
 
 /// Bitmask of caches that need rebuilding: LAYOUT, DECORATIONS, SYNTAX.
 /// Each consumer clears its own flag when it refreshes, enabling partial
@@ -259,6 +261,11 @@ pub struct EditorView {
     last_caret: usize,
     last_sel: (usize, usize),
     last_click: Option<(Instant, usize, u8)>,
+    /// Like [`Self::last_click`], for clicks on transclude block
+    /// content (separate counter: block clicks key on the directive
+    /// anchor plus display line; the anchor alone is also a real
+    /// buffer offset).
+    last_trans_click: Option<(Instant, (usize, usize), u8)>,
     goal_x: Option<f32>,
     /// Symbolic column (grapheme count from line start) for vertical
     /// motion; preserved across consecutive Up/Down like Emacs goal
@@ -326,6 +333,27 @@ pub struct EditorView {
     /// scroll_y seen at the last render, to wake the thumb on
     /// programmatic scroll changes (caret reveal, PageUp/Down).
     sb_seen_scroll: f32,
+    /// Selection endpoints inside transclude blocks (display-only
+    /// content; the buffer caret never sits here, keyboard motion
+    /// skips blocks). `vcaret` is the point end, `vanchor` the mark
+    /// end — either may be real (the buffer's own anchor/head). Set by
+    /// mouse drag / shift+click / select-clicks only.
+    vcaret: Option<crate::transclude::VPos>,
+    /// Virtual selection mark end (same shape as [`Self::vcaret`]).
+    vanchor: Option<crate::transclude::VPos>,
+    /// True while a virtual selection is active: the user dragged or
+    /// shift/click-selected inside blocks. A passive mousedown point
+    /// (no drag) sets the endpoints but not this — nothing is painted
+    /// or copied until the selection is active.
+    vselect: bool,
+    /// Cached transclude target reads (stat stamp + content), keyed
+    /// by path: an unchanged file is not re-read on every decorations
+    /// rebuild; an external edit re-reads on the next check.
+    trans_read_cache: crate::transclude::TransReadCache,
+    /// Shaped transclude block visuals keyed by (anchor, content
+    /// hash): an unchanged target is not re-shaped per frame; a
+    /// re-read or theme change misses.
+    transclude_visual_cache: HashMap<(usize, u64), Rc<TranscludeVisual>>,
 }
 
 #[cfg(test)]

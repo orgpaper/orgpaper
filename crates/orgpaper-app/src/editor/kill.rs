@@ -148,6 +148,17 @@ impl EditorView {
 
     /// C-w: kill the current region.
     pub fn kill_region(&mut self, cx: &mut Context<Self>) {
+        // Cutting read-only (virtual) content copies it to the kill
+        // ring and the clipboard but deletes nothing.
+        if self.vselect {
+            if let Some(text) = self.virtual_selection_text().filter(|t| !t.is_empty()) {
+                ring_push(text.clone(), self.last_was_kill);
+                set_clipboard(cx, &text);
+                self.last_was_kill = true;
+            }
+            cx.notify();
+            return;
+        }
         let (a, b) = self.buffer.selection_range();
         if a < b {
             self.kill_range(a, b, cx);
@@ -157,6 +168,24 @@ impl EditorView {
     /// M-w: copy the current region to the kill ring (and clipboard),
     /// then deactivate the mark (selection collapses to point).
     pub fn copy_region(&mut self, cx: &mut Context<Self>) {
+        // An active selection touching transclude blocks copies the
+        // display text (virtual lines join with newlines).
+        if self.vselect
+            && let Some(text) = self.virtual_selection_text()
+        {
+            if !text.is_empty() {
+                ring_push(text.clone(), false);
+                set_clipboard(cx, &text);
+            }
+            self.last_was_kill = false;
+            self.yank_span = None;
+            self.mark_mode = false;
+            // Like the real branch below, copying deactivates the
+            // (virtual) mark.
+            self.clear_virtual();
+            cx.notify();
+            return;
+        }
         let (a, b) = self.buffer.selection_range();
         if a < b {
             let text = self.buffer.slice_to_string(a..b);

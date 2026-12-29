@@ -5,6 +5,18 @@
 
 This file lists features that are not yet supported or are planned for later versions, together with what is needed to add them.
 
+** Transclusion
+
+=#+transclude:= renders a target file as read-only display lines (see =docs/editor.org=). Not supported yet:
+
+- Glob patterns and multiple files in one directive: a single =file:= link only.
+- =id:= links and search options (=:heading=, =::regexp=): plain =file:= paths only.
+- The remaining org-transclusion properties (=:level=, =:only-contents=, =:end=, =:thing-at-point=, =:exclude-elements=).
+- Recursive Org parsing of the target: any target renders as text with syntax highlighting, never as an Org document.
+- Soft wrapping of long transcluded lines: they clip at the right edge instead.
+- Transcluded text is not part of the buffer, so search, spellcheck and the index never see it.
+- Cutting a selection that includes transcluded content copies it but deletes nothing (the content is read-only).
+
 ** Org keywords and file settings
 
 - =#+SETUPFILE:= TODO sequences are merged (setup chains are resolved by the service with cycle protection and a depth cap), but =#+TAGS:=, =#+PRIORITIES:=, =#+FILETAGS:= and =#+PROPERTY:= declarations inside setup files are not merged yet. Define those globally in =init.org= meanwhile.

@@ -179,6 +179,7 @@ pub(super) fn build_layout(
         Text,
         Table,
         Image,
+        Transclude,
     }
     struct PhaseEntry {
         kind: PhaseKind,
@@ -190,6 +191,8 @@ pub(super) fn build_layout(
         height: f32,
         shape_key: Option<(u64, u64, u32)>,
         image: Option<ImageLineInfo>,
+        /// `Decorations::transcludes` index for `PhaseKind::Transclude`.
+        block_idx: Option<usize>,
     }
 
     let caret = view.buffer.cursor();
@@ -229,10 +232,63 @@ pub(super) fn build_layout(
                     height,
                     shape_key: None,
                     image: None,
+                    block_idx: None,
                 });
                 idx = end_idx;
                 continue;
             }
+        }
+        // `#+transclude:` directive line: the line itself is text;
+        // its read-only target content follows as one Transclude
+        // entry (never in source mode, never while folded — the fold
+        // hides the virtual lines, the directive line stays).
+        if !view.source_mode
+            && !view.folds.contains(&line.src_start)
+            && let Some(bi) = dec
+                .transcludes
+                .iter()
+                .position(|b| b.anchor == line.src_start)
+        {
+            let key = view.shape_key(line, content_w);
+            let height = view
+                .shaped_height(&key)
+                .unwrap_or_else(|| view.estimate_text_height(line, content_w));
+            phases.push(PhaseEntry {
+                kind: PhaseKind::Text,
+                line_idx: idx,
+                line_end: idx + 1,
+                table_start: 0,
+                src_start: line.src_start,
+                src_end: line.src_end,
+                height,
+                shape_key: Some(key),
+                image: None,
+                block_idx: None,
+            });
+            // An empty target contributes no entry: Down from the
+            // directive line then lands on the next physical line
+            // instead of dead-ending on an invisible block. An
+            // unreadable target keeps its single error line.
+            let n_rows = match &dec.transcludes[bi].lines {
+                Some(lines) => lines.len(),
+                None => 1,
+            };
+            if n_rows > 0 {
+                phases.push(PhaseEntry {
+                    kind: PhaseKind::Transclude,
+                    line_idx: idx,
+                    line_end: idx + 1,
+                    table_start: 0,
+                    src_start: line.src_start,
+                    src_end: line.src_end,
+                    height: n_rows as f32 * TRANS_LINE_HEIGHT,
+                    shape_key: None,
+                    image: None,
+                    block_idx: Some(bi),
+                });
+            }
+            idx += 1;
+            continue;
         }
         // Standalone image line. When the caret/selection touches
         // the line, fall through to the raw text line so the Org
@@ -258,6 +314,7 @@ pub(super) fn build_layout(
                         height,
                         shape_key: None,
                         image: Some(info),
+                        block_idx: None,
                     });
                     idx += 1;
                     continue;
@@ -278,6 +335,7 @@ pub(super) fn build_layout(
             height,
             shape_key: Some(key),
             image: None,
+            block_idx: None,
         });
         idx += 1;
     }
@@ -359,6 +417,17 @@ pub(super) fn build_layout(
                         &dec.lines[ph.line_idx..ph.line_end],
                     )));
                 }
+                PhaseKind::Transclude => {
+                    entries.push(LayoutEntry::Transclude(
+                        view.placeholder_transclude_visual(
+                            ph.block_idx
+                                .expect("transclude phase carries a block index"),
+                            ph.src_start,
+                            ph.src_end,
+                            ph.height,
+                        ),
+                    ));
+                }
                 _ => {
                     let line = &dec.lines[ph.line_idx];
                     let (_, line_height) = view.font_size_for(line);
@@ -389,6 +458,28 @@ pub(super) fn build_layout(
                 hit_sources.push(Some(HitSource::Text {
                     line_idx: ph.line_idx,
                 }));
+            }
+            PhaseKind::Transclude => {
+                let block_idx = ph
+                    .block_idx
+                    .expect("transclude phase carries a block index");
+                match view.transclude_visual(block_idx, window) {
+                    Some(tv) => {
+                        heights.push(tv.height);
+                        entries.push(LayoutEntry::Transclude(tv));
+                        hit_sources.push(None);
+                    }
+                    None => {
+                        heights.push(ph.height);
+                        entries.push(LayoutEntry::Transclude(view.placeholder_transclude_visual(
+                            block_idx,
+                            ph.src_start,
+                            ph.src_end,
+                            ph.height,
+                        )));
+                        hit_sources.push(None);
+                    }
+                }
             }
             PhaseKind::Image => {
                 let info = ph.image.clone().unwrap();
@@ -521,6 +612,22 @@ pub(super) fn build_layout(
                                     },
                                 });
                             }
+                        }
+                        // Right-edge Open button on #+transclude:
+                        // directive lines (same rect pattern).
+                        if dec.transclude_at(line.src_start).is_some()
+                            && let Some((x, y, w, h)) =
+                                transclude_open_button_rect(visual, content_w, window)
+                        {
+                            widgets.push(HitWidget {
+                                x,
+                                y: y_tops[ei] + y,
+                                w,
+                                h,
+                                kind: WidgetKind::TranscludeOpen {
+                                    anchor: line.src_start,
+                                },
+                            });
                         }
                     }
                 }
@@ -743,25 +850,7 @@ pub(super) fn recalc_button_rect(
     content_w: f32,
     window: &mut Window,
 ) -> Option<(f32, f32, f32, f32)> {
-    let run = TextRun {
-        len: RECALC_LABEL.len(),
-        font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
-        color: gpui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped =
-        window
-            .text_system()
-            .shape_line(SharedString::from(RECALC_LABEL), px(13.5), &[run], None);
-    let bw = f32::from(shaped.width()) + 16.0;
-    let first_row_w = visual.rows.first().map(|r| r.width).unwrap_or(0.0);
-    if first_row_w + 8.0 + bw > content_w {
-        return None;
-    }
-    let bh = visual.line_height;
-    Some((content_w - bw, 0.0, bw, bh))
+    edge_button_rect(RECALC_LABEL, visual, content_w, window)
 }
 
 /// Paint the right-edge Recalculate button for a formula line
@@ -777,6 +866,75 @@ pub(super) fn paint_recalc_button(
     let Some((x, y, w, h)) = recalc_button_rect(visual, content_w, window) else {
         return;
     };
+    paint_edge_button(view, RECALC_LABEL, (x, y, w, h), origin, window, cx);
+}
+
+/// Label of the right-edge button on a `#+transclude:` directive
+/// line: opens the target (externally, or in a split for init.org).
+const OPEN_LABEL: &str = "Open";
+
+/// Right-edge button geometry for a transclude directive line, in
+/// content coordinates — same pattern as the Recalculate button.
+pub(super) fn transclude_open_button_rect(
+    visual: &TextVisual,
+    content_w: f32,
+    window: &mut Window,
+) -> Option<(f32, f32, f32, f32)> {
+    edge_button_rect(OPEN_LABEL, visual, content_w, window)
+}
+
+/// Paint the right-edge Open button for a directive line.
+pub(super) fn paint_open_button(
+    view: &EditorView,
+    visual: &TextVisual,
+    origin: Point<Pixels>,
+    content_w: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(rect) = transclude_open_button_rect(visual, content_w, window) else {
+        return;
+    };
+    paint_edge_button(view, OPEN_LABEL, rect, origin, window, cx);
+}
+
+/// Shared geometry: the button never paints over (or shifts) the line
+/// text — `None` when the text itself reaches the right edge.
+fn edge_button_rect(
+    label: &str,
+    visual: &TextVisual,
+    content_w: f32,
+    window: &mut Window,
+) -> Option<(f32, f32, f32, f32)> {
+    let run = TextRun {
+        len: label.len(),
+        font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(SharedString::from(label), px(13.5), &[run], None);
+    let bw = f32::from(shaped.width()) + 16.0;
+    let first_row_w = visual.rows.first().map(|r| r.width).unwrap_or(0.0);
+    if first_row_w + 8.0 + bw > content_w {
+        return None;
+    }
+    let bh = visual.line_height;
+    Some((content_w - bw, 0.0, bw, bh))
+}
+
+/// Shared paint: quiet chip surface, ink label (the text-chip colors).
+fn paint_edge_button(
+    view: &EditorView,
+    label: &str,
+    (x, y, w, h): (f32, f32, f32, f32),
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let theme = &view.theme;
     let bx = origin.x + px(x);
     let by = origin.y + px(y);
@@ -785,17 +943,16 @@ pub(super) fn paint_recalc_button(
         theme.chip_bg,
     ));
     let run = TextRun {
-        len: RECALC_LABEL.len(),
+        len: label.len(),
         font: font(crate::theme::DOC_FONT, FontWeight::NORMAL),
         color: theme.ink,
         background_color: None,
         underline: None,
         strikethrough: None,
     };
-    let shaped =
-        window
-            .text_system()
-            .shape_line(SharedString::from(RECALC_LABEL), px(13.5), &[run], None);
+    let shaped = window
+        .text_system()
+        .shape_line(SharedString::from(label), px(13.5), &[run], None);
     let tw = f32::from(shaped.width());
     let _ = shaped.paint(
         point(bx + px((w - tw) / 2.0), by),

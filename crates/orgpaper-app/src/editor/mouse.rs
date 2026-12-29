@@ -263,12 +263,57 @@ impl EditorView {
                             .or_else(|| Some(tv.grid.rows.first().map(|r| r.range.0).unwrap_or(0)))
                     }
                     LayoutEntry::Image { src_line_start, .. } => Some(*src_line_start),
+                    // Transclude content is not buffer text: clicks
+                    // there go through `transclude_at` (virtual
+                    // caret), never a buffer offset.
+                    LayoutEntry::Transclude(_) => None,
                 };
             }
         }
         // Below the end: end of buffer (snapped out of a trailing
         // fold whose last lines have no entries).
         Some(self.snap_forward(self.buffer.len()))
+    }
+
+    /// Virtual position under a point: (block index, line, grapheme
+    /// column) inside a transclude block's display lines. Shaped
+    /// entries only (off-screen placeholders carry no rows).
+    pub(super) fn transclude_at(&self, pos: Point<Pixels>) -> Option<(usize, usize, usize)> {
+        let cache = self.last_layout.as_ref()?;
+        let cx_rel = f32::from(pos.x) - f32::from(cache.bounds.left()) - cache.content_x;
+        let cy = f32::from(pos.y) - f32::from(cache.bounds.top()) + self.scroll_y;
+        for (ei, entry) in cache.entries.iter().enumerate() {
+            let LayoutEntry::Transclude(tv) = entry else {
+                continue;
+            };
+            let top = cache.y_tops[ei];
+            let h = tv.rows.len() as f32 * tv.line_height;
+            if cy >= top && cy < top + h && !tv.rows.is_empty() {
+                let ri = row_for_y_local(cy - top, tv.line_height, tv.rows.len());
+                let row = &tv.rows[ri];
+                let col = match &row.shaped {
+                    Some(shaped) if cx_rel >= 0.0 => {
+                        let text = self
+                            .decorations
+                            .as_ref()?
+                            .transcludes
+                            .get(tv.block_idx)?
+                            .lines
+                            .as_ref()?
+                            .get(ri)
+                            .map(|tl| tl.text.as_str())
+                            .unwrap_or("");
+                        let dbyte = shaped
+                            .closest_index_for_x(px(cx_rel))
+                            .min(crate::transclude::display_len(text));
+                        col_for_display_byte(text, dbyte)
+                    }
+                    _ => 0,
+                };
+                return Some((tv.block_idx, ri, col));
+            }
+        }
+        None
     }
 
     pub(super) fn fold_at(&self, pos: Point<Pixels>) -> Option<usize> {
@@ -330,6 +375,34 @@ impl EditorView {
             _ => 1,
         };
         self.last_click = Some((now, off, clicks));
+        // A real-text click breaks any transclude click sequence
+        // (and vice versa below): the two counters must not chain
+        // across element types.
+        self.last_trans_click = None;
+        clicks
+    }
+
+    /// Count consecutive clicks on transclude block content (same
+    /// 450ms window and cap as [`Self::register_click`], kept in a
+    /// separate counter): a block's key is its directive's anchor,
+    /// which is also a real buffer offset — one counter would let a
+    /// block double-click continue into a directive-line click. The
+    /// display line is part of the key: clicks on different rows of
+    /// one block are not a double-click (only the same row counts).
+    pub(super) fn register_trans_click(&mut self, anchor: usize, line: usize) -> u8 {
+        let now = Instant::now();
+        let clicks = match self.last_trans_click {
+            Some((t, (last_anchor, last_line), count))
+                if now.duration_since(t) < Duration::from_millis(450)
+                    && last_anchor == anchor
+                    && last_line == line =>
+            {
+                (count + 1).min(3)
+            }
+            _ => 1,
+        };
+        self.last_trans_click = Some((now, (anchor, line), clicks));
+        self.last_click = None;
         clicks
     }
 
@@ -396,6 +469,114 @@ impl EditorView {
             self.widget_action(&widget, ev.modifiers.shift, cx);
             return;
         }
+        // Transclude block content: display-only — the buffer caret
+        // never lands here. A plain click only records the drag anchor;
+        // dragging (or Shift+click, double-click for the line,
+        // triple-click for the block) builds the selection, which the
+        // copy commands and the context menu read.
+        if !self.source_mode {
+            if let Some((bi, li, col)) = self.transclude_at(ev.position) {
+                // Clone the decorations handle: the block data is
+                // read up front, then the view mutates freely.
+                let Some(dec) = self.decorations.clone() else {
+                    return;
+                };
+                let Some(b) = dec.transcludes.get(bi) else {
+                    return;
+                };
+                let anchor = b.anchor;
+                let line_len = b
+                    .lines
+                    .as_ref()
+                    .and_then(|ls| ls.get(li))
+                    .map(|tl| crate::transclude::grapheme_count(&tl.text, tl.text.len()))
+                    .unwrap_or(col);
+                let block_end = b
+                    .lines
+                    .as_ref()
+                    .map(|ls| (ls.len().saturating_sub(1), ls.last()))
+                    .and_then(|(last, tl)| {
+                        tl.map(|tl| {
+                            (
+                                last,
+                                crate::transclude::grapheme_count(&tl.text, tl.text.len()),
+                            )
+                        })
+                    });
+                drop(dec);
+                self.table_nav = None;
+                let point = crate::transclude::VPos {
+                    anchor,
+                    line: li,
+                    col,
+                };
+                if ev.modifiers.shift {
+                    // Shift+click extends: the mark lazily becomes the
+                    // previous point (a plain click leaves no mark).
+                    if !self.vselect && self.vanchor.is_none() {
+                        self.vanchor = self.vcaret;
+                    }
+                    self.begin_virtual_selection();
+                    self.vcaret = Some(point);
+                } else {
+                    match self.register_trans_click(anchor, li) {
+                        2 => {
+                            // Double-click: the whole virtual line.
+                            self.begin_virtual_selection();
+                            self.vanchor = Some(crate::transclude::VPos {
+                                anchor,
+                                line: li,
+                                col: 0,
+                            });
+                            self.vcaret = Some(crate::transclude::VPos {
+                                anchor,
+                                line: li,
+                                col: line_len,
+                            });
+                        }
+                        3 => {
+                            // Triple-click: the whole block.
+                            if let Some((last, last_col)) = block_end {
+                                self.begin_virtual_selection();
+                                self.vanchor = Some(crate::transclude::VPos {
+                                    anchor,
+                                    line: 0,
+                                    col: 0,
+                                });
+                                self.vcaret = Some(crate::transclude::VPos {
+                                    anchor,
+                                    line: last,
+                                    col: last_col,
+                                });
+                            }
+                        }
+                        _ => {
+                            // A plain click records the drag anchor;
+                            // nothing is selected or painted until the
+                            // pointer moves (or a select-click lands).
+                            self.vanchor = Some(point);
+                            self.vcaret = Some(point);
+                            self.vselect = false;
+                        }
+                    }
+                }
+                self.click_drag = None;
+                self.selecting = true;
+                cx.notify();
+                return;
+            }
+            // A click on real text ends the virtual selection: plain
+            // click clears it; Shift+click keeps a virtual mark as the
+            // mark and moves the point to the real text.
+            if self.virtual_active() {
+                if ev.modifiers.shift {
+                    self.vcaret = None;
+                    self.vselect = self.vanchor.is_some();
+                } else {
+                    self.clear_virtual();
+                }
+            }
+        }
         // Ctrl+click follows links (browser-style): plain click
         // still just places the caret and reveals the raw path.
         // Footnote widgets above already jump on any click. Caret
@@ -403,7 +584,9 @@ impl EditorView {
         // opens it deferred (we are inside our own update).
         if follow_modifiers(&ev.modifiers) && !self.source_mode {
             if let Some(off) = self.offset_for_point(ev.position, window) {
-                if self.link_at_offset(off).is_some() || self.radio_target_at_offset(off).is_some()
+                if self.link_at_offset(off).is_some()
+                    || self.radio_target_at_offset(off).is_some()
+                    || self.transclude_link_at_offset(off)
                 {
                     self.buffer.collapse(off);
                     if let Some(target) = self.context_menu_target.clone() {
@@ -530,6 +713,7 @@ impl EditorView {
                     self.link_at_offset(off).is_some()
                         || self.radio_target_at_offset(off).is_some()
                         || self.footnote_target_at_offset(off).is_some()
+                        || self.transclude_link_at_offset(off)
                 }))
     }
 
@@ -623,6 +807,40 @@ impl EditorView {
             // clickable (link / footnote / widget).
             self.refresh_hover_pointer(follow_modifiers(&ev.modifiers), window, cx);
             return;
+        }
+        // Dragging into a transclude block moves the virtual caret
+        // (the point); dragging out of it returns the point to real
+        // text below.
+        if let Some((bi, li, col)) = self.transclude_at(ev.position) {
+            let anchor = self
+                .decorations
+                .as_ref()
+                .and_then(|d| d.transcludes.get(bi))
+                .map(|b| b.anchor);
+            if let Some(anchor) = anchor {
+                // Dragging is a selection intent: the mark lazily
+                // becomes the drag-start point (or stays the existing
+                // mark / real anchor). The buffer caret stays put.
+                if !self.vselect && self.vanchor.is_none() {
+                    self.vanchor = self.vcaret;
+                }
+                self.begin_virtual_selection();
+                self.vcaret = Some(crate::transclude::VPos {
+                    anchor,
+                    line: li,
+                    col,
+                });
+                self.goal_x = None;
+                self.goal_column = None;
+                cx.notify();
+                return;
+            }
+        } else if self.vcaret.is_some() {
+            // Dragged out of the block: the point returns to real
+            // text; a virtual mark stays the mark (selection continues
+            // from it), otherwise the drag selects real text only.
+            self.vcaret = None;
+            self.vselect = self.vanchor.is_some();
         }
         if let Some(off) = self.offset_for_point(ev.position, window) {
             if let Some((unit, a0, a1)) = self.click_drag {

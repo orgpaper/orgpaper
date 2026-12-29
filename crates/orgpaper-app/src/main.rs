@@ -9,6 +9,7 @@ mod nav;
 mod scrollbar;
 mod syntax;
 mod theme;
+mod transclude;
 mod undo;
 mod workspace;
 

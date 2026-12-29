@@ -10,8 +10,10 @@
 //! from the core grid and marks their lines with [`BlockClass::Table`].
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use crate::syntax::SyntaxRole;
+use crate::transclude::{TransReadCache, TranscludeBlock};
 use orgcst::{
     AstNode, BlockKind, CheckboxState, ClockPart, Document, FootnotePart, FootnoteShape, HasParts,
     Headline, InlineBabelCallPart, InlineSrcPart, Item, ItemPart, MarkupKind, Object, ScriptPart,
@@ -99,6 +101,11 @@ pub enum WidgetKind {
     /// click still places the caret (Typora reveal); Ctrl+click and
     /// RET on the reference activate it, like links.
     FootnoteJump { target: usize },
+    /// The right-edge button on a `#+transclude:` directive line:
+    /// opens the target — externally in ordinary buffers, in a split
+    /// to the right when the buffer is `init.org` (the settings
+    /// brochure, where editing the config in place is the point).
+    TranscludeOpen { anchor: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +152,10 @@ pub enum BlockClass {
     /// `#+TITLE:` line: rendered at the second-level heading size,
     /// value in the heading style; the key stays muted meta text.
     TitleKeyword,
+    /// `#+transclude:` directive line: an editable Org line whose
+    /// target content renders below it as read-only display lines
+    /// (the editor's `LayoutEntry::Transclude`).
+    TranscludeHeader,
     SrcHeader,
     SrcBody,
     DrawerHeader,
@@ -228,6 +239,10 @@ pub enum FoldKind {
     SrcBlock,
     /// Quote/center/special/verse/comment/export/dynamic block body.
     GreaterBlock,
+    /// A `#+transclude:` block: the key is the directive line; the
+    /// range is empty (no physical lines hide — the layout drops the
+    /// virtual display lines instead).
+    Transclude,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +276,17 @@ impl RevealCtx {
 pub struct Decorations {
     pub lines: Vec<LineDeco>,
     pub folds: Vec<FoldRange>,
+    /// Resolved `#+transclude:` blocks (sorted by anchor): the
+    /// directive lines plus their read-only target content.
+    pub transcludes: Vec<TranscludeBlock>,
+}
+
+impl Decorations {
+    /// The transclude block anchored at `anchor` (a directive line
+    /// start), if any.
+    pub fn transclude_at(&self, anchor: usize) -> Option<&TranscludeBlock> {
+        self.transcludes.iter().find(|b| b.anchor == anchor)
+    }
 }
 
 fn sz(r: orgcst::TextRange) -> (usize, usize) {
@@ -376,6 +402,9 @@ pub struct DecoStore {
     /// (highlighting is stateful and caret-independent); the per-line
     /// builders read from it instead of re-highlighting.
     syntax_by_line: HashMap<usize, Vec<Seg>>,
+    /// `#+transclude:` directive line starts (classified as
+    /// `TranscludeHeader`).
+    transclude_lines: std::collections::HashSet<usize>,
 }
 
 impl DecoStore {
@@ -524,6 +553,8 @@ mod tests {
             DateLocale::EN_US,
             false,
             &BTreeMap::new(),
+            None,
+            &mut TransReadCache::default(),
         );
         let line_start = src.find("#+TBLFM:").unwrap();
         // The store maps the formula line to its table; the editor
@@ -1080,6 +1111,8 @@ mod tests {
             uk,
             false,
             &BTreeMap::new(),
+            None,
+            &mut TransReadCache::default(),
         );
         assert!(
             disp_of(&dec.lines[1]).contains("20 Dec · today"),
@@ -1094,11 +1127,232 @@ mod tests {
             DateLocale::EN_US,
             false,
             &BTreeMap::new(),
+            None,
+            &mut TransReadCache::default(),
         );
         assert!(
             disp_of(&dec.lines[1]).contains("Dec 20 · today"),
             "{:?}",
             dec.lines[1].segs
+        );
+    }
+
+    fn temp_trans_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("orgpaper-trans-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn transclude_directive_is_classified_resolved_and_folded() {
+        let dir = temp_trans_dir("classify");
+        std::fs::write(
+            dir.join("todo.toml"),
+            "priority_default = \"B\"\n\n[[todo]]\n",
+        )
+        .unwrap();
+        let src = format!(
+            "Before\n#+transclude: [[file:{}]] :src toml\nAfter\n",
+            dir.join("todo.toml").display()
+        );
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 29).unwrap();
+        let doc = orgcst::parse_with(&src, &cfg.parse_config());
+        let (dec, store) = build_with_doc(
+            &doc,
+            0,
+            (0, 0),
+            today,
+            DateLocale::EN_US,
+            false,
+            &BTreeMap::new(),
+            None,
+            &mut TransReadCache::default(),
+        );
+        // One resolved block with the file's own line numbers.
+        assert_eq!(dec.transcludes.len(), 1);
+        let b = &dec.transcludes[0];
+        let lines = b.lines.as_ref().expect("readable target");
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["priority_default = \"B\"", "", "[[todo]]"]);
+        let numbers: Vec<usize> = lines.iter().map(|l| l.number).collect();
+        assert_eq!(numbers, vec![1, 2, 3]);
+        assert!(b.error.is_none());
+        // The directive line is its own class, in the store, and
+        // carries an (empty-range) fold keyed by the line.
+        let ls = src.find("#+transclude:").unwrap();
+        let line = dec.lines.iter().find(|l| l.src_start == ls).unwrap();
+        assert_eq!(line.block, BlockClass::TranscludeHeader);
+        assert!(store.transclude_lines.contains(&ls));
+        let fold = dec
+            .folds
+            .iter()
+            .find(|f| f.key == ls)
+            .expect("transclude fold");
+        assert_eq!(fold.kind, FoldKind::Transclude);
+        assert_eq!(fold.start, fold.end);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transclude_missing_target_is_an_error_block() {
+        let dir = temp_trans_dir("missing");
+        let src = format!(
+            "#+transclude: [[file:{}]] :src toml\n",
+            dir.join("nope.toml").display()
+        );
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 29).unwrap();
+        let doc = orgcst::parse_with(&src, &cfg.parse_config());
+        let (dec, _) = build_with_doc(
+            &doc,
+            0,
+            (0, 0),
+            today,
+            DateLocale::EN_US,
+            false,
+            &BTreeMap::new(),
+            None,
+            &mut TransReadCache::default(),
+        );
+        assert_eq!(dec.transcludes.len(), 1);
+        let b = &dec.transcludes[0];
+        let err = b.error.as_deref().unwrap();
+        assert!(err.starts_with("cannot read "), "{err}");
+        // The error is the block's single display line (number 0),
+        // so hit-testing/selection/copy treat it like any line.
+        let lines = b.lines.as_ref().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].number, 0);
+        assert_eq!(lines[0].text, err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transclude_lines_range_keeps_file_numbers() {
+        let dir = temp_trans_dir("range");
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        let src = format!(
+            "#+transclude: [[file:{}]] :lines 2-3\n",
+            dir.join("a.txt").display()
+        );
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 29).unwrap();
+        let doc = orgcst::parse_with(&src, &cfg.parse_config());
+        let (dec, _) = build_with_doc(
+            &doc,
+            0,
+            (0, 0),
+            today,
+            DateLocale::EN_US,
+            false,
+            &BTreeMap::new(),
+            None,
+            &mut TransReadCache::default(),
+        );
+        let lines = dec.transcludes[0].lines.as_ref().unwrap();
+        let pairs: Vec<(usize, &str)> = lines.iter().map(|l| (l.number, l.text.as_str())).collect();
+        assert_eq!(pairs, vec![(2, "two"), (3, "three")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transclude_relative_target_resolves_against_the_base_dir() {
+        // The app scenario: a buffer file (inbox.org) with a relative
+        // `[[file:./agenda.org]]` directive; `base` is the buffer's
+        // directory.
+        let dir = temp_trans_dir("relative");
+        std::fs::write(dir.join("agenda.org"), "* Agenda\n** TODO thing\n").unwrap();
+        let src = "#+transclude: [[file:./agenda.org]] :src org\n";
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 29).unwrap();
+        let doc = orgcst::parse_with(src, &cfg.parse_config());
+        let (dec, _) = build_with_doc(
+            &doc,
+            0,
+            (0, 0),
+            today,
+            DateLocale::EN_US,
+            false,
+            &BTreeMap::new(),
+            Some(&dir),
+            &mut TransReadCache::default(),
+        );
+        assert_eq!(dec.transcludes.len(), 1, "{:?}", dec.transcludes);
+        let b = &dec.transcludes[0];
+        assert!(b.error.is_none(), "error: {:?}", b.error);
+        let lines = b.lines.as_ref().expect("content");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "* Agenda");
+        assert_eq!(lines[0].number, 1);
+        // The link span is buffer-absolute: the hover/ctrl+click
+        // hit region of the directive's file link.
+        assert_eq!(&src[b.link.0..b.link.1], "[[file:./agenda.org]]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transclude_inside_a_src_block_is_body_text() {
+        // A directive-looking line inside a src block body stays
+        // body text: no block, no fold, no special class.
+        let src = "#+begin_src toml\n#+transclude: [[file:x.toml]]\n#+end_src\n";
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 29).unwrap();
+        let doc = orgcst::parse_with(src, &cfg.parse_config());
+        let (dec, _) = build_with_doc(
+            &doc,
+            0,
+            (0, 0),
+            today,
+            DateLocale::EN_US,
+            false,
+            &BTreeMap::new(),
+            None,
+            &mut TransReadCache::default(),
+        );
+        assert!(dec.transcludes.is_empty());
+        let ls = src.find("#+transclude:").unwrap();
+        let line = dec.lines.iter().find(|l| l.src_start == ls).unwrap();
+        assert_eq!(line.block, BlockClass::SrcBody);
+    }
+
+    #[test]
+    fn transclude_directive_link_shows_desc_and_reveals_at_caret() {
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 29).unwrap();
+        let disp_at = |src: &str, caret: usize| {
+            let doc = orgcst::parse_with(src, &cfg.parse_config());
+            let (dec, _) = build_with_doc(
+                &doc,
+                caret,
+                (caret, caret),
+                today,
+                DateLocale::EN_US,
+                false,
+                &BTreeMap::new(),
+                None,
+                &mut TransReadCache::default(),
+            );
+            let ls = src.find("#+transclude:").unwrap();
+            disp_of(dec.lines.iter().find(|l| l.src_start == ls).unwrap())
+        };
+        let with_desc = "#+transclude: [[file:./agenda.org][Agenda]] :src org\n";
+        // Caret away from the line: the description is the link's
+        // name (the brackets and path hide around it).
+        assert_eq!(disp_at(with_desc, 0), "#+transclude: Agenda :src org");
+        // Caret on the link: the raw bracket link reveals.
+        let caret = with_desc.find("Agenda").unwrap() + 1;
+        assert_eq!(
+            disp_at(with_desc, caret),
+            "#+transclude: [[file:./agenda.org][Agenda]] :src org"
+        );
+        // No description: the whole bracket link is the link's face,
+        // at any caret position.
+        let plain = "#+transclude: [[file:./agenda.org]] :src org\n";
+        assert_eq!(
+            disp_at(plain, 0),
+            "#+transclude: [[file:./agenda.org]] :src org"
         );
     }
 }

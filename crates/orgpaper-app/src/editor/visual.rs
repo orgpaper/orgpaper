@@ -1,5 +1,23 @@
 use super::*;
 
+/// Theme syntax color for a highlight role — shared by the src-body
+/// runs and the transclude display lines.
+fn syntax_role_color(role: SyntaxRole, t: &Theme) -> Hsla {
+    let p = &t.syntax;
+    match role {
+        SyntaxRole::Comment => p.comment,
+        SyntaxRole::String => p.string,
+        SyntaxRole::Keyword => p.keyword,
+        SyntaxRole::Number => p.number,
+        SyntaxRole::Type => p.type_,
+        SyntaxRole::Function => p.function,
+        SyntaxRole::Variable => p.variable,
+        SyntaxRole::Constant => p.constant,
+        SyntaxRole::Support => p.support,
+        SyntaxRole::Default => t.ink,
+    }
+}
+
 impl EditorView {
     // -- line building --------------------------------------------------------------
 
@@ -37,6 +55,7 @@ impl EditorView {
             | BlockClass::DrawerBody
             | BlockClass::DrawerHeader
             | BlockClass::SrcHeader
+            | BlockClass::TranscludeHeader
             | BlockClass::CommentBlock
             | BlockClass::ExportHeader
             | BlockClass::ExportBody
@@ -75,7 +94,12 @@ impl EditorView {
                     | RunStyle::Code
                     | RunStyle::Syntax(_)
             )
-            || matches!(block, BlockClass::SrcBody | BlockClass::DrawerBody);
+            // The transclude directive line is monospace like the
+            // src body it introduces (whole line, link included).
+            || matches!(
+                block,
+                BlockClass::SrcBody | BlockClass::DrawerBody | BlockClass::TranscludeHeader
+            );
         let base_font = if mono {
             mono_font(FontWeight::NORMAL)
         } else {
@@ -114,22 +138,7 @@ impl EditorView {
             RunStyle::MonoComment => (t.faint, Some(t.code_bg), None, false),
             RunStyle::MonoNumber => (t.accent, Some(t.code_bg), None, false),
             RunStyle::MonoKeyword => (t.todo_active, Some(t.code_bg), None, false),
-            RunStyle::Syntax(role) => {
-                let p = &t.syntax;
-                let color = match role {
-                    SyntaxRole::Comment => p.comment,
-                    SyntaxRole::String => p.string,
-                    SyntaxRole::Keyword => p.keyword,
-                    SyntaxRole::Number => p.number,
-                    SyntaxRole::Type => p.type_,
-                    SyntaxRole::Function => p.function,
-                    SyntaxRole::Variable => p.variable,
-                    SyntaxRole::Constant => p.constant,
-                    SyntaxRole::Support => p.support,
-                    SyntaxRole::Default => t.ink,
-                };
-                (color, Some(t.code_bg), None, false)
-            }
+            RunStyle::Syntax(role) => (syntax_role_color(role, t), Some(t.code_bg), None, false),
             RunStyle::Code => (t.ink, Some(t.code_bg), None, false),
             RunStyle::TodoActive => (t.accent_contrast, Some(t.accent), None, false),
             RunStyle::TodoDone => (t.accent_contrast, Some(t.todo_done), None, false),
@@ -1014,8 +1023,183 @@ impl EditorView {
                         ));
                     }
                 }
+                LayoutEntry::Transclude(_) => {}
             }
         }
         None
+    }
+
+    // -- transclude blocks -----------------------------------------------
+
+    /// Shaped read-only content for transclude block `block_idx`,
+    /// cached by (anchor, content hash): an unchanged target is not
+    /// re-shaped per frame; a re-read target (new content hash) misses.
+    /// Rows shape at a fixed size and never wrap, so the content width
+    /// plays no part.
+    pub(super) fn transclude_visual(
+        &mut self,
+        block_idx: usize,
+        window: &mut Window,
+    ) -> Option<Rc<TranscludeVisual>> {
+        use std::hash::{Hash, Hasher};
+        let dec = self.decorations.as_ref()?;
+        let block = dec.transcludes.get(block_idx)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        block.anchor.hash(&mut h);
+        block.error.hash(&mut h);
+        if let Some(lines) = &block.lines {
+            for tl in lines {
+                tl.number.hash(&mut h);
+                tl.text.hash(&mut h);
+                for (s, e, role) in &tl.hl {
+                    (s, e, *role as u8).hash(&mut h);
+                }
+            }
+        }
+        let key = (block.anchor, h.finish());
+        if let Some(hit) = self.transclude_visual_cache.get(&key) {
+            return Some(hit.clone());
+        }
+        let line_height = TRANS_LINE_HEIGHT;
+        // Unreadable target: its single display line (also in
+        // `lines` for hit-testing/copy) shapes muted, with no
+        // gutter number; readable blocks shape their lines.
+        let rows: Vec<TransRow> = if let Some(error) = &block.error {
+            {
+                let text = error.clone();
+                let run = TextRun {
+                    len: text.len(),
+                    font: mono_font(FontWeight::NORMAL),
+                    color: self.theme.muted,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(text.clone()),
+                    px(13.5),
+                    &[run],
+                    None,
+                );
+                let width = f32::from(shaped.x_for_index(text.len()));
+                vec![TransRow {
+                    shaped: Some(Rc::new(shaped)),
+                    width,
+                    number: 0,
+                }]
+            }
+        } else {
+            block
+                .lines
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|tl| self.shape_trans_row(tl, window))
+                .collect()
+        };
+        let height = rows.len() as f32 * line_height;
+        let visual = Rc::new(TranscludeVisual {
+            block_idx,
+            anchor: block.anchor,
+            anchor_end: block.anchor_end,
+            rows,
+            line_height,
+            height,
+        });
+        if self.transclude_visual_cache.len() > 32 {
+            self.transclude_visual_cache.clear();
+        }
+        self.transclude_visual_cache.insert(key, visual.clone());
+        Some(visual)
+    }
+
+    /// Shape one transclude display line: monospace at the src-body
+    /// size, runs from the highlight spans (tabs expanded like the
+    /// text lines). An empty line shapes nothing (the row still
+    /// occupies its height).
+    fn shape_trans_row(&self, tl: &crate::transclude::TransLine, window: &mut Window) -> TransRow {
+        let display: String = if tl.text.contains('\t') {
+            tl.text.replace('\t', "    ")
+        } else {
+            tl.text.clone()
+        };
+        if display.is_empty() {
+            return TransRow {
+                shaped: None,
+                width: 0.0,
+                number: tl.number,
+            };
+        }
+        let mut runs: Vec<TextRun> = Vec::new();
+        let mut pos = 0usize;
+        for &(s, e, role) in &tl.hl {
+            let s = s.min(display.len());
+            let e = e.min(display.len()).max(s);
+            if s > pos {
+                runs.push(TextRun {
+                    len: s - pos,
+                    font: mono_font(FontWeight::NORMAL),
+                    color: self.theme.ink,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if e > s {
+                runs.push(TextRun {
+                    len: e - s,
+                    font: mono_font(FontWeight::NORMAL),
+                    color: syntax_role_color(role, &self.theme),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+                pos = e;
+            } else {
+                pos = pos.max(e);
+            }
+        }
+        if pos < display.len() {
+            runs.push(TextRun {
+                len: display.len() - pos,
+                font: mono_font(FontWeight::NORMAL),
+                color: self.theme.ink,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        let shaped = window.text_system().shape_line(
+            SharedString::from(display.clone()),
+            px(13.5),
+            &runs,
+            None,
+        );
+        let width = f32::from(shaped.x_for_index(display.len()));
+        TransRow {
+            shaped: Some(Rc::new(shaped)),
+            width,
+            number: tl.number,
+        }
+    }
+
+    /// Off-screen placeholder for a transclude block: estimated height,
+    /// no shaped rows (paint culls it; hit-testing only sees shaped
+    /// entries).
+    pub(super) fn placeholder_transclude_visual(
+        &self,
+        block_idx: usize,
+        anchor: usize,
+        anchor_end: usize,
+        height: f32,
+    ) -> Rc<TranscludeVisual> {
+        Rc::new(TranscludeVisual {
+            block_idx,
+            anchor,
+            anchor_end,
+            rows: Vec::new(),
+            line_height: TRANS_LINE_HEIGHT,
+            height,
+        })
     }
 }

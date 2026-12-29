@@ -59,6 +59,13 @@ pub enum EditorMenuAction {
     MoveSubtreeDown,
     OpenLink,
     CopyLinkAddress,
+    /// Context menu on a `#+transclude:` block: open the target
+    /// (init.org splits right, Org replaces the buffer, anything else
+    /// opens externally).
+    TranscludeOpen(PathBuf),
+    /// Context menu on a `#+transclude:` block: copy the active
+    /// selection when it sits in the block, otherwise the whole block.
+    TranscludeCopy(usize),
     TableRecalc,
     TableRecalcRow,
     TableRecalcLine,
@@ -1256,6 +1263,18 @@ impl WorkspaceView {
             label: label.to_string(),
             action,
         };
+        // Right-click over a transclude block: a minimal Open/Copy
+        // menu — the block content is display-only, and the caret
+        // never sits there, so the caret-context items do not apply.
+        if let Some((pos, bid)) = self.editor_menu_ctx
+            && ed.read(cx).buffer.id == bid
+            && let Some((anchor, path)) = ed.update(cx, |e, _| e.transclude_block_at(pos))
+        {
+            return vec![
+                act("Open", EditorMenuAction::TranscludeOpen(path)),
+                act("Copy", EditorMenuAction::TranscludeCopy(anchor)),
+            ];
+        }
         let mut items: Vec<EditorMenuItem> = Vec::new();
         if has_sel {
             // Operations on the selection only — the same menu in

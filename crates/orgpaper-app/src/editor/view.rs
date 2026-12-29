@@ -61,16 +61,23 @@ impl EditorView {
             last_caret: usize::MAX,
             last_sel: (usize::MAX, usize::MAX),
             last_click: None,
+            last_trans_click: None,
             goal_x: None,
             goal_column: None,
             last_visible_caret: usize::MAX,
             context_menu_target: None,
+            vcaret: None,
+            vanchor: None,
+            vselect: false,
+            trans_read_cache: Default::default(),
+            transclude_visual_cache: HashMap::new(),
         }
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
         self.shape_cache.clear();
+        self.transclude_visual_cache.clear();
     }
 
     pub fn set_source_mode(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -83,6 +90,9 @@ impl EditorView {
             // table cursor handlers below).
             self.table_nav = None;
             self.hover_table = None;
+            // Source mode renders no transclude blocks: a virtual
+            // selection cannot survive (or paint/copy) there.
+            self.clear_virtual();
         }
         self.shape_cache.clear();
         cx.notify();
@@ -178,6 +188,12 @@ impl EditorView {
     pub(super) fn ensure_decorations(&mut self) {
         let (sel_now_start, sel_now_end) = self.buffer.selection_range();
         let text_changed = self.buffer.rev() != self.last_rev;
+        // Transclude targets can change on disk without the buffer
+        // changing (external editor, another pane): a stat mismatch
+        // forces a decorations rebuild, which re-reads them.
+        if self.transcludes_stale() {
+            self.pending.insert(CacheFlags::decorations());
+        }
         // Fast path: nothing changed and nothing pending — skip entirely.
         if self.pending.is_empty()
             && !text_changed
@@ -243,6 +259,10 @@ impl EditorView {
         if !text_changed
             && !source_changed
             && !self.pending.contains(CacheFlags::syntax())
+            // A decorations-only invalidation (a transclude target
+            // changed on disk) must reach the full rebuild: the
+            // reveal-only path reuses the stored transclude blocks.
+            && !self.pending.contains(CacheFlags::decorations())
             && let (Some(doc_rc), Some(dec_prev), Some(store_rc)) = (
                 self.document.clone(),
                 self.decorations.clone(),
@@ -267,6 +287,7 @@ impl EditorView {
                 Decorations {
                     lines,
                     folds: dec_prev.folds.clone(),
+                    transcludes: dec_prev.transcludes.clone(),
                 },
                 doc_rc,
                 store_rc,
@@ -276,6 +297,10 @@ impl EditorView {
             Some(b) => b,
             None => {
                 let doc_rc = self.incremental_document(edit_chain);
+                // Relative transclude targets resolve against the
+                // buffer file's directory (the parent, not the file
+                // itself); scratch buffers fall back to the cwd.
+                let base = self.buffer.path.as_deref().and_then(|p| p.parent());
                 let (dec, store) = build_with_doc(
                     &doc_rc,
                     caret,
@@ -284,6 +309,8 @@ impl EditorView {
                     locale,
                     self.source_mode,
                     &self.syntax_aliases,
+                    base,
+                    &mut self.trans_read_cache,
                 );
                 (dec, doc_rc, Rc::new(store))
             }
@@ -390,8 +417,86 @@ impl EditorView {
         self.pending
             .remove(CacheFlags::decorations() | CacheFlags::syntax());
         self.clear_stale_table_nav();
+        // Bound the read cache to the targets this buffer references
+        // and drop virtual caret/anchor positions the rebuild
+        // invalidated (directive line gone, block folded, or target
+        // re-read shorter).
+        let referenced: Vec<PathBuf> = self
+            .decorations
+            .as_ref()
+            .map(|d| d.transcludes.iter().map(|b| b.path.clone()).collect())
+            .unwrap_or_default();
+        self.trans_read_cache.retain(|p, _| referenced.contains(p));
+        self.validate_virtual_positions();
         // shape_cache entries are keyed by line/segment hash and width,
         // so unchanged lines keep hitting after a rebuild.
+    }
+
+    /// Any cached transclude target's stat stamp differs from the
+    /// file now (external edit, deletion, or creation)? Checked
+    /// before the decorations fast path: a mismatch forces the
+    /// rebuild that re-reads the target.
+    fn transcludes_stale(&self) -> bool {
+        self.trans_read_cache.iter().any(|(path, read)| {
+            let stamp = match std::fs::metadata(path) {
+                Ok(m) => (m.modified().ok(), m.len()),
+                Err(_) => (None, 0),
+            };
+            stamp != read.stamp
+        })
+    }
+
+    /// True while the caret or the selection's anchor sits inside a
+    /// transclude block: the content is display-only, so edits are
+    /// refused while this holds.
+    pub fn virtual_active(&self) -> bool {
+        self.vcaret.is_some() || self.vanchor.is_some()
+    }
+
+    /// Drop a virtual caret/anchor whose block no longer exists, is
+    /// folded, or shrank under it, and clamp columns to the (possibly
+    /// re-read) line lengths. The buffer's own caret stays parked at
+    /// the directive line's end, so clearing needs no relocation.
+    pub(super) fn validate_virtual_positions(&mut self) {
+        if self.source_mode {
+            self.clear_virtual();
+            return;
+        }
+        let Some(dec) = self.decorations.clone() else {
+            self.vcaret = None;
+            self.vanchor = None;
+            return;
+        };
+        let valid = |v: Option<&crate::transclude::VPos>| -> bool {
+            match v {
+                None => true,
+                Some(v) => dec.transclude_at(v.anchor).is_some_and(|b| {
+                    !self.folds.contains(&b.anchor)
+                        && b.lines.as_ref().is_some_and(|ls| v.line < ls.len())
+                }),
+            }
+        };
+        if !valid(self.vcaret.as_ref()) {
+            self.vcaret = None;
+        }
+        if !valid(self.vanchor.as_ref()) {
+            self.vanchor = None;
+        }
+        if self.vcaret.is_none() {
+            self.vselect = false;
+        }
+        for v in [self.vcaret.as_mut(), self.vanchor.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(b) = dec.transclude_at(v.anchor)
+                && let Some(tl) = b.lines.as_ref().and_then(|ls| ls.get(v.line))
+            {
+                v.col = v
+                    .col
+                    .min(crate::transclude::grapheme_count(&tl.text, tl.text.len()));
+            }
+        }
     }
 
     /// Document for the current text: reuse the previous one when
@@ -580,6 +685,12 @@ impl EditorView {
     }
 
     pub(super) fn after_text_change(&mut self, cx: &mut Context<Self>) {
+        // Any text change returns the user to the real caret: a
+        // virtual selection's absolute anchors may have shifted, and
+        // typing at the parked buffer caret while a block selection
+        // stays painted would be incoherent. (Typed text itself is
+        // never blocked; it simply edits at the real caret.)
+        self.clear_virtual();
         self.arm_spell_quiet(cx);
         if self.goggle_armed {
             self.goggle_armed = false;
@@ -866,6 +977,10 @@ impl EditorView {
     // -- structural actions -----------------------------------------------------
 
     fn apply_edited(&mut self, edited: orgpaper_core::ops::Edited, cx: &mut Context<Self>) {
+        // Structural ops (todo cycling, checkbox toggles, service
+        // transforms) act on the buffer text. Transclude block content
+        // is display-only — the caret never sits in one — so no op can
+        // target it.
         self.buffer.apply_edited(&edited, Group::New);
         self.after_text_change(cx);
     }

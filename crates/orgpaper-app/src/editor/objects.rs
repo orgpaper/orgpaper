@@ -222,6 +222,21 @@ impl EditorView {
             cx.notify();
             return;
         }
+        // The `#+transclude:` Open button: the same target logic as
+        // the block's context menu (init.org splits right, Org
+        // replaces the buffer, anything else opens externally).
+        if let WidgetKind::TranscludeOpen { anchor } = widget {
+            let Some(path) = self
+                .decorations
+                .as_ref()
+                .and_then(|dec| dec.transclude_at(*anchor))
+                .map(|b| b.path.clone())
+            else {
+                return;
+            };
+            self.open_transclude_target(&path, cx);
+            return;
+        }
         let path = self
             .buffer
             .path
@@ -250,7 +265,9 @@ impl EditorView {
                     orgpaper_core::ops::cycle_priority(text, &path, cfg, *entry_start, true).ok()
                 }
                 // Handled above, before this closure is built.
-                WidgetKind::TableRecalc { .. } | WidgetKind::FootnoteJump { .. } => None,
+                WidgetKind::TableRecalc { .. }
+                | WidgetKind::FootnoteJump { .. }
+                | WidgetKind::TranscludeOpen { .. } => None,
             }
         };
         if let Some(e) = run(&self.buffer.snapshot(), &self.core_cfg) {
@@ -299,6 +316,10 @@ impl EditorView {
                 }
             }
         }
+        // A virtual caret inside a just-folded transclude block
+        // revalidates out: the parked buffer caret already sits at a
+        // visible position (the directive line's end).
+        self.validate_virtual_positions();
         self.shape_cache.clear();
         cx.notify();
     }

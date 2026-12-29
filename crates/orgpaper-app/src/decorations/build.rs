@@ -22,6 +22,8 @@ pub fn build(
         DateLocale::EN_US,
         reveal_all,
         &BTreeMap::new(),
+        None,
+        &mut TransReadCache::default(),
     );
     (dec, doc)
 }
@@ -31,6 +33,7 @@ pub fn build(
 /// lets the editor recompute only reveal-affected lines on caret or
 /// selection moves ([`rebuild_affected`]) instead of rebuilding the
 /// whole buffer (and reparsing) per keystroke.
+#[allow(clippy::too_many_arguments)]
 pub fn build_with_doc(
     doc: &Document,
     caret: usize,
@@ -39,6 +42,8 @@ pub fn build_with_doc(
     locale: DateLocale,
     reveal_all: bool,
     aliases: &BTreeMap<String, String>,
+    base: Option<&Path>,
+    trans_read_cache: &mut TransReadCache,
 ) -> (Decorations, DecoStore) {
     let text = doc.source();
     let mut lines_spans: Vec<(usize, usize)> = Vec::new();
@@ -576,6 +581,47 @@ pub fn build_with_doc(
         }
     }
 
+    // `#+transclude:` directive lines: resolve each target and read
+    // its content through the cache (an unchanged file is not
+    // re-read; an external edit re-reads on the next build). Each
+    // directive also gets an empty-range fold: the chevron and TAB
+    // toggle live on the directive line, and the layout drops the
+    // virtual display lines when it is active. Scanned after the
+    // block walks: a directive-looking line inside a block body (src,
+    // export, comment, latex, drawer, fixed width) is body text, not
+    // a directive.
+    let mut transclude_lines: std::collections::HashSet<usize> = Default::default();
+    let mut transcludes: Vec<TranscludeBlock> = Vec::new();
+    for (ls, le) in &lines_spans {
+        let in_body = src_body_lines.contains_key(ls)
+            || export_body_lines.contains_key(ls)
+            || comment_body_lines.contains_key(ls)
+            || latex_body_lines.contains_key(ls)
+            || drawer_body_lines.contains_key(ls)
+            || fixed_width_lines.contains(ls);
+        if in_body {
+            continue;
+        }
+        let Some(dir) = crate::transclude::parse_directive(&text[*ls..*le]) else {
+            continue;
+        };
+        transclude_lines.insert(*ls);
+        transcludes.push(crate::transclude::build_block(
+            *ls,
+            *le,
+            &dir,
+            base,
+            trans_read_cache,
+            aliases,
+        ));
+        folds.push(FoldRange {
+            key: *ls,
+            kind: FoldKind::Transclude,
+            start: le + 1,
+            end: le + 1,
+        });
+    }
+
     let mut keyword_lines: std::collections::HashSet<usize> = Default::default();
     let mut keyword_by_line: HashMap<usize, orgcst::Keyword> = HashMap::new();
     for k in doc.keywords() {
@@ -625,6 +671,7 @@ pub fn build_with_doc(
         cont_by_line,
         syntax_aliases: aliases.clone(),
         syntax_by_line,
+        transclude_lines,
     };
 
     let mut lines: Vec<LineDeco> = Vec::with_capacity(lines_spans.len());
@@ -640,5 +687,12 @@ pub fn build_with_doc(
         });
     }
 
-    (Decorations { lines, folds }, store)
+    (
+        Decorations {
+            lines,
+            folds,
+            transcludes,
+        },
+        store,
+    )
 }

@@ -135,6 +135,10 @@ impl EditorView {
                         prev_pos = Some((0.0, top + 14.0, 28.0));
                     }
                 }
+                // The parked caret (directive line end) matches the
+                // directive's Text entry first; the block entry never
+                // seeds vertical motion.
+                LayoutEntry::Transclude(_) => {}
             }
         }
         // Caret inside folded text matches no entry: seed from the
@@ -198,11 +202,38 @@ impl EditorView {
                 caret >= s && caret <= e_end
             })
             .unwrap_or(cache.entries.len().saturating_sub(1));
-        let target_entry = if dir < 0 {
+        let mut target_entry = if dir < 0 {
             current_entry_idx.saturating_sub(1)
         } else {
             (current_entry_idx + 1).min(cache.entries.len().saturating_sub(1))
         };
+        // Stepping onto a transclude block: the caret never enters
+        // it — skip its display lines entirely (down lands on the
+        // next real line after the directive, up on the directive
+        // line itself). Navigation never edits the buffer.
+        while matches!(
+            cache.entries.get(target_entry),
+            Some(LayoutEntry::Transclude(_))
+        ) {
+            if dir > 0 {
+                if target_entry + 1 >= cache.entries.len() {
+                    // The block is the last entry (directive at
+                    // EOF): there is no real line below, so the
+                    // motion ends at the buffer end.
+                    let off = self.snap_forward(self.buffer.len());
+                    if extend {
+                        self.buffer.set_head(off);
+                    } else {
+                        self.buffer.collapse(off);
+                    }
+                    cx.notify();
+                    return;
+                }
+                target_entry += 1;
+            } else {
+                target_entry = target_entry.saturating_sub(1);
+            }
+        }
         let top = cache.y_tops.get(target_entry).copied().unwrap_or(0.0);
         let mut new_offset = match cache.entries.get(target_entry) {
             Some(LayoutEntry::Text(t)) => {
@@ -691,6 +722,7 @@ impl EditorView {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_virtual();
         self.buffer.anchor = 0;
         self.buffer.head = self.buffer.len();
         cx.notify();
@@ -732,6 +764,7 @@ impl EditorView {
 
     /// M-</M->: jump to buffer start/end (extending the region in mark mode).
     pub fn move_to_buffer_start(&mut self, cx: &mut Context<Self>) {
+        self.clear_virtual();
         if self.mark_mode {
             self.buffer.set_head(0);
         } else {
@@ -743,6 +776,7 @@ impl EditorView {
 
     pub fn move_to_buffer_end(&mut self, cx: &mut Context<Self>) {
         self.ensure_decorations();
+        self.clear_virtual();
         let end = self.snap_forward(self.buffer.len());
         if self.mark_mode {
             self.buffer.set_head(end);
@@ -767,6 +801,7 @@ impl EditorView {
 
     /// C-Space: set the mark at the caret; movement extends the region.
     pub fn set_mark(&mut self, cx: &mut Context<Self>) {
+        self.clear_virtual();
         self.buffer.anchor = self.buffer.cursor();
         self.mark_mode = true;
         self.yank_span = None;
@@ -777,12 +812,14 @@ impl EditorView {
     pub fn clear_mark(&mut self, cx: &mut Context<Self>) {
         let caret = self.buffer.cursor();
         self.mark_mode = false;
+        self.clear_virtual();
         self.buffer.collapse(caret);
         cx.notify();
     }
 
     pub fn select_all_cmd(&mut self, cx: &mut Context<Self>) {
         self.mark_mode = false;
+        self.clear_virtual();
         self.buffer.anchor = 0;
         self.buffer.head = self.buffer.len();
         cx.notify();
@@ -790,6 +827,7 @@ impl EditorView {
 
     /// C-x C-x: exchange point and mark.
     pub fn exchange_mark(&mut self, cx: &mut Context<Self>) {
+        self.clear_virtual();
         std::mem::swap(&mut self.buffer.anchor, &mut self.buffer.head);
         self.mark_mode = true;
         cx.notify();
@@ -801,6 +839,7 @@ impl EditorView {
     /// folded subtree/drawer/block).
     pub fn reveal_offset(&mut self, offset: usize) {
         self.ensure_decorations();
+        self.clear_virtual();
         let Some(dec) = self.decorations.clone() else {
             return;
         };
@@ -854,6 +893,11 @@ impl EditorView {
     /// start), resp. to the start of the next paragraph. Paragraphs
     /// are separated by blank lines. `extend` keeps the anchor.
     pub fn move_paragraph(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+        // Paragraph motion leaves a transclude block: the caret parks
+        // at the directive line and the jump runs from there.
+        if self.vcaret.is_some() || self.vanchor.is_some() {
+            self.clear_virtual();
+        }
         // Inside a live table cell, vertical widget motion wins
         // (same column, adjacent row) over raw paragraph jumps.
         if !extend
@@ -942,6 +986,16 @@ impl EditorView {
     }
 
     pub(super) fn on_copy(&mut self, _: &EditorCopy, _w: &mut Window, cx: &mut Context<Self>) {
+        // An active selection touching transclude blocks copies the
+        // display text (virtual lines join with newlines).
+        if self.vselect
+            && let Some(text) = self.virtual_selection_text()
+        {
+            if !text.is_empty() {
+                set_clipboard(cx, &text);
+            }
+            return;
+        }
         let (a, b) = self.buffer.selection_range();
         if a < b {
             let copied = self.buffer.slice_to_string(a..b);
@@ -951,6 +1005,9 @@ impl EditorView {
 
     pub(super) fn on_cut(&mut self, _: &EditorCut, w: &mut Window, cx: &mut Context<Self>) {
         self.on_copy(&EditorCopy, w, cx);
+        // Transclude content is display-only: a cut over it copies but
+        // deletes nothing (the real selection is empty while a virtual
+        // one is active).
         if self.buffer.delete_selection(Group::New) {
             self.arm_goggle();
             self.after_text_change(cx);
@@ -966,7 +1023,10 @@ impl EditorView {
     }
 
     pub(super) fn on_page_up(&mut self, _: &EditorPageUp, w: &mut Window, cx: &mut Context<Self>) {
-        // Emacs C-v/M-v: scroll a page AND move point with it.
+        // Emacs C-v/M-v: scroll a page AND move point with it. A
+        // virtual caret leaves the block first (the jump runs from the
+        // parked directive line).
+        self.clear_virtual();
         self.scroll_by_lines(-10, cx);
         for _ in 0..10 {
             self.move_vertical(-1, false, w, cx);
@@ -1022,6 +1082,7 @@ impl EditorView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_virtual();
         self.scroll_by_lines(10, cx);
         for _ in 0..10 {
             self.move_vertical(1, false, w, cx);

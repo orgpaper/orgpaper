@@ -816,7 +816,7 @@ impl WorkspaceView {
 
     /// Open `path` in a new window split from the focused one:
     /// `horizontal=true` splits to the right, `false` below.
-    pub(super) fn open_in_split(&mut self, path: &Path, horizontal: bool, cx: &mut Context<Self>) {
+    pub(crate) fn open_in_split(&mut self, path: &Path, horizontal: bool, cx: &mut Context<Self>) {
         let canon = canon_or(path.to_path_buf());
         if canon.is_dir() {
             self.show_dir_in_files(&canon, cx);
