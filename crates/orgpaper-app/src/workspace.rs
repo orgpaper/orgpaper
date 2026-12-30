@@ -811,25 +811,133 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Handle one batch of service events with targeted
+    /// invalidation: buffers only for paths actually open, the
+    /// Files tree only when a created/removed path is visible in
+    /// it (one rebuild per batch), stats/agenda/clocks only via
+    /// the render-flush dirty flags. A single external change no
+    /// longer re-queries the agenda behind a closed panel.
     fn on_service_events(&mut self, events: Vec<ServiceEvent>, cx: &mut Context<Self>) {
+        let mut changed: HashSet<PathBuf> = HashSet::new();
+        let mut created_or_removed: Vec<PathBuf> = Vec::new();
+        let mut removed: Vec<PathBuf> = Vec::new();
+        let mut rescanned = false;
+        let mut clock_changed = false;
         for ev in events {
             match ev {
-                ServiceEvent::ExternalChange(path) | ServiceEvent::Created(path) => {
-                    self.on_external_change(&path, cx);
+                ServiceEvent::Created(path) => {
+                    created_or_removed.push(path.clone());
+                    changed.insert(path);
+                }
+                ServiceEvent::ExternalChange(path) => {
+                    changed.insert(path);
                 }
                 ServiceEvent::Removed(path) => {
-                    self.set_status(format!("Removed {}", path.display()), cx);
+                    created_or_removed.push(path.clone());
+                    removed.push(path);
                 }
-                ServiceEvent::ClockChanged(_path) => {
-                    self.clocks_dirty = true;
-                }
-                ServiceEvent::Rescanned => {}
+                ServiceEvent::ClockChanged(_path) => clock_changed = true,
+                ServiceEvent::Rescanned => rescanned = true,
             }
         }
-        self.refresh_files();
-        self.mark_stats_dirty(cx);
-        cx.notify();
+        let mut touched = false;
+        // Buffers: only paths that are actually open (the common
+        // case for a rescan backlog is none of them).
+        if !changed.is_empty() {
+            let mut open: HashSet<PathBuf> = HashSet::new();
+            for ed in self.editors.clone() {
+                if let Some(p) = ed.read(cx).buffer.path.clone() {
+                    open.insert(canon_or(p));
+                }
+            }
+            for path in &changed {
+                if open.contains(&canon_or(path.clone())) {
+                    self.on_external_change(path, cx);
+                    touched = true;
+                }
+            }
+        }
+        // Removed status only when the path had a sidebar row.
+        for path in &removed {
+            let had_row = self.sidebar_rows.iter().any(|row| match row {
+                SidebarRow::File(p, _, _) | SidebarRow::Dir(p, _) => {
+                    canon_or(p.clone()) == canon_or(path.clone())
+                }
+            });
+            if had_row {
+                self.set_status(format!("Removed {}", path.display()), cx);
+                touched = true;
+            }
+        }
+        // Files tree: one rebuild per batch, only when a
+        // created/removed path is visible under the Org root, or a
+        // full rescan happened. ExternalChange never alters the
+        // listing. Collapsed directories show no row to update.
+        let sidebar_hit = rescanned
+            || created_or_removed
+                .iter()
+                .any(|p| self.sidebar_visible_path(p));
+        if sidebar_hit && self.files_mode == FilesMode::Org {
+            self.refresh_files();
+            touched = true;
+        }
+        // Index-affecting paths dirty the counters, the panel and
+        // the clocks; a clock change only the clocks.
+        let org_hit = rescanned
+            || changed.iter().chain(removed.iter()).any(|p| event_path_is_org(p));
+        if org_hit {
+            self.stats_dirty = true;
+            self.agenda_dirty = true;
+            self.clocks_dirty = true;
+            touched = true;
+        }
+        if clock_changed {
+            self.clocks_dirty = true;
+            touched = true;
+        }
+        if touched {
+            cx.notify();
+        }
     }
+
+    /// Whether `path` would currently have a row in the Org-mode
+    /// Files tree: under the root with every ancestor directory
+    /// expanded (root-level entries always qualify).
+    fn sidebar_visible_path(&self, path: &Path) -> bool {
+        if self.files_mode != FilesMode::Org {
+            return false;
+        }
+        let root = canon_or(self.files_root());
+        let p = canon_or(path.to_path_buf());
+        if !p.starts_with(&root) {
+            return false;
+        }
+        let mut cur = p.parent().map(|d| d.to_path_buf());
+        while let Some(dir) = cur {
+            if dir == root {
+                return true;
+            }
+            if !self
+                .expanded_dirs
+                .iter()
+                .any(|d| canon_or(d.clone()) == dir)
+            {
+                return false;
+            }
+            cur = dir.parent().map(|d| d.to_path_buf());
+        }
+        false
+    }
+}
+
+/// Mirror of the service-side Org suffix test, for deciding
+/// whether a path event can affect index-driven views.
+fn event_path_is_org(p: &Path) -> bool {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    name.ends_with(".org") || name.ends_with(".org_archive")
 }
 
 fn canon_or(p: PathBuf) -> PathBuf {
