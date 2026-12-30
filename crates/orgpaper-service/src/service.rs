@@ -1133,6 +1133,45 @@ mod tests {
     }
 
     #[test]
+    fn setupfile_declarations_merge_into_indexed_entries() {
+        let dir = tempdir("setupmerge");
+        std::fs::write(
+            dir.join("setup.org"),
+            "#+FILETAGS: :fromsetup:\n#+PROPERTY: Effort_ALL 0:10 1:00\n#+PRIORITIES: A D C\n#+TAGS: {alpha beta}\n* Setup headline\n",
+        )
+        .unwrap();
+        let file = dir.join("main.org");
+        std::fs::write(
+            &file,
+            "#+SETUPFILE: setup.org\n* TODO Task\n** NEXT Child\n",
+        )
+        .unwrap();
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        let entries = svc.all_entries();
+        let child = entries.iter().find(|e| e.title == "Child").unwrap();
+        assert!(
+            child.tags_all.iter().any(|t| t == "fromsetup"),
+            "setup filetag missing: {:?}",
+            child.tags_all
+        );
+        assert_eq!(child.effective_effort(), Some("0:10 1:00"));
+        assert_eq!(
+            child.doc_priority_default,
+            Some(orgpaper_core::model::Priority::Letter('C'))
+        );
+        // Exclusive group from the setup file: setting both members
+        // keeps only the last.
+        let task = entries.iter().find(|e| e.title == "Task").unwrap();
+        let edited = svc
+            .op_set_tags(&file, task.start, &["alpha".into(), "beta".into()])
+            .unwrap();
+        assert!(edited.text.contains(":beta:"), "{}", edited.text);
+        assert!(!edited.text.contains(":alpha:"), "{}", edited.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn custom_block_and_upcoming_commands_query() {
         // The manual-test fixture shape: =d= (My day) as a block
         // with today / work-TODO / WAIT sections and =u= (Upcoming

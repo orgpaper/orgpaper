@@ -32,16 +32,27 @@ impl OrgService {
     }
 
     /// The core config effective for one file: the global config
-    /// with `#+SETUPFILE:` TODO sequences merged in (the file's own
-    /// `#+TODO:` lines still win inside its document, per orgcst
-    /// resolution). Setup chains are depth-capped and cycle-safe;
-    /// an unreadable or cyclic setup file leaves the global config
-    /// in effect (the file still indexes).
+    /// with the `#+SETUPFILE:` chain merged in — TODO sequences
+    /// (the file's own `#+TODO:` lines still win inside its
+    /// document, per orgcst resolution), plus `#+FILETAGS:`,
+    /// `#+PROPERTY:`, `#+PRIORITIES:` and exclusive `#+TAGS:`
+    /// groups, which core applies under the document's own
+    /// declarations. Setup chains are depth-capped and cycle-safe;
+    /// an unreadable or cyclic setup file contributes nothing
+    /// (the file still indexes).
     pub fn effective_core_config(&self, path: &Path, text: &str) -> CoreConfig {
         let base = self.config().core.clone();
         let mut visited: HashSet<PathBuf> = HashSet::new();
         visited.insert(canon_path(path));
         let mut merged: Option<Vec<orgpaper_core::config::TodoSequenceCfg>> = None;
+        let mut setup_file_tags: Vec<String> = Vec::new();
+        let mut setup_file_properties: Vec<(String, String)> = Vec::new();
+        let mut setup_priority_range: Option<(
+            orgpaper_core::model::Priority,
+            orgpaper_core::model::Priority,
+            orgpaper_core::model::Priority,
+        )> = None;
+        let mut setup_tag_groups: Vec<orgpaper_core::config::SetupTagGroupCfg> = Vec::new();
         let mut queue: Vec<PathBuf> = setup_files_of(text, path);
         let mut depth = 0;
         while let Some(p) = queue.first().cloned() {
@@ -56,6 +67,44 @@ impl OrgService {
                 continue;
             };
             let sdoc = orgcst::parse_with(&stext, &base.parse_config());
+            for t in sdoc.file_tags() {
+                let name = t.name().to_string();
+                if !setup_file_tags.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+                    setup_file_tags.push(name);
+                }
+            }
+            for (p, _) in sdoc.file_properties() {
+                let pair = (p.base_key().to_string(), p.value().to_string());
+                if !setup_file_properties.contains(&pair) {
+                    setup_file_properties.push(pair);
+                }
+            }
+            if setup_priority_range.is_none() {
+                if let Some(r) = sdoc.priority_range() {
+                    if r.problem().is_none() {
+                        setup_priority_range = Some((
+                            orgpaper_core::model::Priority::from_atom(r.highest),
+                            orgpaper_core::model::Priority::from_atom(r.lowest),
+                            orgpaper_core::model::Priority::from_atom(r.default),
+                        ));
+                    }
+                }
+            }
+            if let Some(declared) = sdoc.declared_tags() {
+                for decl in declared.entries() {
+                    if let orgcst::TagDeclaration::Group(g) = decl {
+                        if g.kind() == orgcst::TagGroupKind::Exclusive {
+                            setup_tag_groups.push(orgpaper_core::config::SetupTagGroupCfg {
+                                members: g
+                                    .members()
+                                    .iter()
+                                    .map(|t| t.name().to_string())
+                                    .collect(),
+                            });
+                        }
+                    }
+                }
+            }
             let seqs = CoreConfig::sequences_from_orgcst(sdoc.config().todo_sequences());
             if !seqs.is_empty() {
                 let has_todo_line = stext.lines().any(|l| {
@@ -77,14 +126,15 @@ impl OrgService {
                 }
             }
         }
-        match merged {
-            Some(seqs) => {
-                let mut cfg = base;
-                cfg.todo = seqs;
-                cfg
-            }
-            None => base,
+        let mut cfg = base;
+        if let Some(seqs) = merged {
+            cfg.todo = seqs;
         }
+        cfg.setup_file_tags = setup_file_tags;
+        cfg.setup_file_properties = setup_file_properties;
+        cfg.setup_priority_range = setup_priority_range;
+        cfg.setup_tag_groups = setup_tag_groups;
+        cfg
     }
 
     /// Emit one batch to subscribers, or queue it as backlog when
