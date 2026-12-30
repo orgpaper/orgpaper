@@ -167,22 +167,34 @@ impl OrgService {
         })
     }
 
+    fn emit_clock_changed(&self, path: &Path, result: &Result<Edited, String>) {
+        if result.is_ok() {
+            self.queue_pending(&[ServiceEvent::ClockChanged(canon_path(path))]);
+        }
+    }
+
     pub fn op_clock_in(&self, path: &Path, start: usize, now: Now) -> Result<Edited, String> {
-        self.perform(path, |text, core| {
+        let result = self.perform(path, |text, core| {
             orgpaper_core::ops::clock_in(text, core, start, now)
-        })
+        });
+        self.emit_clock_changed(path, &result);
+        result
     }
 
     pub fn op_clock_out(&self, path: &Path, start: usize, now: Now) -> Result<Edited, String> {
-        self.perform(path, |text, core| {
+        let result = self.perform(path, |text, core| {
             orgpaper_core::ops::clock_out(text, core, start, now)
-        })
+        });
+        self.emit_clock_changed(path, &result);
+        result
     }
 
     pub fn op_clock_cancel(&self, path: &Path, start: usize) -> Result<Edited, String> {
-        self.perform(path, |text, core| {
+        let result = self.perform(path, |text, core| {
             orgpaper_core::ops::clock_cancel(text, core, start)
-        })
+        });
+        self.emit_clock_changed(path, &result);
+        result
     }
 
     pub fn op_kill_entry(&self, path: &Path, start: usize) -> Result<Edited, String> {

@@ -36,14 +36,27 @@ mod ops;
 mod platform;
 mod spell;
 
+/// Events the service reports to the app. `Created`/`Removed` are
+/// filesystem facts (the Files tree is built from directory
+/// listings, not the index, so they fire whether or not the path
+/// was ever indexed); `ExternalChange` is an index fact (the file
+/// was indexed, its hash changed, and the reindex succeeded).
+/// Own writes never surface: the write updates the index hash
+/// first. A `Rescanned` batch is emitted after any full rescan,
+/// last in its batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceEvent {
-    /// A file changed on disk outside our own writes (reindexed already).
+    /// A path appeared on disk that the index did not know.
+    Created(PathBuf),
+    /// An indexed file changed on disk (reindexed already).
     ExternalChange(PathBuf),
-    /// A file was deleted from disk (removed from the index).
+    /// A path vanished from disk (removed from the index if present).
     Removed(PathBuf),
-    /// Full index (re)scan finished.
+    /// Full index (re)scan finished; per-file events of the scan
+    /// precede it in the same batch.
     Rescanned,
+    /// A clock operation changed the running-clock set on this file.
+    ClockChanged(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -196,9 +209,11 @@ pub struct OrgService {
     _watcher: Mutex<Option<WatcherHandle>>,
     protocol_rx: Mutex<Option<mpsc::Receiver<String>>>,
     protocol_local: Mutex<Vec<String>>,
-    /// Set when a `rescan_all` finished since the last poll, so the
-    /// app re-queries (startup agenda/search see fresh entries).
-    rescan_done: Mutex<bool>,
+    /// Events produced outside watcher classification (rescan
+    /// batches, clock operations), drained by `poll_events` in
+    /// emission order. Replaced by the push bus in the event-bus
+    /// step; the queue stays as the no-subscriber backlog.
+    pending_events: Mutex<std::collections::VecDeque<ServiceEvent>>,
     _protocol_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Minibuffer frecency stats (prescient-style): key (`cmd:<name>`,
     /// `file:<path>`, `dir:<path>`) -> (decayed count, last use unix).
@@ -245,7 +260,7 @@ impl OrgService {
             _watcher: Mutex::new(None),
             protocol_rx: Mutex::new(None),
             protocol_local: Mutex::new(Vec::new()),
-            rescan_done: Mutex::new(false),
+            pending_events: Mutex::new(std::collections::VecDeque::new()),
             _protocol_thread: Mutex::new(None),
             frecency: Mutex::new(frecency),
             frecency_session: Mutex::new(HashMap::new()),
@@ -1400,6 +1415,126 @@ mod tests {
         );
         let titles: Vec<String> = svc.all_entries().iter().map(|e| e.title.clone()).collect();
         assert_eq!(titles, vec!["Three".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_classifies_created_external_and_removed() {
+        let dir = tempdir("watchclass");
+        let file = dir.join("a.org");
+        std::fs::write(&file, "* One\n").unwrap();
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        let _ = svc.poll_events();
+        svc.start_watcher(50).unwrap();
+        // canon_path cannot resolve a deleted file's parent
+        // symlink (/var vs /private/var), so compare through the
+        // canonical parent plus the file name.
+        let canonish = |path: &Path| -> PathBuf {
+            let parent = path.parent().unwrap_or(path);
+            let name = path.file_name().unwrap_or_default();
+            canon_path(parent).join(name)
+        };
+        let has = |evs: &[ServiceEvent], path: &Path| {
+            evs.iter().any(|e| match e {
+                ServiceEvent::Created(p)
+                | ServiceEvent::ExternalChange(p)
+                | ServiceEvent::Removed(p)
+                | ServiceEvent::ClockChanged(p) => *p == canonish(path),
+                ServiceEvent::Rescanned => false,
+            })
+        };
+        // New Org file: Created, not ExternalChange.
+        let b = dir.join("b.org");
+        std::fs::write(&b, "* B\n").unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let evs = svc.poll_events();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, ServiceEvent::Created(p) if p == &canonish(&b))),
+            "created missed: {evs:?}"
+        );
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, ServiceEvent::ExternalChange(p) if p == &canonish(&b))),
+            "created misclassified: {evs:?}"
+        );
+        // New non-Org file: still a filesystem Created.
+        let c = dir.join("c.txt");
+        std::fs::write(&c, "hi\n").unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let evs = svc.poll_events();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, ServiceEvent::Created(p) if p == &canonish(&c))),
+            "non-org created missed: {evs:?}"
+        );
+        // Edited indexed file: ExternalChange.
+        std::fs::write(&file, "* One edited\n").unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let evs = svc.poll_events();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, ServiceEvent::ExternalChange(p) if p == &canonish(&file))),
+            "external change missed: {evs:?}"
+        );
+        // File created and deleted inside one debounce window, never
+        // indexed: Removed is a filesystem fact and still fires.
+        let d = dir.join("d.org");
+        std::fs::write(&d, "* D\n").unwrap();
+        std::fs::remove_file(&d).unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let evs = svc.poll_events();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, ServiceEvent::Removed(p) if p == &canonish(&d))),
+            "unindexed removed missed: {evs:?}"
+        );
+        assert!(has(&evs, &d));
+        // Deleted indexed file: Removed, and gone from the index.
+        std::fs::remove_file(&file).unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let evs = svc.poll_events();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, ServiceEvent::Removed(p) if p == &canonish(&file))),
+            "removed missed: {evs:?}"
+        );
+        assert!(svc.index.file_hash(&canon_path(&file)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clock_ops_emit_clock_changed() {
+        let dir = tempdir("clockev");
+        let file = dir.join("tasks.org");
+        std::fs::write(&file, "* NEXT Task\n").unwrap();
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        let _ = svc.poll_events();
+        let entry = svc
+            .all_entries()
+            .into_iter()
+            .find(|e| e.title == "Task")
+            .unwrap();
+        let now = Now {
+            date: Date::new(2026, 12, 24).unwrap(),
+            time: (9, 0),
+        };
+        svc.op_clock_in(&file, entry.start, now).unwrap();
+        let evs = svc.poll_events();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, ServiceEvent::ClockChanged(p) if p == &canon_path(&file))),
+            "clock-in event missed: {evs:?}"
+        );
+        svc.op_clock_out(&file, entry.start, now).unwrap();
+        let evs = svc.poll_events();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, ServiceEvent::ClockChanged(p) if p == &canon_path(&file))),
+            "clock-out event missed: {evs:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

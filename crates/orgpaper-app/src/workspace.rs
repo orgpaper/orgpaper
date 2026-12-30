@@ -814,11 +814,14 @@ impl WorkspaceView {
     fn on_service_events(&mut self, events: Vec<ServiceEvent>, cx: &mut Context<Self>) {
         for ev in events {
             match ev {
-                ServiceEvent::ExternalChange(path) => {
+                ServiceEvent::ExternalChange(path) | ServiceEvent::Created(path) => {
                     self.on_external_change(&path, cx);
                 }
                 ServiceEvent::Removed(path) => {
                     self.set_status(format!("Removed {}", path.display()), cx);
+                }
+                ServiceEvent::ClockChanged(_path) => {
+                    self.clocks_dirty = true;
                 }
                 ServiceEvent::Rescanned => {}
             }

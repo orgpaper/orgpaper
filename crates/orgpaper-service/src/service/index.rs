@@ -87,8 +87,28 @@ impl OrgService {
         }
     }
 
+    /// Append events to the pending queue (one locked batch, so a
+    /// rescan batch stays contiguous with its `Rescanned` last).
+    pub(super) fn queue_pending(&self, events: &[ServiceEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.pending_events.lock() {
+            q.extend(events.iter().cloned());
+        }
+    }
+
+    pub(super) fn drain_pending(&self) -> Vec<ServiceEvent> {
+        match self.pending_events.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Scan `org_dir`: reindex changed Org files, drop vanished ones.
-    /// Returns the number of indexed entries.
+    /// Returns the number of indexed entries. Emits one pending
+    /// batch: per-file `Created`/`ExternalChange`/`Removed`, then
+    /// `Rescanned` as the batch barrier.
     pub fn rescan_all(&self) -> Result<usize, String> {
         let on_disk: HashSet<PathBuf> = self
             .org_files()
@@ -96,25 +116,96 @@ impl OrgService {
             .map(|p| canon_path(&p))
             .collect();
         let mut total = 0usize;
+        let mut events: Vec<ServiceEvent> = Vec::new();
         for f in &on_disk {
+            let indexed_hash = self.index.file_hash(f);
             let Ok(hash) = fsio::hash_file(f) else {
                 continue;
             };
-            if self.index.file_hash(f) != Some(hash) {
-                if let Ok(n) = self.index_file(f) {
+            if indexed_hash == Some(hash) {
+                continue;
+            }
+            match self.index_file(f) {
+                Ok(n) => {
                     total += n;
+                    events.push(if indexed_hash.is_some() {
+                        ServiceEvent::ExternalChange(f.clone())
+                    } else {
+                        ServiceEvent::Created(f.clone())
+                    });
+                }
+                Err(_) => {
+                    if indexed_hash.is_none() {
+                        events.push(ServiceEvent::Created(f.clone()));
+                    }
                 }
             }
         }
         for f in self.index.all_file_paths() {
             if !on_disk.contains(&f) {
                 let _ = self.index.delete_file(&f);
+                events.push(ServiceEvent::Removed(f));
             }
         }
-        if let Ok(mut done) = self.rescan_done.lock() {
-            *done = true;
-        }
+        events.push(ServiceEvent::Rescanned);
+        self.queue_pending(&events);
         Ok(total)
+    }
+
+    /// Classify one debounced watcher batch into typed events,
+    /// reindexing what the index needs. Hidden paths (leading dot
+    /// in the file name) are skipped: the Files tree never shows
+    /// them. Existence events (`Created`/`Removed`) are filesystem
+    /// facts and fire regardless of index state; `ExternalChange`
+    /// fires only for a previously indexed file whose reindex
+    /// succeeded. Directories produce no event on creation (their
+    /// removal does, as `Removed`).
+    pub(super) fn classify_paths(&self, changed: HashSet<PathBuf>) -> Vec<ServiceEvent> {
+        let mut events = Vec::new();
+        for path in changed {
+            let hidden = path
+                .file_name()
+                .map(|n| n.to_string_lossy().starts_with('.'))
+                .unwrap_or(false);
+            if hidden {
+                continue;
+            }
+            let path = canon_path(&path);
+            if !path.exists() {
+                if self.index.file_hash(&path).is_some() {
+                    let _ = self.index.delete_file(&path);
+                }
+                events.push(ServiceEvent::Removed(path));
+                continue;
+            }
+            let is_dir = std::fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
+            if is_dir {
+                continue;
+            }
+            let indexed_hash = self.index.file_hash(&path);
+            if indexed_hash.is_none() {
+                if let Ok(hash) = fsio::hash_file(&path) {
+                    if self.index.file_hash(&path) != Some(hash) {
+                        let _ = self.index_file(&path);
+                    }
+                }
+                events.push(ServiceEvent::Created(path));
+                continue;
+            }
+            if !path_is_org(&path) {
+                continue;
+            }
+            let Ok(hash) = fsio::hash_file(&path) else {
+                continue;
+            };
+            if indexed_hash == Some(hash) {
+                continue; // our own write (or no-op touch)
+            }
+            if self.index_file(&path).is_ok() {
+                events.push(ServiceEvent::ExternalChange(path));
+            }
+        }
+        events
     }
 
     pub fn start_watcher(&self, debounce_ms: u64) -> Result<(), String> {
@@ -130,18 +221,15 @@ impl OrgService {
         Ok(())
     }
 
-    /// Drain pending watcher batches, reindexing changed files. Own writes
-    /// are suppressed by the index hash comparison. The app's bridge calls
-    /// this periodically and forwards the events to views.
+    /// Drain pending watcher batches, reindexing changed files.
+    /// Returns queued events (rescan batches, clock changes)
+    /// first, then the classified watcher batch. Own writes are
+    /// suppressed by the index hash comparison inside
+    /// [`Self::classify_paths`]. The app's bridge calls this
+    /// periodically and forwards the events to views.
     pub fn poll_events(&self) -> Vec<ServiceEvent> {
-        let mut events = Vec::new();
-        if let Ok(mut done) = self.rescan_done.lock() {
-            if *done {
-                *done = false;
-                events.push(ServiceEvent::Rescanned);
-            }
-        }
-        let batches: Vec<Vec<PathBuf>> = {
+        let mut events = self.drain_pending();
+        let changed: HashSet<PathBuf> = {
             let guard = match self.watcher_rx.lock() {
                 Ok(g) => g,
                 Err(_) => return events,
@@ -149,35 +237,14 @@ impl OrgService {
             let Some(rx) = guard.as_ref() else {
                 return events;
             };
-            let mut acc = Vec::new();
+            let mut acc: HashSet<PathBuf> = HashSet::new();
             while let Ok(batch) = rx.try_recv() {
-                acc.push(batch);
+                acc.extend(batch);
             }
             acc
         };
-        let mut changed: HashSet<PathBuf> = HashSet::new();
-        for b in batches {
-            changed.extend(b);
-        }
-        for path in changed {
-            if !path_is_org(&path) {
-                continue;
-            }
-            let path = canon_path(&path);
-            if !path.exists() {
-                let _ = self.index.delete_file(&path);
-                events.push(ServiceEvent::Removed(path));
-                continue;
-            }
-            let Ok(hash) = fsio::hash_file(&path) else {
-                continue;
-            };
-            if self.index.file_hash(&path) == Some(hash) {
-                continue; // our own write (or no-op touch)
-            }
-            if self.index_file(&path).is_ok() {
-                events.push(ServiceEvent::ExternalChange(path));
-            }
+        if !changed.is_empty() {
+            events.extend(self.classify_paths(changed));
         }
         events
     }
