@@ -19,7 +19,7 @@ This file lists features that are not yet supported or are planned for later ver
 
 ** Org keywords and file settings
 
-- =#+SETUPFILE:= chains are resolved by the service (cycle protection, depth cap) and merged under the document's own declarations: TODO sequences, =#+TAGS:= exclusive groups, =#+PRIORITIES:=, =#+FILETAGS:= and =#+PROPERTY:= defaults (including =KEY_ALL=). The merge applies at index extraction; the live editor buffer still parses with the global config, so setup-sourced values show in the agenda/inspector after save, not in unsaved buffers.
+- =#+SETUPFILE:= chains are resolved by the service (cycle protection, depth cap) and merged under the document's own declarations: TODO sequences, =#+TAGS:= exclusive groups, =#+PRIORITIES:=, =#+FILETAGS:= and =#+PROPERTY:= defaults (including =KEY_ALL=). The merge applies at index extraction (agenda tags, matcher properties, priority defaults); the live editor and inspector parse buffers with the global config, so setup-sourced values do not show there, only in indexed views.
 
 - =#+PROPERTY:= defaults appear in effective property reads (inherited =Effort=, =CATEGORY=, matcher properties); the agenda Effort prompt offers the file's =Effort_ALL= values as completions.
 

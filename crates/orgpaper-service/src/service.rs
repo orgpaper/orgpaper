@@ -1157,6 +1157,10 @@ mod tests {
         );
         assert_eq!(child.effective_effort(), Some("0:10 1:00"));
         assert_eq!(
+            svc.property_all_values(&file, "Effort"),
+            vec!["0:10".to_string(), "1:00".to_string()]
+        );
+        assert_eq!(
             child.doc_priority_default,
             Some(orgpaper_core::model::Priority::Letter('C'))
         );

@@ -84,6 +84,13 @@ impl OrgService {
                     .collect();
             }
         }
+        // Setup-chain merge: the document's own declaration wins
+        // (above); otherwise offer the setup files' values.
+        for (k, v) in &core.setup_file_properties {
+            if k.eq_ignore_ascii_case(&want) {
+                return v.split_whitespace().map(|s| s.to_string()).collect();
+            }
+        }
         Vec::new()
     }
 
