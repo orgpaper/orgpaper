@@ -8,7 +8,7 @@ pub(super) struct PendingCapture {
 }
 
 impl WorkspaceView {
-    pub(super) fn capture_ctx(&self, cx: &mut Context<Self>) -> CaptureCtx {
+    pub(super) fn capture_ctx(&mut self, cx: &mut Context<Self>) -> CaptureCtx {
         let ed = self.focused_editor();
         let (a, b) = ed.read(cx).buffer.selection_range();
         let initial = ed.read(cx).buffer.snapshot()[a..b].to_string();
@@ -42,6 +42,34 @@ impl WorkspaceView {
             link_keywords.insert("description".into(), l.description.clone());
             link_keywords.insert("annotation".into(), l.annotation.clone());
         }
+        // Active-clock context (%k/%K): refresh first so a clock
+        // started in the editor a moment ago counts; the oldest
+        // running clock is the current one (Emacs keeps a single
+        // clock marker). The link prefers the entry ID, else a
+        // file::heading search link, like org-store-link.
+        self.refresh_running_clocks(cx);
+        let (clock_title, clock_link) = match self.running_clocks.first() {
+            Some(c) => {
+                let raw_target = match &c.entry_ref.id {
+                    Some(id) => format!("id:{id}"),
+                    None => {
+                        format!("file:{}::*{}", c.entry_ref.file.display(), c.title)
+                    }
+                };
+                let annotation = format!("[[{}][{}]]", raw_target, c.title);
+                (
+                    Some(c.title.clone()),
+                    Some(CaptureLink {
+                        content: c.title.clone(),
+                        literal: annotation.clone(),
+                        annotation,
+                        raw_target,
+                        description: c.title.clone(),
+                    }),
+                )
+            }
+            None => (None, None),
+        };
         // Kill-ring head + system clipboard snapshots, taken once.
         let kill_ring_head = ed.update(cx, |e, ecx| e.kill_ring_head(ecx));
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
@@ -76,6 +104,8 @@ impl WorkspaceView {
             link_keywords,
             property_completions,
             base_dir,
+            clock_title,
+            clock_link,
         }
     }
 

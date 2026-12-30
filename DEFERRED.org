@@ -47,11 +47,11 @@ Supported now:
 - =%c= and =%x=, from kill-ring and clipboard snapshots.
 - =%\N= and =%\*N= back-references, and the specialized prompt forms =%^{prompt}X= and =%^{PROP}p=.
 - =\%= as a literal percent.
+- =%k= and =%K=, the title and link of the oldest running clock (empty when none runs, as in Emacs).
 
 Still not supported:
 
 - =%(sexp)= requires Elisp evaluation and is refused by policy. Elisp evaluation is intentionally not supported.
-- =%k= and =%K= need a global active-clock state, which Org Paper does not have yet.
 - The =%^C= / =%^L= candidate picker: the prompt defaults to the kill-ring head or clipboard instead of offering a choice list.
 - Type-specific =%:keyword= properties (bbdb, gnus, info, w3m, and so on): no such context sources in this GUI.
 
