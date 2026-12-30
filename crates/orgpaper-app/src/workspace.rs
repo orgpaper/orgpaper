@@ -670,25 +670,44 @@ impl WorkspaceView {
         ws.refresh_stats(cx);
         ws.echo_spell_diagnostics(cx);
         ws.echo_keybinding_report(&keybinding_report, cx);
-        // Service event bridge: poll the watcher on a timer.
+        // Service event bridge: the service pushes typed events
+        // (watcher pump classification, rescan batches, clock
+        // changes, protocol URLs) and this task forwards each
+        // drained batch to the view. No polling timer is involved
+        // in event delivery.
+        let event_rx = service.subscribe_events();
+        cx.spawn(
+            async move |this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
+                while let Ok(first) = event_rx.recv().await {
+                    let mut batch = vec![first];
+                    while let Ok(ev) = event_rx.try_recv() {
+                        batch.push(ev);
+                    }
+                    let _ = this.update(cx, |ws, cx| ws.on_service_events(batch, cx));
+                }
+            },
+        )
+        .detach();
+        // Housekeeping tick (1s): the jobs the push bus cannot do.
+        // Open files outside the watcher root (org_dir) are stat-
+        // polled; midnight is a real wall-clock event; the clock
+        // chip text ages once a minute (a repaint only — clock
+        // state arrives via clocks_dirty and service events);
+        // window-state flush piggybacks here and on app quit.
         let svc = service.clone();
         cx.spawn(
             async move |this: WeakEntity<WorkspaceView>, cx: &mut AsyncApp| {
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(300))
+                        .timer(Duration::from_secs(1))
                         .await;
-                    let events = svc.poll_events();
                     let today = svc.today();
-                    let protocol_urls = svc.poll_protocol();
+                    // Fallback drain: normally empty (live events
+                    // arrive via the bus spawn above); anything a
+                    // dead subscription missed is forwarded here.
+                    let drained = svc.poll_events();
                     let _ = this.update(cx, |ws, cx| {
-                        // Persist a resize observed since the last
-                        // tick (at most once per poll, not per drag
-                        // tick).
                         ws.flush_pending_window_state();
-                        for url in &protocol_urls {
-                            ws.handle_protocol_url(url, cx);
-                        }
                         // Midnight freshness: the wall-clock date
                         // moved since the last stats refresh, so
                         // counters and the open week re-query even
@@ -715,8 +734,8 @@ impl WorkspaceView {
                                 cx.notify();
                             }
                         }
-                        if !events.is_empty() {
-                            ws.on_service_events(events, cx);
+                        if !drained.is_empty() {
+                            ws.on_service_events(drained, cx);
                         }
                         // Poll fallback for open files outside the
                         // watcher root (org_dir): cheap stat check,
@@ -740,8 +759,8 @@ impl WorkspaceView {
 
     /// Observe main-window resizes (registered from `main` once the
     /// window exists): each new size becomes the pending state the
-    /// poll loop and app quit persist. The subscription lives in
-    /// `_subscriptions` for the view's lifetime.
+    /// housekeeping tick and app quit persist. The subscription
+    /// lives in `_subscriptions` for the view's lifetime.
     pub fn install_window_bounds_observer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.observe_window_bounds(window, |ws, window, _cx| {
             ws.note_window_bounds(window);
@@ -823,6 +842,7 @@ impl WorkspaceView {
         let mut removed: Vec<PathBuf> = Vec::new();
         let mut rescanned = false;
         let mut clock_changed = false;
+        let mut protocol_urls: Vec<String> = Vec::new();
         for ev in events {
             match ev {
                 ServiceEvent::Created(path) => {
@@ -837,10 +857,17 @@ impl WorkspaceView {
                     removed.push(path);
                 }
                 ServiceEvent::ClockChanged(_path) => clock_changed = true,
+                ServiceEvent::ProtocolOpen(url) => protocol_urls.push(url),
                 ServiceEvent::Rescanned => rescanned = true,
             }
         }
         let mut touched = false;
+        // Protocol URLs first, as the old poll tick handled them
+        // before file events (a capture may write files itself).
+        for url in &protocol_urls {
+            self.handle_protocol_url(url, cx);
+            touched = true;
+        }
         // Buffers: only paths that are actually open (the common
         // case for a rescan backlog is none of them).
         if !changed.is_empty() {

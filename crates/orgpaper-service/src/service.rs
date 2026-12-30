@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, mpsc};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orgpaper_core::agenda::{AgendaItem, AgendaKind, AgendaView, agenda as core_agenda};
@@ -57,6 +57,39 @@ pub enum ServiceEvent {
     Rescanned,
     /// A clock operation changed the running-clock set on this file.
     ClockChanged(PathBuf),
+    /// An `org-protocol:` URL arrived (socket listener or launch
+    /// argument). The only non-filesystem variant.
+    ProtocolOpen(String),
+}
+
+/// Push bus for [`ServiceEvent`]s: subscribers receive batches in
+/// emission order; with no subscriber, events accumulate in the
+/// backlog and the next subscriber (or `poll_events`) drains it.
+/// One batch is emitted under one lock, so a rescan batch stays
+/// contiguous with its `Rescanned` last.
+pub(crate) struct EventBus {
+    senders: Vec<async_channel::Sender<ServiceEvent>>,
+    backlog: std::collections::VecDeque<ServiceEvent>,
+}
+
+impl EventBus {
+    fn emit(&mut self, events: &[ServiceEvent]) {
+        if self.senders.is_empty() {
+            self.backlog.extend(events.iter().cloned());
+            return;
+        }
+        for ev in events {
+            // Unbounded channel: try_send fails only when the
+            // receiver is gone; prune dead subscribers.
+            self.senders.retain(|s| s.try_send(ev.clone()).is_ok());
+        }
+    }
+}
+
+pub(crate) fn bus_emit(bus: &Arc<Mutex<EventBus>>, events: &[ServiceEvent]) {
+    if let Ok(mut bus) = bus.lock() {
+        bus.emit(events);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -205,15 +238,11 @@ pub struct OrgService {
     platform: Box<dyn orgpaper_platform::Platform>,
     index: Arc<Index>,
     spell: Mutex<SpellService>,
-    watcher_rx: Mutex<Option<mpsc::Receiver<Vec<PathBuf>>>>,
     _watcher: Mutex<Option<WatcherHandle>>,
-    protocol_rx: Mutex<Option<mpsc::Receiver<String>>>,
-    protocol_local: Mutex<Vec<String>>,
-    /// Events produced outside watcher classification (rescan
-    /// batches, clock operations), drained by `poll_events` in
-    /// emission order. Replaced by the push bus in the event-bus
-    /// step; the queue stays as the no-subscriber backlog.
-    pending_events: Mutex<std::collections::VecDeque<ServiceEvent>>,
+    /// Push bus for typed events (watcher pump, rescan batches,
+    /// clock operations, protocol URLs). Shared with the protocol
+    /// listener thread, hence the `Arc`.
+    event_bus: Arc<Mutex<EventBus>>,
     _protocol_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Minibuffer frecency stats (prescient-style): key (`cmd:<name>`,
     /// `file:<path>`, `dir:<path>`) -> (decayed count, last use unix).
@@ -256,11 +285,11 @@ impl OrgService {
             platform,
             index,
             spell: Mutex::new(spell),
-            watcher_rx: Mutex::new(None),
             _watcher: Mutex::new(None),
-            protocol_rx: Mutex::new(None),
-            protocol_local: Mutex::new(Vec::new()),
-            pending_events: Mutex::new(std::collections::VecDeque::new()),
+            event_bus: Arc::new(Mutex::new(EventBus {
+                senders: Vec::new(),
+                backlog: std::collections::VecDeque::new(),
+            })),
             _protocol_thread: Mutex::new(None),
             frecency: Mutex::new(frecency),
             frecency_session: Mutex::new(HashMap::new()),
@@ -1390,7 +1419,7 @@ mod tests {
         let dir = tempdir("watch");
         let file = dir.join("a.org");
         std::fs::write(&file, "* One\n").unwrap();
-        let svc = test_service(&dir);
+        let svc = std::sync::Arc::new(test_service(&dir));
         svc.rescan_all().unwrap();
         // A finished rescan surfaces once as Rescanned.
         let evs = svc.poll_events();
@@ -1423,7 +1452,7 @@ mod tests {
         let dir = tempdir("watchclass");
         let file = dir.join("a.org");
         std::fs::write(&file, "* One\n").unwrap();
-        let svc = test_service(&dir);
+        let svc = std::sync::Arc::new(test_service(&dir));
         svc.rescan_all().unwrap();
         let _ = svc.poll_events();
         svc.start_watcher(50).unwrap();
@@ -1441,7 +1470,7 @@ mod tests {
                 | ServiceEvent::ExternalChange(p)
                 | ServiceEvent::Removed(p)
                 | ServiceEvent::ClockChanged(p) => *p == canonish(path),
-                ServiceEvent::Rescanned => false,
+                ServiceEvent::Rescanned | ServiceEvent::ProtocolOpen(_) => false,
             })
         };
         // New Org file: Created, not ExternalChange.
@@ -1535,6 +1564,56 @@ mod tests {
                 .any(|e| matches!(e, ServiceEvent::ClockChanged(p) if p == &canon_path(&file))),
             "clock-out event missed: {evs:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_bus_replays_backlog_then_delivers_live() {
+        let dir = tempdir("bus");
+        let file = dir.join("tasks.org");
+        std::fs::write(&file, "* NEXT Task\n").unwrap();
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        // Backlog before any subscription: delivered on subscribe,
+        // Rescanned last in its batch.
+        let rx = svc.subscribe_events();
+        let mut got: Vec<ServiceEvent> = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            got.push(ev);
+        }
+        assert!(
+            matches!(got.last(), Some(ServiceEvent::Rescanned)),
+            "backlog order wrong: {got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|e| matches!(e, ServiceEvent::Created(p) if p == &canon_path(&file))),
+            "backlog missing Created: {got:?}"
+        );
+        // Live delivery without polling.
+        let entry = svc
+            .all_entries()
+            .into_iter()
+            .find(|e| e.title == "Task")
+            .unwrap();
+        let now = Now {
+            date: Date::new(2026, 12, 24).unwrap(),
+            time: (9, 0),
+        };
+        svc.op_clock_in(&file, entry.start, now).unwrap();
+        let live = rx.try_recv().expect("live ClockChanged missed");
+        assert!(
+            matches!(live, ServiceEvent::ClockChanged(ref p) if p == &canon_path(&file)),
+            "live event wrong: {live:?}"
+        );
+        svc.queue_protocol_url("org-protocol://capture?template=x".to_string());
+        let live = rx.try_recv().expect("live ProtocolOpen missed");
+        assert!(
+            matches!(live, ServiceEvent::ProtocolOpen(ref u) if u.contains("capture")),
+            "protocol event wrong: {live:?}"
+        );
+        // Nothing also lands in the poll backlog once subscribed.
+        assert!(svc.poll_events().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

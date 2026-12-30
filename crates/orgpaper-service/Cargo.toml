@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Org Paper backend service: config, SQLite entry index, filesystem watcher, safe writes, and file-level operations over orgpaper-core. No GPUI dependency."
 
 [dependencies]
+async-channel.workspace = true
 orgpaper-core.workspace = true
 orgpaper-platform = { path = "../orgpaper-platform" }
 orgcst.workspace = true

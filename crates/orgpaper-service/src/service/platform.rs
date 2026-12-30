@@ -35,7 +35,7 @@ impl OrgService {
                 Err(_) => return,
             };
             let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
-            let (tx, rx) = mpsc::channel::<String>();
+            let bus = Arc::clone(&self.event_bus);
             let handle = std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { continue };
@@ -44,14 +44,11 @@ impl OrgService {
                     if reader.read_line(&mut line).is_ok() {
                         let line = line.trim().to_string();
                         if !line.is_empty() {
-                            let _ = tx.send(line);
+                            bus_emit(&bus, &[ServiceEvent::ProtocolOpen(line)]);
                         }
                     }
                 }
             });
-            if let Ok(mut slot) = self.protocol_rx.lock() {
-                *slot = Some(rx);
-            }
             if let Ok(mut slot) = self._protocol_thread.lock() {
                 *slot = Some(handle);
             }
@@ -69,39 +66,10 @@ impl OrgService {
 
     /// Queue a URL received as this process's own launch argument.
     pub fn queue_protocol_url(&self, url: String) {
-        // Reuse the socket channel when present; otherwise stash it
-        // in the lock slot as a pre-created channel with one item.
-        let mut guard = match self.protocol_rx.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if guard.is_none() {
-            let (tx, rx) = mpsc::channel::<String>();
-            let _ = tx.send(url);
-            *guard = Some(rx);
-        } else {
-            // The listener thread owns the channel sender; queue
-            // locally instead (drained by poll_protocol).
-            if let Ok(mut q) = self.protocol_local.lock() {
-                q.push(url);
-            }
-        }
-    }
-
-    /// Drain queued org-protocol URLs (one per line from clients).
-    pub fn poll_protocol(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        if let Ok(mut q) = self.protocol_local.lock() {
-            out.append(&mut *q);
-        }
-        if let Ok(guard) = self.protocol_rx.lock() {
-            if let Some(rx) = guard.as_ref() {
-                while let Ok(u) = rx.try_recv() {
-                    out.push(u);
-                }
-            }
-        }
-        out
+        // Directly onto the bus: delivered live to a subscription,
+        // or held in the backlog until the workspace subscribes
+        // (the launch-argument URL is queued before it exists).
+        bus_emit(&self.event_bus, &[ServiceEvent::ProtocolOpen(url)]);
     }
 
     /// Forward a URL to a running instance over its socket; when no

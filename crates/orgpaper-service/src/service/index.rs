@@ -87,22 +87,32 @@ impl OrgService {
         }
     }
 
-    /// Append events to the pending queue (one locked batch, so a
-    /// rescan batch stays contiguous with its `Rescanned` last).
+    /// Emit one batch to subscribers, or queue it as backlog when
+    /// nobody is subscribed (one locked batch, so a rescan batch
+    /// stays contiguous with its `Rescanned` last).
     pub(super) fn queue_pending(&self, events: &[ServiceEvent]) {
-        if events.is_empty() {
-            return;
-        }
-        if let Ok(mut q) = self.pending_events.lock() {
-            q.extend(events.iter().cloned());
-        }
+        bus_emit(&self.event_bus, events);
     }
 
     pub(super) fn drain_pending(&self) -> Vec<ServiceEvent> {
-        match self.pending_events.lock() {
-            Ok(mut q) => q.drain(..).collect(),
+        match self.event_bus.lock() {
+            Ok(mut bus) => bus.backlog.drain(..).collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// Subscribe to the push bus. Events emitted before the first
+    /// subscription (startup rescan, launch protocol URL) are
+    /// replayed from the backlog in order.
+    pub fn subscribe_events(&self) -> async_channel::Receiver<ServiceEvent> {
+        let (tx, rx) = async_channel::unbounded::<ServiceEvent>();
+        if let Ok(mut bus) = self.event_bus.lock() {
+            for ev in bus.backlog.drain(..) {
+                let _ = tx.try_send(ev);
+            }
+            bus.senders.push(tx);
+        }
+        rx
     }
 
     /// Scan `org_dir`: reindex changed Org files, drop vanished ones.
@@ -208,7 +218,12 @@ impl OrgService {
         events
     }
 
-    pub fn start_watcher(&self, debounce_ms: u64) -> Result<(), String> {
+    /// Start the directory watcher plus its classification pump:
+    /// a dedicated thread blocks on the debounced path batches,
+    /// classifies and reindexes them, and pushes the typed events
+    /// to the bus. Takes `&Arc<Self>` because the pump thread
+    /// owns the service for as long as it runs.
+    pub fn start_watcher(self: &Arc<Self>, debounce_ms: u64) -> Result<(), String> {
         if self._watcher.lock().map(|w| w.is_some()).unwrap_or(false) {
             return Ok(());
         }
@@ -216,37 +231,30 @@ impl OrgService {
             self.config().org_dir.clone(),
             Duration::from_millis(debounce_ms),
         )?;
-        *self.watcher_rx.lock().map_err(|_| "lock poisoned")? = Some(rx);
+        let this = Arc::clone(self);
+        std::thread::spawn(move || {
+            while let Ok(batch) = rx.recv() {
+                let changed: HashSet<PathBuf> = batch.into_iter().collect();
+                if changed.is_empty() {
+                    continue;
+                }
+                let events = this.classify_paths(changed);
+                bus_emit(&this.event_bus, &events);
+            }
+        });
         *self._watcher.lock().map_err(|_| "lock poisoned")? = Some(handle);
         Ok(())
     }
 
-    /// Drain pending watcher batches, reindexing changed files.
-    /// Returns queued events (rescan batches, clock changes)
-    /// first, then the classified watcher batch. Own writes are
-    /// suppressed by the index hash comparison inside
-    /// [`Self::classify_paths`]. The app's bridge calls this
-    /// periodically and forwards the events to views.
+    /// Drain events queued while nobody was subscribed (the
+    /// no-subscriber backlog: service tests and any caller that
+    /// prefers polling). With a live subscription, events are
+    /// delivered there instead and this returns only what the
+    /// subscription missed (nothing, in normal operation).
+    /// Classification/reindexing happens on the watcher pump
+    /// thread, not here.
     pub fn poll_events(&self) -> Vec<ServiceEvent> {
-        let mut events = self.drain_pending();
-        let changed: HashSet<PathBuf> = {
-            let guard = match self.watcher_rx.lock() {
-                Ok(g) => g,
-                Err(_) => return events,
-            };
-            let Some(rx) = guard.as_ref() else {
-                return events;
-            };
-            let mut acc: HashSet<PathBuf> = HashSet::new();
-            while let Ok(batch) = rx.try_recv() {
-                acc.extend(batch);
-            }
-            acc
-        };
-        if !changed.is_empty() {
-            events.extend(self.classify_paths(changed));
-        }
-        events
+        self.drain_pending()
     }
 }
 
