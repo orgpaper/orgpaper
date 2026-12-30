@@ -13,6 +13,6 @@ pub use config::{
 };
 pub use index::BodyHit;
 pub use service::{
-    AgendaHit, AgendaQuery, FileEntry, OrgService, PlanningSlot, RunningClock, ServiceEvent,
-    now_utc,
+    AgendaHit, AgendaQuery, ClockReportRow, FileEntry, LogScope, OrgService, PlanningSlot,
+    RunningClock, ServiceEvent, now_utc,
 };

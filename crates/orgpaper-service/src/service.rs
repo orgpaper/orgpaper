@@ -132,6 +132,35 @@ pub struct RunningClock {
     pub started_minutes: i64,
 }
 
+/// Which log items an agenda log view shows (Emacs
+/// `org-agenda-log-mode-items`): `ClosedClock` is the default
+/// `(closed clock)` set; `All` adds logged state changes (the
+/// `v L` / Log-all mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogScope {
+    ClosedClock,
+    All,
+}
+
+impl LogScope {
+    pub fn includes_state(self) -> bool {
+        matches!(self, LogScope::All)
+    }
+}
+
+/// One row of an agenda clock report (`org-agenda-clockreport`):
+/// an entry at level 1–2 (or a deeper entry with no shallow
+/// ancestor) with its subtree's clocked minutes inside the
+/// window, descendants rolled up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockReportRow {
+    pub entry_ref: orgpaper_core::model::EntryRef,
+    pub title: String,
+    pub level: usize,
+    /// Clocked minutes inside the report window.
+    pub minutes: i64,
+}
+
 /// Which planning slot an operation targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanningSlot {
@@ -1056,6 +1085,50 @@ mod tests {
         assert!(svc
             .property_all_values(&dir.join("nope.org"), "Effort")
             .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_hits_and_clock_report() {
+        let dir = tempdir("logview");
+        std::fs::write(
+            dir.join("tasks.org"),
+            "* DONE Alpha\nCLOSED: [2026-12-24 Thu 16:00]\n:LOGBOOK:\n- State \"DONE\" from \"TODO\" [2026-12-24 Thu 15:00]\n  finished the thing\nCLOCK: [2026-12-24 Thu 09:00]--[2026-12-24 Thu 10:30] =>  1:30\n:END:\n** TODO Child\n:LOGBOOK:\nCLOCK: [2026-12-24 Thu 11:00]--[2026-12-24 Thu 11:45] =>  0:45\n:END:\n* TODO Beta\n:LOGBOOK:\nCLOCK: [2026-12-25 Thu 09:00]--[2026-12-25 Thu 10:00] =>  1:00\n:END:\n",
+        )
+        .unwrap();
+        let svc = test_service(&dir);
+        let day = Date::new(2026, 12, 24).unwrap();
+        let closed_clock = svc.log_hits(day, 1, LogScope::ClosedClock);
+        let labels: Vec<&str> = closed_clock.iter().map(|h| h.label.as_str()).collect();
+        assert!(labels.contains(&"Closed:"), "{labels:?}");
+        assert!(labels.contains(&"Clocked: 1:30"), "{labels:?}");
+        assert!(labels.contains(&"Clocked: 0:45"), "{labels:?}");
+        assert!(
+            !labels.iter().any(|l| l.starts_with("State ")),
+            "state lines leaked into ClosedClock scope: {labels:?}"
+        );
+        assert!(
+            closed_clock.iter().all(|h| h.date == day),
+            "out-of-window hit: {closed_clock:?}"
+        );
+        let all = svc.log_hits(day, 1, LogScope::All);
+        let state: Vec<&str> = all
+            .iter()
+            .map(|h| h.label.as_str())
+            .filter(|l| l.starts_with("State "))
+            .collect();
+        assert_eq!(state.len(), 1, "state hits: {state:?}");
+        assert!(state[0].contains("TODO -> DONE"), "{state:?}");
+        assert!(state[0].contains("finished the thing"), "{state:?}");
+
+        let rows = svc.clock_report(day, 1);
+        let by_title: std::collections::HashMap<&str, i64> = rows
+            .iter()
+            .map(|r| (r.title.as_str(), r.minutes))
+            .collect();
+        assert_eq!(by_title.get("Alpha"), Some(&135), "{rows:?}");
+        assert_eq!(by_title.get("Child"), Some(&45), "{rows:?}");
+        assert!(!by_title.contains_key("Beta"), "{rows:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

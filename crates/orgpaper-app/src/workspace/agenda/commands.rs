@@ -503,6 +503,55 @@ impl WorkspaceView {
                     }
                 }
             }
+            AgendaCommand::ToggleLog => {
+                self.agenda.show_log = if self.agenda.show_log == Some(LogScope::ClosedClock) {
+                    None
+                } else {
+                    Some(LogScope::ClosedClock)
+                };
+                self.set_status(
+                    if self.agenda.show_log.is_some() {
+                        "Log mode is on"
+                    } else {
+                        "Log mode is off"
+                    },
+                    cx,
+                );
+                self.refresh_agenda_hits();
+                self.agenda.ensure_frames = 2;
+                cx.notify();
+            }
+            AgendaCommand::ToggleLogAll => {
+                self.agenda.show_log = if self.agenda.show_log == Some(LogScope::All) {
+                    None
+                } else {
+                    Some(LogScope::All)
+                };
+                self.set_status(
+                    if self.agenda.show_log == Some(LogScope::All) {
+                        "Log mode is on (all items)"
+                    } else {
+                        "Log mode is off"
+                    },
+                    cx,
+                );
+                self.refresh_agenda_hits();
+                self.agenda.ensure_frames = 2;
+                cx.notify();
+            }
+            AgendaCommand::ToggleClockReport => {
+                self.agenda.clock_report_on = !self.agenda.clock_report_on;
+                self.set_status(
+                    if self.agenda.clock_report_on {
+                        "Clocktable mode is on"
+                    } else {
+                        "Clocktable mode is off"
+                    },
+                    cx,
+                );
+                self.refresh_agenda_hits();
+                cx.notify();
+            }
             AgendaCommand::AppendView => {
                 self.open_agenda_dispatcher(true, window, cx);
             }
@@ -806,6 +855,9 @@ impl WorkspaceView {
                     "t" => Some(AgendaCommand::FortnightView),
                     "m" => Some(AgendaCommand::MonthView),
                     "y" => Some(AgendaCommand::YearView),
+                    "l" => Some(AgendaCommand::ToggleLog),
+                    "L" => Some(AgendaCommand::ToggleLogAll),
+                    "R" | "r" => Some(AgendaCommand::ToggleClockReport),
                     " " => Some(AgendaCommand::ResetView),
                     "q" | "escape" => Some(AgendaCommand::CancelPending),
                     _ => Some(AgendaCommand::CancelPending),
@@ -876,6 +928,7 @@ impl WorkspaceView {
                 "I" => AgendaCommand::ClockIn,
                 "O" => AgendaCommand::ClockOut,
                 "X" => AgendaCommand::ClockCancel,
+                "R" => AgendaCommand::ToggleClockReport,
                 "L" => AgendaCommand::Recenter,
                 "F" => AgendaCommand::FollowToggle,
                 "A" => AgendaCommand::AppendView,
@@ -925,6 +978,7 @@ impl WorkspaceView {
             "f" => Some(AgendaCommand::Later),
             "b" => Some(AgendaCommand::Earlier),
             "v" => Some(AgendaCommand::ViewDispatch),
+            "l" => Some(AgendaCommand::ToggleLog),
             "d" => Some(AgendaCommand::DayView),
             "w" => Some(AgendaCommand::WeekView),
             "y" => Some(AgendaCommand::YearView),

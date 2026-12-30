@@ -8,6 +8,15 @@ impl WorkspaceView {
     /// other views show their first section title.
     pub(crate) fn agenda_header_segments(&self, locale: &DateLocale) -> (String, Vec<String>) {
         let shift_days = self.agenda.date.to_days() - self.agenda.origin.to_days();
+        let mut mode_meta: Vec<String> = Vec::new();
+        match self.agenda.show_log {
+            Some(LogScope::ClosedClock) => mode_meta.push("Log".to_string()),
+            Some(LogScope::All) => mode_meta.push("LogAll".to_string()),
+            None => {}
+        }
+        if self.agenda.clock_report_on {
+            mode_meta.push("Clock".to_string());
+        }
         if let Some(section) = self
             .agenda
             .sections
@@ -34,6 +43,7 @@ impl WorkspaceView {
             ) {
                 meta.push("+ TODOs".to_string());
             }
+            meta.extend(mode_meta);
             return (main, meta);
         }
         let main = self
@@ -54,7 +64,7 @@ impl WorkspaceView {
                 }
                 AgendaSpecKey::Stuck { .. } => "Stuck projects".to_string(),
             });
-        (main, Vec::new())
+        (main, mode_meta)
     }
 
     pub(crate) fn render_agenda(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -481,6 +491,67 @@ impl WorkspaceView {
                 for hit in section.hits.clone() {
                     list = list.child(entry_row!(&hit));
                 }
+            }
+        }
+        // Clock report (`v R`): an org-clocktable-shaped block
+        // after the sections — heading levels indented, subtree
+        // minutes rolled up, rows open their entry on click.
+        if self.agenda.clock_report_on {
+            list = list.child(
+                div()
+                    .pt(px(space(2.0)))
+                    .px(px(space(2.0)))
+                    .py(px(space(1.0)))
+                    .text_size(px(12.0))
+                    .text_color(t.muted)
+                    .child("Clock report"),
+            );
+            child_ix += 1;
+            for row in self.agenda.clock_report_rows.clone() {
+                let this2 = this.clone();
+                let row_c = row.clone();
+                child_ix += 1;
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .gap(px(space(2.0)))
+                        .px(px(space(2.0)))
+                        .py(px(2.0))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                                this2.update(cx, |ws, cx| {
+                                    ws.open_clock_report_row(&row_c, window, cx);
+                                });
+                            },
+                        )
+                        .child(
+                            div()
+                                .w(px(84.0))
+                                .flex_none()
+                                .text_size(px(12.0))
+                                .text_color(t.accent)
+                                .font_family(crate::theme::MONO_FONT)
+                                .child(format_clock_elapsed(row.minutes)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(13.0))
+                                .text_color(t.ink)
+                                .child(format!(
+                                    "{}{}",
+                                    "  ".repeat(row.level.saturating_sub(1)),
+                                    row.title
+                                )),
+                        ),
+                );
             }
         }
         if sel_idx == 0 {

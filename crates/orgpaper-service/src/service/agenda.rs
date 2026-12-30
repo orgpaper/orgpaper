@@ -21,21 +21,7 @@ impl OrgService {
         items: Vec<AgendaItem>,
         cfg: &crate::config::AppConfig,
     ) -> Vec<AgendaHit> {
-        // org-agenda-files: when configured, agenda only searches
-        // those files (paths relative to org_dir unless absolute).
-        let files_filter: Option<std::collections::HashSet<PathBuf>> = if cfg
-            .agenda_files
-            .is_empty()
-        {
-            None
-        } else {
-            Some(
-                cfg.agenda_files
-                    .iter()
-                    .map(|f| canon_path(&resolve_org_path(&cfg.org_dir, &f.display().to_string())))
-                    .collect(),
-            )
-        };
+        let files_filter = agenda_files_filter(cfg);
         items
             .into_iter()
             .filter(|it| match &files_filter {
@@ -210,6 +196,201 @@ impl OrgService {
             .collect();
         out.sort_by_key(|c| c.started_minutes);
         out
+    }
+
+    /// Log items inside `[start, start+days)` for the agenda log
+    /// view: entries closed on the day, entries that received
+    /// clocked time on the day, and (with [`LogScope::All`]) every
+    /// logged state change. Read from the files on disk (like the
+    /// index, unsaved buffer edits are not seen); each item's
+    /// label names its kind, with the first note line appended
+    /// for state changes that carry one.
+    pub fn log_hits(&self, start: Date, days: u32, scope: LogScope) -> Vec<AgendaHit> {
+        let cfg = self.config();
+        let filter = agenda_files_filter(&cfg);
+        let win_start = start.to_days() * 1440;
+        let win_end = start.add_days(days as i64).to_days() * 1440;
+        let in_window = |m: i64| m >= win_start && m < win_end;
+        let mut out: Vec<AgendaHit> = Vec::new();
+        for path in self.org_files() {
+            let path = canon_path(&path);
+            if let Some(set) = &filter {
+                if !set.contains(&path) {
+                    continue;
+                }
+            }
+            let Ok((text, _)) = self.read_file(&path) else {
+                continue;
+            };
+            let core = self.effective_core_config(&path, &text);
+            let entries = orgpaper_core::model::parse_entries(&text, &path, &core);
+            for idx in 0..entries.len() {
+                if effectively_commented(&entries, idx) {
+                    continue;
+                }
+                let e = &entries[idx];
+                let own = e.heading_end..own_section_end(&entries, idx);
+                if let Some(closed) = e.closed.as_ref().and_then(|c| c.absolute_minutes()) {
+                    if in_window(closed) {
+                        out.push(log_hit(&entries, idx, closed, "Closed:".to_string()));
+                    }
+                }
+                for cl in orgpaper_core::ops::clock_lines(&text, own.clone()) {
+                    if in_window(cl.start_minutes) {
+                        let label = match cl.duration_minutes() {
+                            Some(d) => format!("Clocked: {}:{:02}", d / 60, d % 60),
+                            None => "Clocked:".to_string(),
+                        };
+                        out.push(log_hit(&entries, idx, cl.start_minutes, label));
+                    }
+                }
+                if scope.includes_state() {
+                    for sl in orgpaper_core::ops::state_log_lines(&text, own.clone()) {
+                        let Some(m) = orgpaper_core::ops::stamp_absolute_minutes(&sl.stamp)
+                        else {
+                            continue;
+                        };
+                        if !in_window(m) {
+                            continue;
+                        }
+                        let mut label = format!("State {} -> {}", sl.from, sl.to);
+                        if let Some(note) = &sl.note {
+                            if let Some(first) = note.lines().next() {
+                                let first: String = first.chars().take(48).collect();
+                                label.push_str(&format!(" — {first}"));
+                            }
+                        }
+                        out.push(log_hit(&entries, idx, m, label));
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|h| (h.date.to_days(), h.entry_ref.start, h.label.clone()));
+        out
+    }
+
+    /// Clock report rows for `[start, start+days)`: clocked
+    /// minutes clipped to the window (a running clock counts to
+    /// now), rolled up from descendants into level 1–2 rows, in
+    /// file then document order. Files are read from disk, like
+    /// [`Self::log_hits`].
+    pub fn clock_report(&self, start: Date, days: u32) -> Vec<ClockReportRow> {
+        let cfg = self.config();
+        let filter = agenda_files_filter(&cfg);
+        let win_start = start.to_days() * 1440;
+        let win_end = start.add_days(days as i64).to_days() * 1440;
+        let now = self.now();
+        let now_abs = now.date.to_days() * 1440 + (now.time.0 as i64) * 60 + now.time.1 as i64;
+        let mut rows: Vec<ClockReportRow> = Vec::new();
+        for path in self.org_files() {
+            let path = canon_path(&path);
+            if let Some(set) = &filter {
+                if !set.contains(&path) {
+                    continue;
+                }
+            }
+            let Ok((text, _)) = self.read_file(&path) else {
+                continue;
+            };
+            let core = self.effective_core_config(&path, &text);
+            let entries = orgpaper_core::model::parse_entries(&text, &path, &core);
+            let mut own: Vec<i64> = vec![0; entries.len()];
+            for idx in 0..entries.len() {
+                if effectively_commented(&entries, idx) {
+                    continue;
+                }
+                let range = entries[idx].heading_end..own_section_end(&entries, idx);
+                let mut mins = 0i64;
+                for cl in orgpaper_core::ops::clock_lines(&text, range) {
+                    let s = cl.start_minutes.max(win_start);
+                    let e = cl.end_minutes.unwrap_or(now_abs).min(win_end);
+                    if e > s {
+                        mins += e - s;
+                    }
+                }
+                own[idx] = mins;
+            }
+            for idx in 0..entries.len() {
+                let e = &entries[idx];
+                let rollup: i64 = own
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| {
+                        *j != idx
+                            && entries[*j].start > e.start
+                            && entries[*j].start < e.subtree_end
+                    })
+                    .map(|(_, m)| *m)
+                    .sum::<i64>()
+                    + own[idx];
+                if rollup <= 0 {
+                    continue;
+                }
+                let shallow_ancestor = entries.iter().enumerate().any(|(j, a)| {
+                    j != idx && a.start < e.start && e.start < a.subtree_end && a.level <= 2
+                });
+                if e.level > 2 && shallow_ancestor {
+                    continue;
+                }
+                rows.push(ClockReportRow {
+                    entry_ref: EntryRef::from_entry(e),
+                    title: e.title.clone(),
+                    level: e.level,
+                    minutes: rollup,
+                });
+            }
+        }
+        rows
+    }
+}
+
+/// The `org-agenda-files` restriction as a canonical path set
+/// (paths relative to org_dir unless absolute); `None` = all files.
+fn agenda_files_filter(
+    cfg: &crate::config::AppConfig,
+) -> Option<std::collections::HashSet<PathBuf>> {
+    if cfg.agenda_files.is_empty() {
+        None
+    } else {
+        Some(
+            cfg.agenda_files
+                .iter()
+                .map(|f| canon_path(&resolve_org_path(&cfg.org_dir, &f.display().to_string())))
+                .collect(),
+        )
+    }
+}
+
+/// End of an entry's own section: the first descendant's start, or
+/// the subtree end. LOGBOOK/clock side-scans use this range so a
+/// child's lines are not attributed to every ancestor.
+fn own_section_end(entries: &[Entry], idx: usize) -> usize {
+    let e = &entries[idx];
+    entries[idx + 1..]
+        .iter()
+        .find(|o| o.file == e.file && o.start > e.start && o.start < e.subtree_end)
+        .map(|o| o.start)
+        .unwrap_or(e.subtree_end)
+}
+
+fn log_hit(entries: &[Entry], idx: usize, minutes: i64, label: String) -> AgendaHit {
+    let e = &entries[idx];
+    let day_minutes = minutes.rem_euclid(1440);
+    AgendaHit {
+        label,
+        entry_ref: EntryRef::from_entry(e),
+        title: e.title.clone(),
+        todo: e.todo.clone(),
+        is_done: e.is_done,
+        priority_cookie: e.priority.map(|p| p.cookie()),
+        kind: AgendaKind::Timestamp,
+        date: Date::from_days(minutes.div_euclid(1440)),
+        category: agenda_category(e),
+        tags: e.tags_all.clone(),
+        time_label: Some(format!("{:02}:{:02}", day_minutes / 60, day_minutes % 60)),
+        effort: e.effective_effort().map(|s| s.to_string()),
+        top_headline: top_headline_title(entries, idx),
+        clock_started_minutes: None,
     }
 }
 

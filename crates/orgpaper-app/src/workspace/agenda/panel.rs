@@ -309,6 +309,26 @@ impl WorkspaceView {
             });
         }
         self.agenda.sections = sections;
+        // Log view: merge log items into each day-grouped section
+        // (interleaved by date, then entry offset).
+        if let Some(scope) = self.agenda.show_log {
+            for section in &mut self.agenda.sections {
+                if let Some((start, days)) = section.span {
+                    let mut hits = self.service.log_hits(start, days, scope);
+                    section.hits.append(&mut hits);
+                    section
+                        .hits
+                        .sort_by_key(|h| (h.date.to_days(), h.entry_ref.start));
+                }
+            }
+        }
+        // Clock report rows for the current span window.
+        if self.agenda.clock_report_on {
+            let (start, days) = self.agenda.span.anchored(self.agenda.date);
+            self.agenda.clock_report_rows = self.service.clock_report(start, days);
+        } else {
+            self.agenda.clock_report_rows.clear();
+        }
         let n = self.agenda.selectable_count();
         let mut moved = false;
         if let Some(mark) = &restore {
@@ -325,6 +345,24 @@ impl WorkspaceView {
         if moved && n > 0 {
             self.agenda.ensure_frames = 2;
         }
+    }
+
+    /// Open the entry a clock-report row names (preview in the
+    /// focused window, panel stays open).
+    pub(crate) fn open_clock_report_row(
+        &mut self,
+        row: &ClockReportRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_replace(&row.entry_ref.file, None, cx);
+        let start = row.entry_ref.start;
+        let ed = self.focused_editor();
+        ed.update(cx, |e, ecx| {
+            e.buffer.collapse(start.min(e.buffer.len()));
+            ecx.notify();
+        });
+        self.focus_editor_view(window, cx);
     }
 
     pub(crate) fn agenda_selected_hit(&self) -> Option<AgendaHit> {
