@@ -186,6 +186,20 @@ impl WorkspaceView {
         self.open_minibuffer(MiniMode::TextPrompt, prompt, Vec::new(), window, cx);
     }
 
+    /// Like [`Self::agenda_prompt_text`], with minibuffer
+    /// completion candidates (each inserts its title as the text).
+    pub(crate) fn agenda_prompt_text_with_candidates(
+        &mut self,
+        prompt: &str,
+        pending: PendingAgendaPrompt,
+        candidates: Vec<Candidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_agenda_prompt = Some(pending);
+        self.open_minibuffer(MiniMode::TextPrompt, prompt, candidates, window, cx);
+    }
+
     /// Like `agenda_prompt_text`, with the live date chip enabled.
     pub(crate) fn agenda_date_prompt_text(
         &mut self,

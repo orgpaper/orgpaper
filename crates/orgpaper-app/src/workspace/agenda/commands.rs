@@ -315,9 +315,16 @@ impl WorkspaceView {
             }
             AgendaCommand::SetEffort => {
                 if let Some(h) = hit {
-                    self.agenda_prompt_text(
+                    let candidates: Vec<Candidate> = self
+                        .service
+                        .property_all_values(&h.entry_ref.file, "Effort")
+                        .into_iter()
+                        .map(|v| Candidate::new(v, "", Payload::TextInput))
+                        .collect();
+                    self.agenda_prompt_text_with_candidates(
                         "Effort (e.g. 1:30, empty clears): ",
                         PendingAgendaPrompt::Effort { hit: h.clone() },
+                        candidates,
                         window,
                         cx,
                     );

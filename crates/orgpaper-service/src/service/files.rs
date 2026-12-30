@@ -64,6 +64,29 @@ impl OrgService {
     /// files, each group sorted by name. Symlinks to directories
     /// count as directories; broken symlinks count as files.
     /// Permission errors surface as `Err` with a readable message.
+    /// Completion values for one property from the file's
+    /// `#+PROPERTY: KEY_ALL ...` declaration (whitespace-split),
+    /// e.g. every `Effort_ALL` estimate. Empty when undeclared or
+    /// the file cannot be read.
+    pub fn property_all_values(&self, path: &Path, key: &str) -> Vec<String> {
+        let Ok((text, _)) = self.read_file(path) else {
+            return Vec::new();
+        };
+        let core = self.effective_core_config(path, &text);
+        let doc = orgcst::parse_with(&text, &core.parse_config());
+        let want = format!("{key}_ALL");
+        for (p, _) in doc.file_properties() {
+            if p.base_key().eq_ignore_ascii_case(&want) {
+                return p
+                    .value()
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
     pub fn list_dir_entries(&self, dir: &Path) -> Result<Vec<DirEntryInfo>, String> {
         let rd =
             std::fs::read_dir(dir).map_err(|e| format!("Cannot open {}: {e}", dir.display()))?;

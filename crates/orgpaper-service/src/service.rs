@@ -1039,6 +1039,27 @@ mod tests {
     }
 
     #[test]
+    fn property_all_values_reads_effort_all() {
+        let dir = tempdir("propall");
+        let file = dir.join("tasks.org");
+        std::fs::write(
+            &file,
+            "#+PROPERTY: Effort_ALL 0:10 0:30 1:00 2:00\n* TODO Task\n",
+        )
+        .unwrap();
+        let svc = test_service(&dir);
+        assert_eq!(
+            svc.property_all_values(&file, "Effort"),
+            vec!["0:10", "0:30", "1:00", "2:00"]
+        );
+        assert!(svc.property_all_values(&file, "Missing").is_empty());
+        assert!(svc
+            .property_all_values(&dir.join("nope.org"), "Effort")
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn custom_block_and_upcoming_commands_query() {
         // The manual-test fixture shape: =d= (My day) as a block
         // with today / work-TODO / WAIT sections and =u= (Upcoming

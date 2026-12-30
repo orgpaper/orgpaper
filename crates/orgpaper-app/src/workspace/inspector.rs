@@ -282,8 +282,18 @@ impl WorkspaceView {
             col = col.child(row);
         }
 
-        // Properties
-        if !entry.properties.is_empty() {
+        // Properties (plus the effective Effort when it is only
+        // inherited, e.g. from an `Effort_ALL` default).
+        let inherited_effort = if entry
+            .properties
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Effort"))
+        {
+            None
+        } else {
+            entry.effective_effort().map(|s| s.to_string())
+        };
+        if !entry.properties.is_empty() || inherited_effort.is_some() {
             col = col.child(
                 div()
                     .text_size(px(12.0))
@@ -298,6 +308,17 @@ impl WorkspaceView {
                         .gap(px(space(2.0)))
                         .text_size(px(12.0))
                         .child(div().text_color(t.muted).child(k.clone()))
+                        .child(div().child(v.clone())),
+                );
+            }
+            if let Some(v) = &inherited_effort {
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(space(2.0)))
+                        .text_size(px(12.0))
+                        .child(div().text_color(t.muted).child("Effort"))
                         .child(div().child(v.clone())),
                 );
             }
