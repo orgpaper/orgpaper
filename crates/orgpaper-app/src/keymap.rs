@@ -316,6 +316,7 @@ pub enum Cmd {
     /// actually run here. Dispatching them runs the same actions.
     TableRecalculate,
     CalcCurrentTblfm,
+    TableIterate,
     ToggleHeading,
     /// `org-ctrl-c-ctrl-c`: the contextual `C-c C-c` action at
     /// point (row in a table, the line on a `#+TBLFM:` line, the

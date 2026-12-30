@@ -174,6 +174,7 @@ impl WorkspaceView {
             ("org-table-delete-column", "Delete table column"),
             ("org-table-recalculate", "Recalculate current row"),
             ("org-table-calc-current-TBLFM", "Apply this #+TBLFM line"),
+            ("org-table-iterate", "Recalculate table until stable"),
             ("org-ctrl-c-ctrl-c", "Contextual command at point"),
             ("org-ctrl-c-star", "Recalculate row or toggle heading"),
             ("org-toggle-heading", "Toggle heading at point"),

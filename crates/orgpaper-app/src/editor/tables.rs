@@ -967,6 +967,30 @@ impl EditorView {
         Ok(out)
     }
 
+    /// `org-table-iterate`: recalculate the whole table at
+    /// `table_start` until its text stops changing (core cap of
+    /// `max_iterations` passes; Emacs defaults to 10) and apply
+    /// the converged result.
+    pub fn iterate_table(
+        &mut self,
+        table_start: usize,
+        max_iterations: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<orgpaper_core::table::IterateOutcome, String> {
+        let text = self.buffer.snapshot();
+        let out = orgpaper_core::table::iterate_table(
+            &text,
+            &self.core_cfg,
+            table_start,
+            max_iterations,
+        )
+        .map_err(|e| e.to_string())?;
+        if out.edited.text != text {
+            self.apply_core_edited(out.edited.clone(), cx);
+        }
+        Ok(out)
+    }
+
     /// `(table_start, row_index)` of the table around the caret, if any.
     /// (table_start, addr_row, col, raw_range) of the cell containing
     /// the caret, if any.

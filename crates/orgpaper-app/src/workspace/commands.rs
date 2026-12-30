@@ -543,6 +543,16 @@ impl WorkspaceView {
             // per context. Dispatched only if reached directly.
             Cmd::TableRecalculate => self.recalc_row_from_context(cx),
             Cmd::CalcCurrentTblfm => self.recalc_line_from_context(cx),
+            Cmd::TableIterate => {
+                // Emacs: a numeric prefix is the iteration cap
+                // (C-u alone counts 4); default 10.
+                let max_iterations = match self.prefix_arg.take() {
+                    Some(PrefixArg::Numeric(n)) => n.clamp(1, 1000) as usize,
+                    Some(PrefixArg::Universal(n)) => (n.clamp(1, 1000)) as usize,
+                    None => 10,
+                };
+                self.iterate_table_from_context(max_iterations, cx);
+            }
             Cmd::OrgCtrlCCtrlC => self.org_ctrl_c_ctrl_c(cx),
             Cmd::ToggleHeading => {
                 let ed = self.focused_editor();
@@ -893,6 +903,10 @@ impl WorkspaceView {
             }
             "org-table-calc-current-TBLFM" => {
                 self.do_editor_action(EditorMenuAction::TableRecalcLine, window, cx);
+                None
+            }
+            "org-table-iterate" => {
+                self.iterate_table_from_context(10, cx);
                 None
             }
             "org-ctrl-c-ctrl-c" => {

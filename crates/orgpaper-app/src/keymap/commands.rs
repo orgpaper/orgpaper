@@ -550,6 +550,11 @@ pub(crate) const COMMAND_REGISTRY: &[CmdEntry] = &[
         description: "Apply this #+TBLFM line",
     },
     CmdEntry {
+        cmd: Cmd::TableIterate,
+        name: "org-table-iterate",
+        description: "Recalculate table until stable",
+    },
+    CmdEntry {
         cmd: Cmd::ToggleHeading,
         name: "org-toggle-heading",
         description: "Toggle heading at point",

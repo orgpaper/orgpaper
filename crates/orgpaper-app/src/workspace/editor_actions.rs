@@ -324,6 +324,33 @@ impl WorkspaceView {
         }
     }
 
+    /// `org-table-iterate`: recalculate the table at the caret
+    /// until stable, reporting convergence like Emacs.
+    pub(crate) fn iterate_table_from_context(&mut self, max_iterations: usize, cx: &mut Context<Self>) {
+        match self.caret_table_context(cx) {
+            Some(ctx) => {
+                let ts = ctx.table_start();
+                let ed = self.focused_editor();
+                match ed.update(cx, |e, ecx| e.iterate_table(ts, max_iterations, ecx)) {
+                    Ok(out) => {
+                        if !out.warnings.is_empty() {
+                            self.set_status(out.warnings.join("; "), cx);
+                        } else if out.iterations <= 1 {
+                            self.set_status("Table was already stable", cx);
+                        } else {
+                            self.set_status(
+                                format!("Convergence after {} iterations", out.iterations),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => self.set_status(e, cx),
+                }
+            }
+            None => self.set_status("No table at point", cx),
+        }
+    }
+
     /// Current-row recalculation (a formula line applies its own line).
     pub(crate) fn recalc_row_from_context(&mut self, cx: &mut Context<Self>) {
         use orgpaper_core::table::RecalcScope;
