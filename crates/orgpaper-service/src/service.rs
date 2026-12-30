@@ -1008,6 +1008,37 @@ mod tests {
     }
 
     #[test]
+    fn repeater_range_and_single_labels_carry_occurrence_count() {
+        let dir = tempdir("repeaterlabel");
+        std::fs::write(
+            dir.join("tasks.org"),
+            "* TODO Trip\n<2026-01-05 Mon>--<2026-01-07 Wed +1w>\n* TODO Standup\n<2026-01-05 Mon +1w>\n",
+        )
+        .unwrap();
+        let svc = test_service(&dir);
+        svc.rescan_all().unwrap();
+        let label_at = |svc: &OrgService, title: &str, day: Date| -> Option<String> {
+            let hits = svc.agenda(
+                AgendaView::Span {
+                    start: day,
+                    days: 1,
+                },
+                day,
+            );
+            hits.iter()
+                .find(|h| h.title == title && h.kind == AgendaKind::Timestamp)
+                .map(|h| h.label.clone())
+        };
+        let d0 = Date::new(2026, 1, 5).unwrap();
+        let d1 = Date::new(2026, 1, 12).unwrap();
+        assert_eq!(label_at(&svc, "Trip", d0).as_deref(), Some("Day 1/3"));
+        assert_eq!(label_at(&svc, "Trip", d1).as_deref(), Some("Day 1/3 (2x)"));
+        assert_eq!(label_at(&svc, "Standup", d0).as_deref(), Some(""));
+        assert_eq!(label_at(&svc, "Standup", d1).as_deref(), Some("2x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn custom_block_and_upcoming_commands_query() {
         // The manual-test fixture shape: =d= (My day) as a block
         // with today / work-TODO / WAIT sections and =u= (Upcoming

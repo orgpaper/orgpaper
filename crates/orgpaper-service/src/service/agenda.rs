@@ -295,26 +295,42 @@ fn agenda_label(
             }
         }
         AgendaKind::Timestamp => {
-            // Multi-day range events: "Day k/N" within the range.
+            // The hit date is an occurrence start. Multi-day range
+            // events label it "Day 1/N" (range interior days are
+            // not separate hits); a repeater adds the occurrence
+            // count ("Day 1/3 (2x)", or a bare "2x" for single-day
+            // events) so repeat occurrences are distinguishable,
+            // like "Sched. 2x:".
             for ts in &e.body_timestamps {
-                if !ts.is_range {
-                    continue;
-                }
-                let Some(end_s) = &ts.end_date else {
+                let Some(base) = ts.date_parsed() else {
                     continue;
                 };
-                let start_s = &ts.date;
-                let (Some(start), Some(end)) = (
-                    orgpaper_core::date::Date::parse(start_s),
-                    orgpaper_core::date::Date::parse(end_s),
-                ) else {
+                if orgpaper_core::agenda::latest_on_or_before(ts, date) != Some(date) {
                     continue;
-                };
-                let total = end.to_days() - start.to_days() + 1;
-                if total > 1 && date >= start && date <= end {
-                    let day = date.to_days() - start.to_days() + 1;
-                    return format!("Day {day}/{total}");
                 }
+                let total = match (&ts.end_date, ts.is_range) {
+                    (Some(end_s), true) => match orgpaper_core::date::Date::parse(end_s) {
+                        Some(end) => (end.to_days() - base.to_days() + 1).max(1),
+                        None => 1,
+                    },
+                    _ => 1,
+                };
+                let mut label = if total > 1 {
+                    format!("Day 1/{total}")
+                } else {
+                    String::new()
+                };
+                if ts.repeater.is_some() {
+                    let fired = orgpaper_core::agenda::occurrences_in(ts, base, date).len();
+                    if fired >= 2 {
+                        label = if label.is_empty() {
+                            format!("{fired}x")
+                        } else {
+                            format!("{label} ({fired}x)")
+                        };
+                    }
+                }
+                return label;
             }
             String::new()
         }
