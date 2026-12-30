@@ -123,7 +123,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             AgendaCommand::Redo => {
-                self.refresh_stats(cx);
+                self.mark_stats_dirty(cx);
                 cx.notify();
             }
             AgendaCommand::Todo => {
@@ -466,7 +466,7 @@ impl WorkspaceView {
                         }
                     }
                 }
-                self.refresh_stats(cx);
+                self.mark_stats_dirty(cx);
                 cx.notify();
             }
             AgendaCommand::Quit => {

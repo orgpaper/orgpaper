@@ -66,7 +66,7 @@ impl WorkspaceView {
             // agenda hits and counters now, or the panel keeps
             // addressing entries by their pre-edit byte offsets
             // (a length-changing edit above a heading moves it).
-            self.refresh_stats(cx);
+            self.mark_stats_dirty(cx);
             return;
         }
         match self.service.reload_config() {
@@ -119,7 +119,7 @@ impl WorkspaceView {
                     self.org_display_root = new_root;
                 }
                 self.refresh_files();
-                self.refresh_stats(cx);
+                self.mark_stats_dirty(cx);
                 if keybindings_ok {
                     self.set_status("Settings applied", cx);
                 }
@@ -321,16 +321,60 @@ impl WorkspaceView {
         self.rebuild_sidebar_rows();
     }
 
-    pub(super) fn refresh_stats(&mut self, cx: &mut Context<Self>) {
+    /// Recompute only the modeline Today/Overdue counters.
+    pub(super) fn refresh_stats_counts(&mut self) {
         let today = self.service.today();
         let hits = self.service.agenda(AgendaView::Today, today);
         self.today_count = hits.len();
         self.overdue_count = hits.iter().filter(|h| h.date < today).count();
         self.agenda.stats_date = today;
+        self.stats_dirty = false;
+    }
+
+    /// Immediate full refresh (startup and synchronous readers);
+    /// ordinary call sites mark dirty instead and let the render
+    /// flush run the same queries once per frame.
+    pub(super) fn refresh_stats(&mut self, cx: &mut Context<Self>) {
+        self.refresh_stats_counts();
         self.refresh_agenda_hits();
+        self.agenda_dirty = false;
         // Overlay open-buffer clocks so editor clock operations show
         // up before save and do not disappear after save/index reload.
         self.refresh_running_clocks(cx);
+        self.clocks_dirty = false;
+    }
+
+    /// Ask for the counters, agenda hits and running clocks to be
+    /// recomputed at the next render (the old `refresh_stats` did
+    /// all three synchronously).
+    pub(super) fn mark_stats_dirty(&mut self, cx: &mut Context<Self>) {
+        self.stats_dirty = true;
+        self.agenda_dirty = true;
+        self.clocks_dirty = true;
+        cx.notify();
+    }
+
+    /// Ask for the running-clock set to be re-read at the next
+    /// render (editor clock commands; service-side changes arrive
+    /// as `ClockChanged` events).
+    pub(super) fn mark_clocks_dirty(&mut self, cx: &mut Context<Self>) {
+        self.clocks_dirty = true;
+        cx.notify();
+    }
+
+    /// Run pending deferred refreshes. Called at the top of
+    /// render, before the statusbar and agenda panel draw, so
+    /// they never paint stale values. Agenda hits refresh only
+    /// while the panel is open; the flag stays set until then.
+    pub(super) fn flush_dirty(&mut self, cx: &mut Context<Self>) {
+        self.refresh_agenda_if_dirty();
+        if self.clocks_dirty {
+            self.clocks_dirty = false;
+            self.refresh_running_clocks(cx);
+        }
+        if self.stats_dirty {
+            self.refresh_stats_counts();
+        }
     }
 
     /// Running clocks for the modeline and the agenda clock chips:
@@ -391,7 +435,6 @@ impl WorkspaceView {
                 }
             }
         }
-        self.last_clock_tick = Instant::now();
     }
 
     pub(super) fn expand_dirs_to(&mut self, path: &Path) {
@@ -675,7 +718,7 @@ impl WorkspaceView {
         }
         let _ = overwrite;
         self.refresh_files();
-        self.refresh_stats(cx);
+        self.mark_stats_dirty(cx);
         self.set_status(
             format!("Renamed {} -> {}", old_c.display(), new_c.display()),
             cx,

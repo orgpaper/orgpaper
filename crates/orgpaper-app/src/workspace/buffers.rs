@@ -762,7 +762,7 @@ impl WorkspaceView {
         self.jump_to_search(&search, cx);
         self.expand_dirs_to(&canon);
         self.touch_recent(canon);
-        self.refresh_stats(cx);
+        self.mark_stats_dirty(cx);
         cx.notify();
     }
 
@@ -804,7 +804,7 @@ impl WorkspaceView {
         self.jump_to_search(&search, cx);
         self.expand_dirs_to(&canon);
         self.touch_recent(canon);
-        self.refresh_stats(cx);
+        self.mark_stats_dirty(cx);
         cx.notify();
     }
 

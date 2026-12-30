@@ -51,11 +51,9 @@ impl WorkspaceView {
                 }
                 self.refresh_agenda_hits_inner(Some(mark));
                 // Clock in/out/cancel change the running-clock set:
-                // refresh it now so the modeline chip appears or
-                // disappears with this operation, not at the next
-                // agenda toggle.
-                self.running_clocks = self.service.running_clocks();
-                self.last_clock_tick = Instant::now();
+                // the render flush re-reads it so the modeline
+                // chip appears or disappears with this operation.
+                self.clocks_dirty = true;
                 cx.notify();
                 true
             }

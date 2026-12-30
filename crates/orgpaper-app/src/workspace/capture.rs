@@ -198,7 +198,7 @@ impl WorkspaceView {
                 // own write produces no watcher event).
                 self.reload_buffers_of(&archive, cx);
                 self.refresh_files();
-                self.refresh_stats(cx);
+                self.mark_stats_dirty(cx);
             }
             Err(e) => self.set_status_error(e, cx),
         }
@@ -309,7 +309,7 @@ impl WorkspaceView {
                 );
                 // The destination file may have just been created.
                 self.refresh_files();
-                self.refresh_stats(cx);
+                self.mark_stats_dirty(cx);
             }
             Err(e) => self.set_status_error(e, cx),
         }

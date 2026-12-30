@@ -709,6 +709,9 @@ where
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Deferred stats/agenda/clock refreshes run here, once,
+        // before anything that draws their values.
+        self.flush_dirty(cx);
         self.main_window_handle = Some(window.window_handle());
         let t = self.theme;
         // Title bar text: "<buffer name> — Org Paper" (middle-truncated

@@ -212,8 +212,8 @@ impl WorkspaceView {
                 } else {
                     let ed = self.focused_editor();
                     ed.update(cx, |e, ecx| e.cycle_todo_at_caret(ecx));
-                    self.refresh_stats(cx);
-                    self.refresh_running_clocks(cx);
+                    self.mark_stats_dirty(cx);
+                    self.mark_clocks_dirty(cx);
                 }
             }
             Cmd::ClockToggle => {
@@ -232,7 +232,7 @@ impl WorkspaceView {
                         }
                     }
                 }
-                self.refresh_running_clocks(cx);
+                self.mark_clocks_dirty(cx);
             }
             Cmd::ClockIn => {
                 let entry_ref = self.caret_entry_ref(cx);
@@ -242,7 +242,7 @@ impl WorkspaceView {
                     if let Some(r) = entry_ref {
                         self.last_clocked = Some(r);
                     }
-                    self.refresh_running_clocks(cx);
+                    self.mark_clocks_dirty(cx);
                 } else if entry_ref.is_none() {
                     self.set_status("No entry at point", cx);
                 } else {
@@ -253,7 +253,7 @@ impl WorkspaceView {
                 let ed = self.focused_editor();
                 let changed = ed.update(cx, |e, ecx| e.clock_out_at_caret(ecx));
                 if changed {
-                    self.refresh_running_clocks(cx);
+                    self.mark_clocks_dirty(cx);
                 } else {
                     self.set_status("No running clock on this entry", cx);
                 }
@@ -262,12 +262,14 @@ impl WorkspaceView {
                 let ed = self.focused_editor();
                 let changed = ed.update(cx, |e, ecx| e.clock_cancel_at_caret(ecx));
                 if changed {
-                    self.refresh_running_clocks(cx);
+                    self.mark_clocks_dirty(cx);
                 } else {
                     self.set_status("No running clock on this entry", cx);
                 }
             }
             Cmd::ClockInLast => {
+                // Synchronous reader below: refresh now, not at
+                // the next render.
                 self.refresh_running_clocks(cx);
                 let target = self
                     .last_clocked
@@ -298,7 +300,7 @@ impl WorkspaceView {
                                             "clock change",
                                             cx,
                                         );
-                                        self.refresh_running_clocks(cx);
+                                        self.mark_clocks_dirty(cx);
                                         self.goto_entry_ref(&r, window, cx);
                                         self.set_status(
                                             format!("Clocked in: {}", r.file.display()),
@@ -314,6 +316,8 @@ impl WorkspaceView {
                 }
             }
             Cmd::ClockGoto => {
+                // Synchronous reader below: refresh now, not at
+                // the next render.
                 self.refresh_running_clocks(cx);
                 let target = self
                     .last_clocked
@@ -642,7 +646,7 @@ impl WorkspaceView {
         };
         let ed = self.focused_editor();
         ed.update(cx, |e, ecx| e.apply_core_edited(edited, ecx));
-        self.refresh_stats(cx);
+        self.mark_stats_dirty(cx);
     }
 
     /// `org-set-priority`: set the priority at point; `None` clears

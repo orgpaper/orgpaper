@@ -257,6 +257,22 @@ impl WorkspaceView {
         self.refresh_agenda_hits_inner(None);
     }
 
+    /// Deferred agenda refresh (render flush): recompute only
+    /// while the panel is open, restoring the selection by mark
+    /// so an external change does not jump the cursor. The dirty
+    /// flag is cleared only by an actual refresh.
+    pub(crate) fn refresh_agenda_if_dirty(&mut self) {
+        if !self.agenda_dirty || !self.agenda.open {
+            return;
+        }
+        let restore = self
+            .agenda
+            .flat_hit(self.agenda.selected)
+            .map(|h| AgendaMark::from(&h));
+        self.refresh_agenda_hits_inner(restore);
+        self.agenda_dirty = false;
+    }
+
     pub(crate) fn refresh_agenda_hits_inner(&mut self, restore: Option<AgendaMark>) {
         let today = self.service.today();
         let specs = self.agenda_specs();
@@ -565,7 +581,7 @@ impl WorkspaceView {
                     self.record_snapshot(vec![(file.clone(), before, after)], "capture", &file, cx);
                 }
                 self.set_status(format!("Captured to {}", file.display()), cx);
-                self.refresh_stats(cx);
+                self.mark_stats_dirty(cx);
             }
             Err(e) => self.set_status(format!("org-protocol capture failed: {e}"), cx),
         }

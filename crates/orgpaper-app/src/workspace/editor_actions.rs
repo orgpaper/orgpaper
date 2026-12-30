@@ -646,7 +646,7 @@ impl WorkspaceView {
             }
             EditorMenuAction::CycleTodo => {
                 ed.update(cx, |e, ecx| e.cycle_todo_at_caret(ecx));
-                self.refresh_stats(cx);
+                self.mark_stats_dirty(cx);
             }
             EditorMenuAction::TableRecalc => self.recalc_table_from_context(cx),
             EditorMenuAction::TableRecalcRow => self.recalc_row_from_context(cx),

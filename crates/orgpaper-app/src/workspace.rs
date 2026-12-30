@@ -255,13 +255,21 @@ pub struct WorkspaceView {
     context_menu_selected: Option<usize>,
     today_count: usize,
     overdue_count: usize,
+    /// Deferred refresh requests, flushed at the top of render:
+    /// counts, agenda panel hits, and running clocks are only
+    /// re-queried when something marked them dirty.
+    stats_dirty: bool,
+    clocks_dirty: bool,
+    agenda_dirty: bool,
     /// Running clocks across the indexed files (indexed CLOCK
     /// lines, so they survive reload) for the modeline chip.
     running_clocks: Vec<orgpaper_service::RunningClock>,
     /// Entry last clocked into this session (`org-clock-in-last`
     /// target; Emacs keeps the equivalent marker in memory).
     last_clocked: Option<orgpaper_core::model::EntryRef>,
-    last_clock_tick: Instant,
+    /// Wall-clock minute last painted on the clock chip, so the
+    /// housekeeping tick repaints only when its text ages.
+    last_chip_minute: Option<i64>,
     focus_mode: bool,
     source_mode: bool,
     minibuffer: Entity<MinibufferView>,
@@ -518,9 +526,12 @@ impl WorkspaceView {
             context_menu_selected: None,
             today_count: 0,
             overdue_count: 0,
+            stats_dirty: true,
+            clocks_dirty: true,
+            agenda_dirty: true,
             running_clocks: Vec::new(),
             last_clocked: None,
-            last_clock_tick: Instant::now(),
+            last_chip_minute: None,
             focus_mode: false,
             source_mode: false,
             minibuffer,
@@ -683,22 +694,26 @@ impl WorkspaceView {
                         // counters and the open week re-query even
                         // without any file event.
                         if ws.agenda.stats_date != today {
-                            ws.refresh_stats(cx);
+                            ws.mark_stats_dirty(cx);
                         }
-                        // Running-clock tick: while any clock runs
-                        // (modeline list or a clocked agenda row),
-                        // re-read the running clocks at a steady
-                        // cadence so the chip tracks clock in/out
-                        // from any path (agenda, editor, save) and
-                        // disappears as soon as the clock stops.
+                        // Clock-chip aging: the chip text is
+                        // minute-granular and derived at render
+                        // time from the stored start, so a repaint
+                        // is due only when the wall-clock minute
+                        // flips. Clock state itself arrives via
+                        // clocks_dirty (editor/agenda paths and
+                        // service events), never via this tick.
                         let any_clock =
                             !ws.running_clocks.is_empty()
                                 || ws.agenda.sections.iter().any(|s| {
                                     s.hits.iter().any(|h| h.clock_started_minutes.is_some())
                                 });
-                        if any_clock && ws.last_clock_tick.elapsed() >= Duration::from_millis(700) {
-                            ws.refresh_running_clocks(cx);
-                            cx.notify();
+                        if any_clock {
+                            let now_min = now_minutes(&ws.service.now());
+                            if ws.last_chip_minute != Some(now_min) {
+                                ws.last_chip_minute = Some(now_min);
+                                cx.notify();
+                            }
                         }
                         if !events.is_empty() {
                             ws.on_service_events(events, cx);
@@ -809,7 +824,7 @@ impl WorkspaceView {
             }
         }
         self.refresh_files();
-        self.refresh_stats(cx);
+        self.mark_stats_dirty(cx);
         cx.notify();
     }
 }
