@@ -252,6 +252,10 @@ pub enum Cmd {
     AgendaSetPriority,
     AgendaSetTags,
     AgendaSetEffort,
+    /// `org-set-effort` (C-c C-x e in the Emacs profile; palette
+    /// in both): set the Effort property of the entry at point in
+    /// the editor buffer.
+    OrgSetEffort,
     AgendaAddNote,
     AgendaShowEntry,
     AgendaRecenter,

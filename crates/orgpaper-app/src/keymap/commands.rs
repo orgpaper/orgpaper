@@ -295,6 +295,11 @@ pub(crate) const COMMAND_REGISTRY: &[CmdEntry] = &[
         description: "Set effort in agenda",
     },
     CmdEntry {
+        cmd: Cmd::OrgSetEffort,
+        name: "org-set-effort",
+        description: "Set effort estimate at point",
+    },
+    CmdEntry {
         cmd: Cmd::AgendaAddNote,
         name: "org-agenda-add-note",
         description: "Add note in agenda",

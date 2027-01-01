@@ -48,6 +48,7 @@ In the tables below, =P= stands for the system primary modifier (Cmd on macOS, C
 | =org-clock-cancel=         | =C-c C-x C-q=   | -                  | -                     |
 | =org-clock-goto=           | =C-c C-x C-j=   | -                  | -                     |
 | =org-clock-in-out=         | -               | -                  | -                     |
+| =org-set-effort=           | =C-c C-x e=     | - (palette)        | - (palette)           |
 | =org-refile=               | =C-c C-w=       | -                  | -                     |
 | =org-archive-subtree=      | -               | -                  | -                     |
 | =org-capture=              | - (button, palette) | - (button, palette) | - (button, palette) |

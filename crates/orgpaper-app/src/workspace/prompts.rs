@@ -75,9 +75,63 @@ impl WorkspaceView {
         ts.as_ref().map(|t| t.date.clone())
     }
 
+    /// `(entry start, local Effort, buffer path)` for the entry at
+    /// the editor caret, for the buffer effort prompt. The local
+    /// value is what the prompt edits; inherited Effort is left
+    /// untouched.
+    fn editor_entry_effort(&self, cx: &App) -> Option<(usize, Option<String>, PathBuf)> {
+        let ed = self.focused_editor();
+        let (text, caret, path) = {
+            let e = ed.read(cx);
+            (
+                e.buffer.snapshot(),
+                e.buffer.cursor(),
+                e.buffer
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("scratch.org")),
+            )
+        };
+        let eff_cfg = self.service.effective_core_config(&path, &text);
+        let entries = orgpaper_core::model::parse_entries(&text, &path, &eff_cfg);
+        let entry = entries.iter().rfind(|e| e.start <= caret)?;
+        Some((entry.start, entry.effort.clone(), path))
+    }
+
+    /// `org-set-effort` (C-c C-x e): prompt for the Effort property
+    /// of the entry at point in the buffer, prefilled with its
+    /// current local value; empty clears it.
+    pub(crate) fn open_set_effort_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, current, path)) = self.editor_entry_effort(cx) else {
+            self.set_status("No entry at point", cx);
+            return;
+        };
+        let candidates: Vec<Candidate> = self
+            .service
+            .property_all_values(&path, "Effort")
+            .into_iter()
+            .map(|v| Candidate::new(v, "", Payload::TextInput))
+            .collect();
+        self.pending_set_effort = true;
+        self.open_minibuffer(
+            MiniMode::TextPrompt,
+            "Effort (e.g. 1:30, empty clears): ",
+            candidates,
+            window,
+            cx,
+        );
+        if let Some(cur) = current {
+            self.minibuffer.update(cx, |mb, mcx| {
+                mb.prefill(cur);
+                mcx.notify();
+            });
+        }
+    }
+
     pub(crate) fn close_minibuffer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.minibuffer.update(cx, |mb, mcx| mb.close(mcx));
         self.pending_inspector = None;
+        self.pending_set_effort = false;
         self.pending_create = None;
         self.pending_make_directory = false;
         self.pending_structure_template = false;
@@ -528,6 +582,9 @@ impl WorkspaceView {
             let make_directory_prompt = std::mem::take(&mut self.pending_make_directory);
             let structure_prompt = std::mem::take(&mut self.pending_structure_template);
             let emphasize_prompt = std::mem::take(&mut self.pending_emphasize);
+            // Take before close: `close_minibuffer` clears these.
+            let inspector_prompt = self.pending_inspector.take();
+            let set_effort_prompt = std::mem::take(&mut self.pending_set_effort);
             self.close_minibuffer(window, cx);
             if let Some(parent) = create_parent {
                 let name = input.trim().trim_end_matches('/').to_string();
@@ -648,8 +705,12 @@ impl WorkspaceView {
                 }
                 return;
             }
-            if let Some(which) = self.pending_inspector.take() {
+            if let Some(which) = inspector_prompt {
                 self.apply_inspector_planning(which, input.trim(), cx);
+                return;
+            }
+            if set_effort_prompt {
+                self.apply_set_effort(input.trim(), cx);
                 return;
             }
             if let Some((src, start, dest)) = self.pending_refile.take() {

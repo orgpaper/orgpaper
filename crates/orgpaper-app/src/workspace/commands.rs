@@ -97,6 +97,7 @@ pub(crate) fn palette_always_commands(seen: &[Cmd], profile: KeymapProfile) -> V
         Cmd::AgendaSetPriority,
         Cmd::AgendaSetTags,
         Cmd::AgendaSetEffort,
+        Cmd::OrgSetEffort,
         Cmd::AgendaAddNote,
         Cmd::AgendaShowEntry,
         Cmd::AgendaRecenter,
@@ -349,6 +350,13 @@ impl WorkspaceView {
                 let current = self.editor_planning_date(&WhichPlanning::Deadline, cx);
                 let label = Self::planning_prompt_label("DEADLINE", current.as_deref());
                 self.open_date_text_prompt(&label, window, cx);
+            }
+            Cmd::OrgSetEffort => {
+                if self.agenda.focused && self.agenda.open {
+                    self.exec_agenda_command(AgendaCommand::SetEffort, window, cx);
+                    return;
+                }
+                self.open_set_effort_prompt(window, cx);
             }
             Cmd::AgendaDispatch => {
                 self.open_agenda_dispatcher(false, window, cx);
@@ -750,6 +758,7 @@ impl WorkspaceView {
             "org-agenda-priority" => Some(Cmd::AgendaSetPriority),
             "org-agenda-set-tags" => Some(Cmd::AgendaSetTags),
             "org-agenda-set-effort" => Some(Cmd::AgendaSetEffort),
+            "org-set-effort" => Some(Cmd::OrgSetEffort),
             "org-agenda-add-note" => Some(Cmd::AgendaAddNote),
             "org-agenda-show-and-scroll-up" => Some(Cmd::AgendaShowEntry),
             "org-agenda-recenter" => Some(Cmd::AgendaRecenter),

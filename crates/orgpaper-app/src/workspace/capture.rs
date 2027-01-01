@@ -390,4 +390,35 @@ impl WorkspaceView {
             Err(e) => self.set_status(e.to_string(), cx),
         }
     }
+
+    /// Apply a buffer effort answer (`org-set-effort`): set or
+    /// delete the entry-at-caret's local `Effort` property (the
+    /// drawer is created when missing, removed when its last
+    /// property goes).
+    pub(super) fn apply_set_effort(&mut self, value: &str, cx: &mut Context<Self>) {
+        let ed = self.focused_editor();
+        let path = ed
+            .read(cx)
+            .buffer
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("scratch.org"));
+        let text = ed.read(cx).buffer.snapshot();
+        let caret = ed.read(cx).buffer.cursor();
+        let eff_cfg = self.service.effective_core_config(&path, &text);
+        let entries = orgpaper_core::model::parse_entries(&text, &path, &eff_cfg);
+        let Some(entry) = entries.iter().rfind(|e| e.start <= caret) else {
+            self.set_status("No entry at point", cx);
+            return;
+        };
+        let value = if value.is_empty() { None } else { Some(value) };
+        match orgpaper_core::ops::set_property(&text, &eff_cfg, entry.start, "Effort", value) {
+            Ok(e) => {
+                ed.update(cx, |e2, ecx| {
+                    e2.apply_core_edited(e, ecx);
+                });
+            }
+            Err(e) => self.set_status(e.to_string(), cx),
+        }
+    }
 }

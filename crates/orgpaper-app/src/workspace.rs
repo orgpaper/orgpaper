@@ -351,6 +351,9 @@ pub struct WorkspaceView {
     drag_start: Option<Point<Pixels>>,
     drag_moved: bool,
     pending_inspector: Option<WhichPlanning>,
+    /// A buffer effort prompt (`org-set-effort`) is awaiting its
+    /// answer in the minibuffer.
+    pending_set_effort: bool,
     /// Parent directory for a pending "new file/folder" prompt.
     pending_create: Option<PathBuf>,
     pending_refile: Option<(PathBuf, usize, PathBuf)>,
@@ -584,6 +587,7 @@ impl WorkspaceView {
             drag_start: None,
             drag_moved: false,
             pending_inspector: None,
+            pending_set_effort: false,
             pending_create: None,
             pending_refile: None,
             pending_capture: None,

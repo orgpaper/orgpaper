@@ -33,6 +33,11 @@ pub fn emacs_bindings() -> Vec<(Vec<Chord>, Cmd)> {
             vec![C::ctrl("c"), C::ctrl("x"), C::ctrl("j")],
             Cmd::ClockGoto,
         ),
+        // org-set-effort: C-c C-x e (Org Manual, properties).
+        (
+            vec![C::ctrl("c"), C::ctrl("x"), C::new("e")],
+            Cmd::OrgSetEffort,
+        ),
         // No global C-c C-c: that chord is the contextual
         // org-ctrl-c-ctrl-c, intercepted in the workspace before
         // the trie (its meaning depends on the caret). Capture
