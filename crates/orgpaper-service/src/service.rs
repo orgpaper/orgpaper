@@ -148,19 +148,6 @@ impl LogScope {
     }
 }
 
-/// One row of an agenda clock report (`org-agenda-clockreport`):
-/// an entry at level 1–2 (or a deeper entry with no shallow
-/// ancestor) with its subtree's clocked minutes inside the
-/// window, descendants rolled up.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClockReportRow {
-    pub entry_ref: orgpaper_core::model::EntryRef,
-    pub title: String,
-    pub level: usize,
-    /// Clocked minutes inside the report window.
-    pub minutes: i64,
-}
-
 /// Which planning slot an operation targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanningSlot {
@@ -1089,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn log_hits_and_clock_report() {
+    fn log_hits() {
         let dir = tempdir("logview");
         std::fs::write(
             dir.join("tasks.org"),
@@ -1120,15 +1107,6 @@ mod tests {
         assert_eq!(state.len(), 1, "state hits: {state:?}");
         assert!(state[0].contains("TODO -> DONE"), "{state:?}");
         assert!(state[0].contains("finished the thing"), "{state:?}");
-
-        let rows = svc.clock_report(day, 1);
-        let by_title: std::collections::HashMap<&str, i64> = rows
-            .iter()
-            .map(|r| (r.title.as_str(), r.minutes))
-            .collect();
-        assert_eq!(by_title.get("Alpha"), Some(&135), "{rows:?}");
-        assert_eq!(by_title.get("Child"), Some(&45), "{rows:?}");
-        assert!(!by_title.contains_key("Beta"), "{rows:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

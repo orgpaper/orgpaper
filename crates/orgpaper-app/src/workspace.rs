@@ -60,7 +60,7 @@ use orgpaper_core::model::{EntryRef, Priority, TimestampData};
 use orgpaper_core::spell::{LanguageId, LanguageSource, ResolvedLanguages, resolve_requested};
 use orgpaper_service::SpellSaveLanguages;
 use orgpaper_service::service::{
-    AgendaHit, AgendaQuery, ClockReportRow, FileEntry, LogScope, ServiceEvent,
+    AgendaHit, AgendaQuery, FileEntry, LogScope, ServiceEvent,
 };
 use orgpaper_service::{OrgService, ThemeChoice, WindowState};
 

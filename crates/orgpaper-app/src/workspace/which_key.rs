@@ -59,7 +59,6 @@ impl WorkspaceView {
                         ("y", "org-agenda-year-view"),
                         ("l", "org-agenda-log-mode"),
                         ("L", "log mode (all items)"),
-                        ("R", "org-agenda-clockreport-mode"),
                         ("SPC", "org-agenda-reset-view"),
                         ("q", "abort"),
                     ],

@@ -330,11 +330,6 @@ pub(crate) const COMMAND_REGISTRY: &[CmdEntry] = &[
         description: "Toggle agenda log mode",
     },
     CmdEntry {
-        cmd: Cmd::AgendaClockReportMode,
-        name: "org-agenda-clockreport-mode",
-        description: "Toggle agenda clock report",
-    },
-    CmdEntry {
         cmd: Cmd::AgendaAppendView,
         name: "org-agenda-append-view",
         description: "Append agenda view",

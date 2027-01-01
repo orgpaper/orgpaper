@@ -33,7 +33,6 @@ Supported keywords:
 
 ** Agenda
 
-- Clock report: =v R= (or =R= in the panel) appends a clocktable block under the agenda sections (level 1–2 headings with subtree minutes for the current span, Emacs =org-agenda-clockreport= shape). It has no =:maxlevel= beyond 2, no file rows, and no percentage column.
 - Multiline agenda notes: =z= (=org-agenda-add-note=) prompts on one line in the minibuffer. Emacs opens a multiline temporary buffer (=*Org Note*=); that editor is not implemented here.
 - Anytime and Someday agenda views are not implemented. The panel has the dispatcher views plus the modeline Today counts. The log view is =v l= (or =l=) for closed+clocked items and =v L= to add logged state changes; like other agenda data it reads the index/files on disk, so unsaved buffer edits appear only after save (clock lines in open buffers are the exception, via the running-clock overlay).
 - Timestamp events with time ranges: the time label comes from the first matching occurrence. A multi-day event appears only on each occurrence's start day, labelled =Day 1/N= (plus the occurrence count for repeaters, like =Day 1/3 (2x)=); interior days of the range are not separate agenda entries.

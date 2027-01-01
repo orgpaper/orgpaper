@@ -539,19 +539,6 @@ impl WorkspaceView {
                 self.agenda.ensure_frames = 2;
                 cx.notify();
             }
-            AgendaCommand::ToggleClockReport => {
-                self.agenda.clock_report_on = !self.agenda.clock_report_on;
-                self.set_status(
-                    if self.agenda.clock_report_on {
-                        "Clocktable mode is on"
-                    } else {
-                        "Clocktable mode is off"
-                    },
-                    cx,
-                );
-                self.refresh_agenda_hits();
-                cx.notify();
-            }
             AgendaCommand::AppendView => {
                 self.open_agenda_dispatcher(true, window, cx);
             }
@@ -857,7 +844,6 @@ impl WorkspaceView {
                     "y" => Some(AgendaCommand::YearView),
                     "l" => Some(AgendaCommand::ToggleLog),
                     "L" => Some(AgendaCommand::ToggleLogAll),
-                    "R" | "r" => Some(AgendaCommand::ToggleClockReport),
                     " " => Some(AgendaCommand::ResetView),
                     "q" | "escape" => Some(AgendaCommand::CancelPending),
                     _ => Some(AgendaCommand::CancelPending),
@@ -928,7 +914,6 @@ impl WorkspaceView {
                 "I" => AgendaCommand::ClockIn,
                 "O" => AgendaCommand::ClockOut,
                 "X" => AgendaCommand::ClockCancel,
-                "R" => AgendaCommand::ToggleClockReport,
                 "L" => AgendaCommand::Recenter,
                 "F" => AgendaCommand::FollowToggle,
                 "A" => AgendaCommand::AppendView,

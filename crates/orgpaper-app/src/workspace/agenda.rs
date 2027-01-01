@@ -53,7 +53,6 @@ pub(crate) fn cmd_to_agenda_command(cmd: Cmd) -> Option<AgendaCommand> {
         Cmd::AgendaSaveAll => AgendaCommand::SaveAll,
         Cmd::AgendaFollowMode => AgendaCommand::FollowToggle,
         Cmd::AgendaLogMode => AgendaCommand::ToggleLog,
-        Cmd::AgendaClockReportMode => AgendaCommand::ToggleClockReport,
         Cmd::AgendaAppendView => AgendaCommand::AppendView,
         Cmd::AgendaDeleteOtherWindows => AgendaCommand::DeleteOtherWindows,
         _ => return None,
@@ -167,10 +166,6 @@ pub(crate) struct AgendaState {
     /// `ClosedClock` shows closed+clocked items, `All` also
     /// logged state changes.
     pub(crate) show_log: Option<LogScope>,
-    /// Clock report toggle (`v R`), rendered as a table block
-    /// after the sections.
-    pub(crate) clock_report_on: bool,
-    pub(crate) clock_report_rows: Vec<ClockReportRow>,
     pub(crate) selected: usize,
     pub(crate) matcher: Option<AgendaMatcher>,
     pub(crate) filter_raw: Option<String>,
@@ -236,8 +231,6 @@ impl AgendaState {
             shifted: false,
             span,
             show_log: None,
-            clock_report_on: false,
-            clock_report_rows: Vec::new(),
             selected: 0,
             matcher: None,
             filter_raw: None,
@@ -456,7 +449,6 @@ pub(crate) enum AgendaCommand {
     FollowToggle,
     ToggleLog,
     ToggleLogAll,
-    ToggleClockReport,
     AppendView,
     DeleteOtherWindows,
     Digit(i64),

@@ -262,7 +262,6 @@ pub enum Cmd {
     AgendaSaveAll,
     AgendaFollowMode,
     AgendaLogMode,
-    AgendaClockReportMode,
     AgendaAppendView,
     AgendaDeleteOtherWindows,
     AgendaList,
