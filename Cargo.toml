@@ -9,8 +9,8 @@ repository = "https://github.com/orgpaper/orgpaper"
 
 [workspace.dependencies]
 async-channel = "2"
-orgpaper-core = { version = "0.7.0", git = "https://github.com/orgpaper/orgpaper-core", tag = "v0.7.0" }
-orgcst = { git = "https://github.com/orgpaper/orgcst", tag = "v0.4.0" }
+orgpaper-core = { version = "0.8.0", git = "https://github.com/orgpaper/orgpaper-core", tag = "v0.8.0" }
+orgcst = { git = "https://github.com/orgpaper/orgcst", tag = "v0.4.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 minijinja = "2"

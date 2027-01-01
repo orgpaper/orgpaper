@@ -9,7 +9,28 @@ All notable changes to this project are documented in this file. The format foll
 
 The file is written in Org syntax, like the rest of the project documentation (=README.org=, =DEFERRED.org=). Each release is a second-level heading of the form =** [[compare:v<x.y.z>...v<x.y.z>][<x.y.z>]] -- date=, with the version wrapped in a =compare:= link, and =Added=, =Changed= and =Fixed= subsections. Newest releases come first; unreleased changes sit under the =Unreleased= heading.
 
-** [[compare:v0.12.0...HEAD][Unreleased]]
+** [[compare:v0.13.0...HEAD][Unreleased]]
+
+** [[compare:v0.12.0...v0.13.0][0.13.0]] -- 2027-01-01
+
+*** Added
+
+- =org-set-effort= in the editor (=C-c C-x e= in the Emacs profile, palette in both): prompts for the entry-at-point's local =Effort= property (prefilled with the current value, =Effort_ALL= values offered as completions, empty deletes) and writes it in the buffer. The agenda =e= key (=org-agenda-set-effort=) is unchanged, and invoking =org-set-effort= with the agenda panel focused runs that instead.
+
+*** Changed
+
+- The changed-on-disk confirmation now has two forms. Asked while saving, yes saves over the disk version as before. Asked while editing (switching to a dirty buffer, an external change landing under one, or an edit attempt), yes only acknowledges the current disk content and allows editing — nothing is written until the buffer is saved, and the save then proceeds without asking again for that same content. Answering no aborts the pending edit (the typed character is not inserted) and the next edit attempt asks again. A further on-disk change re-arms the question.
+- Timestamp chips carry the relative suffix (=today=, =in Nd=, =Nd overdue=) only for the =SCHEDULED:= and =DEADLINE:= slots of an entry that is not done. Planning stamps of finished entries, =CLOSED:=, inactive stamps (LOGBOOK state lines, CLOCK ranges) and active timestamps in body text render as a neutral localized date and time. The agenda =Today= view (modeline counters) likewise counts open entries only: a done entry scheduled or due today is no longer counted. (Deviates from Emacs, which shows done entries on their exact date.)
+- Removing a file no longer echoes a status message; the Files row disappearing (and reappearing on creation) is the only feedback, as it already was for creations.
+
+*** Fixed
+
+- Buffer =SCHEDULED:=/=DEADLINE:= prompts (=org-schedule=, =org-deadline=) apply their answer again: the pending-prompt flag was cleared when the minibuffer closed, before the accept branch read it.
+- =org-table-iterate= applies its converged result to the buffer (in orgpaper-core): the outcome previously carried only the final pass's edits, which replayed against the original text as a no-op, so convergence was reported while the cells kept their stored values.
+
+*** Removed
+
+- =org-agenda-clockreport-mode= (=v R=, panel =R=, palette/command): the clock report block appended under the agenda sections, its command, keybindings and service aggregation are removed entirely.
 
 ** [[compare:v0.11.0...v0.12.0][0.12.0]] -- 2026-12-29
 
