@@ -430,7 +430,8 @@ impl WorkspaceView {
     }
 
     /// When switching to a dirty buffer whose file changed on disk,
-    /// surface the same y/n/r confirmation used by save.
+    /// ask the edit question (yes = may edit, not save); an already
+    /// acknowledged disk change does not ask again.
     fn maybe_prompt_external_change(
         &mut self,
         buf_idx: usize,
@@ -447,17 +448,13 @@ impl WorkspaceView {
         };
         let (bid, name, changed) = {
             let b = &ed.read(cx).buffer;
-            let changed = b.is_dirty()
-                && b.path
-                    .as_deref()
-                    .map(|p| self.buffer_changed_on_disk(p, b.saved_hash))
-                    .unwrap_or(false);
+            let changed = self.edit_conflict(b).is_some();
             (b.id, b.display_name(), changed)
         };
         if !changed {
             return;
         }
-        self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
+        self.pending_confirm = Some(ConfirmKind::EditAnyway { bid });
         self.open_confirm_yn(&external_change_prompt(&name), window, cx);
     }
 

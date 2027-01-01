@@ -35,6 +35,11 @@ pub struct Buffer {
     /// Display name for path-less buffers other than `*scratch*`.
     pub name_override: Option<String>,
     rope: Rope,
+    /// Hash of the file content this buffer is based on: as
+    /// visited, as last saved by us, or as confirmed at edit time
+    /// (answering yes to the changed-on-disk prompt moves this
+    /// baseline to the current disk content, like Emacs's visited
+    /// modtime). Dirty state lives in the history, not here.
     pub saved_hash: Option<u64>,
     /// Selection anchor / caret, byte offsets.
     pub anchor: usize,
@@ -869,6 +874,23 @@ mod tests {
         assert_eq!(b.snapshot(), "hello world");
         assert!(b.redo_local());
         assert_eq!(b.snapshot(), "hello світ");
+    }
+
+    #[test]
+    fn visited_baseline_move_keeps_dirty_and_history() {
+        // Answering yes to the changed-on-disk edit prompt moves
+        // `saved_hash` to the disk content (the Emacs visited-
+        // baseline move). Dirty state lives in the history, so the
+        // buffer stays dirty with its undo stack intact, while the
+        // save-time hash check now passes against the disk file.
+        let mut b = Buffer::from_file(1, PathBuf::from("x.org"), "visited".to_string(), 10);
+        b.insert_at_cursor("!", Group::New);
+        assert!(b.is_dirty());
+        b.saved_hash = Some(20);
+        assert!(b.is_dirty());
+        assert!(b.can_undo());
+        assert!(b.undo_local());
+        assert_eq!(b.snapshot(), "visited");
     }
 
     #[test]

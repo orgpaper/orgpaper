@@ -48,6 +48,67 @@ const MODES: &[Mode] = &[
     Mode::Text,
 ];
 
+/// Whether a raw keystroke, before any keymap interpretation,
+/// would edit buffer text: character input, deletion, RET, the
+/// Emacs kill/yank/transpose chords, and the system cut/paste
+/// chords. Movement, selection, and pending-prefix keys (whose
+/// completed command is guarded in `exec_command`) return false.
+/// Table-aware exceptions (RET/Tab navigation in a live table)
+/// are the caller's business.
+fn keystroke_may_modify(ks: &gpui::Keystroke, profile: KeymapProfile) -> bool {
+    let m = &ks.modifiers;
+    let plain = !m.control && !m.alt && !m.platform;
+    if plain && ks.key_char.is_some() {
+        return true;
+    }
+    if plain && matches!(ks.key.as_str(), "backspace" | "delete" | "enter") {
+        return true;
+    }
+    // RET with exactly one modifier inserts too (heading / list
+    // item insertion); chords with none or several are unbound.
+    if ks.key == "enter"
+        && [m.control, m.alt, m.platform]
+            .iter()
+            .filter(|b| **b)
+            .count()
+            == 1
+    {
+        return true;
+    }
+    if profile.is_emacs() {
+        if let Some(chord) = normalize_for(ks, profile) {
+            return matches!(
+                chord,
+                Chord {
+                    ctrl: true,
+                    alt: false,
+                    cmd: false,
+                    shift: false,
+                    key: _,
+                } if matches!(chord.key.as_str(), "d" | "k" | "w" | "y" | "t")
+            ) || matches!(
+                chord,
+                Chord {
+                    ctrl: false,
+                    alt: true,
+                    cmd: false,
+                    ..
+                } if matches!(chord.key.as_str(), "y" | "d" | "t" | "q" | "backspace")
+            );
+        }
+        return false;
+    }
+    if profile.is_system() {
+        let primary = if profile.is_system_mac() {
+            m.platform && !m.alt && !m.control
+        } else {
+            m.control && !m.platform && !m.alt
+        };
+        return primary && matches!(ks.key.as_str(), "x" | "v");
+    }
+    false
+}
+
 /// What a mode did with a keystroke.
 enum ModeOutcome {
     /// The key is consumed: stop propagation and dispatch.
@@ -186,7 +247,10 @@ impl WorkspaceView {
                 && !ks.modifiers.platform
                 && !ks.modifiers.shift
                 && ks.key == "h"
-                && matches!(self.pending_confirm, Some(ConfirmKind::SaveAnyway { .. }))
+                && matches!(
+                    self.pending_confirm,
+                    Some(ConfirmKind::SaveAnyway { .. } | ConfirmKind::EditAnyway { .. })
+                )
             {
                 self.confirm_help = !self.confirm_help;
                 cx.stop_propagation();
@@ -794,6 +858,41 @@ impl WorkspaceView {
         ModeOutcome::Pass
     }
 
+    /// True when `ks` would edit the focused buffer past an
+    /// unconfirmed on-disk change; opens the edit prompt, and the
+    /// caller swallows the keystroke (answering no re-arms the
+    /// question for the next attempt). RET/Tab that only navigate
+    /// a live table are not edits; in source mode they are text.
+    fn edit_attempt_would_modify(
+        &mut self,
+        ks: &gpui::Keystroke,
+        profile: KeymapProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !keystroke_may_modify(ks, profile) && ks.key != "tab" {
+            return false;
+        }
+        if ks.key == "enter" || ks.key == "tab" {
+            let ed = self.focused_editor();
+            let in_table = ed.read(cx).table_nav.is_some()
+                || ed.update(cx, |e, _| e.table_at_caret()).is_some();
+            if ks.key == "tab" {
+                if !(self.source_mode && in_table) {
+                    return false;
+                }
+            } else if !self.source_mode
+                && in_table
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+            {
+                return false;
+            }
+        }
+        self.prompt_edit_conflict_if_any(window, cx)
+    }
+
     /// The base text frame: editor keys, contextual C-c sequences,
     /// prefix arguments and the global key trie. The capturing modes
     /// above the stack own their keys first; this frame takes the rest.
@@ -804,6 +903,15 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> ModeOutcome {
         let profile = self.keymap.profile();
+        // Editing a dirty buffer whose file changed on disk asks
+        // first; the keystroke is swallowed either way it is
+        // answered. Pending prefixes complete into commands, which
+        // `exec_command` guards instead.
+        if self.keymap.pending_len() == 0 && self.edit_attempt_would_modify(ks, profile, window, cx)
+        {
+            cx.stop_propagation();
+            return ModeOutcome::Consumed;
+        }
         // Emacs single-chord editor keys. Skipped while a C-x/C-c
         // prefix is pending (those sequences belong to the keymap
         // trie below — e.g. C-x C-s is Save, not search).
@@ -1096,6 +1204,10 @@ impl WorkspaceView {
             if no_selection && !mark_on {
                 let on_heading = ed.update(cx, |e, _| e.heading_line_at_caret()).is_some();
                 if on_heading {
+                    if self.prompt_edit_conflict_if_any(window, cx) {
+                        cx.stop_propagation();
+                        return ModeOutcome::Consumed;
+                    }
                     match ks.key.as_str() {
                         "left" => ed.update(cx, |e, ecx| e.cycle_todo_dir(true, ecx)),
                         "right" => ed.update(cx, |e, ecx| e.cycle_todo_dir(false, ecx)),
@@ -1235,6 +1347,18 @@ impl WorkspaceView {
                 self.clear_which_state();
                 self.repeat_mode = false;
                 self.repeat_cmd = None;
+                // Both sequences edit when they act: a table at the
+                // caret, or — for C-c * — a heading to toggle.
+                let will_act = self.caret_table_context(cx).is_some()
+                    || (!is_ctrl_c_ctrl_c && {
+                        let ed = self.focused_editor();
+                        ed.update(cx, |e, _| e.heading_line_at_caret()).is_some()
+                    });
+                if will_act && self.prompt_edit_conflict_if_any(window, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return ModeOutcome::Consumed;
+                }
                 if is_ctrl_c_ctrl_c {
                     self.org_ctrl_c_ctrl_c(cx);
                 } else {
@@ -1398,6 +1522,58 @@ mod mode_tests {
             key_char: None,
             modifiers: m,
         }
+    }
+
+    fn typed(c: &str) -> Keystroke {
+        Keystroke {
+            key: c.to_string(),
+            key_char: Some(c.to_string()),
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn ctrl(key: &str) -> Keystroke {
+        modded(
+            key,
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        )
+    }
+
+    // The edit-conflict guard keys off this classification: typing
+    // and killing ask, movement and unbound chords do not.
+    #[test]
+    fn edit_guard_classifies_keystrokes() {
+        let emacs = KeymapProfile::Emacs;
+        let mac = KeymapProfile::SystemMac;
+        assert!(keystroke_may_modify(&typed("a"), emacs));
+        assert!(keystroke_may_modify(&typed(" "), emacs));
+        assert!(keystroke_may_modify(&ks("backspace"), emacs));
+        assert!(keystroke_may_modify(&ks("delete"), emacs));
+        assert!(keystroke_may_modify(&ks("enter"), emacs));
+        assert!(keystroke_may_modify(&ctrl("d"), emacs));
+        assert!(keystroke_may_modify(&ctrl("k"), emacs));
+        assert!(keystroke_may_modify(&ctrl("y"), emacs));
+        assert!(!keystroke_may_modify(&ctrl("f"), emacs));
+        assert!(!keystroke_may_modify(&ctrl("n"), emacs));
+        assert!(!keystroke_may_modify(&ctrl("a"), emacs));
+        assert!(!keystroke_may_modify(&ks("tab"), emacs));
+        assert!(!keystroke_may_modify(&ks("up"), emacs));
+        // System profile: cut/paste on the primary modifier count,
+        // the Emacs kill chords do not (they are unbound there).
+        let cmd_v = modded(
+            "v",
+            Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(keystroke_may_modify(&cmd_v, mac));
+        assert!(!keystroke_may_modify(&cmd_v, emacs));
+        assert!(!keystroke_may_modify(&ctrl("d"), mac));
+        assert!(keystroke_may_modify(&typed("a"), mac));
     }
 
     // The agenda panel is a read-only buffer: single-character keys it

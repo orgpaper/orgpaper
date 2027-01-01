@@ -17,6 +17,10 @@ pub(super) fn external_change_prompt(name: &str) -> String {
 pub(super) enum ConfirmKind {
     /// Buffer changed on disk since visited/saved: save anyway?
     SaveAnyway { bid: usize },
+    /// Same on-disk change, asked at edit time: really edit?
+    /// Yes acknowledges the disk content (nothing is saved);
+    /// no aborts the pending edit and re-arms the question.
+    EditAnyway { bid: usize },
     /// write-file target exists and is a different file: overwrite?
     SaveAsOverwrite { bid: usize, path: PathBuf },
     /// rename-file destination exists: overwrite?
@@ -71,7 +75,10 @@ impl WorkspaceView {
         // Clicking the help chip (or pressing its key) toggles the
         // explanation panel without consuming the pending confirmation.
         if (answer == "h" || answer == confirm_help_key(self.keymap.profile()))
-            && matches!(self.pending_confirm, Some(ConfirmKind::SaveAnyway { .. }))
+            && matches!(
+                self.pending_confirm,
+                Some(ConfirmKind::SaveAnyway { .. } | ConfirmKind::EditAnyway { .. })
+            )
         {
             self.confirm_help = !self.confirm_help;
             self.minibuffer.update(cx, |mb, mcx| {
@@ -117,6 +124,37 @@ impl WorkspaceView {
                         }
                     } else {
                         self.set_status("Save cancelled", cx);
+                    }
+                }
+                ConfirmKind::EditAnyway { bid } => {
+                    if answer == "r" {
+                        self.revert_buffer(bid, cx);
+                    } else if yes {
+                        // Allow editing past the disk change. The
+                        // file is not saved now. Moving the visited
+                        // baseline to the current disk content
+                        // (Emacs updates the visited modtime here)
+                        // lets later edits proceed and the eventual
+                        // save write over this content without
+                        // re-asking; a further on-disk change moves
+                        // the disk hash away from the baseline and
+                        // re-arms the question. Split panes each
+                        // hold a Buffer for this bid: move them all.
+                        let disk = self
+                            .editors
+                            .iter()
+                            .find(|e| e.read(cx).buffer.id == bid)
+                            .and_then(|ed| ed.read(cx).buffer.path.clone())
+                            .and_then(|p| self.service.disk_hash(&p));
+                        if let Some(disk) = disk {
+                            for ed in self.all_editor_entities() {
+                                if ed.read(cx).buffer.id == bid {
+                                    ed.update(cx, |e, _| e.buffer.saved_hash = Some(disk));
+                                }
+                            }
+                        }
+                    } else {
+                        self.set_status("Edit aborted", cx);
                     }
                 }
                 ConfirmKind::SaveAsOverwrite { bid, path } => {
@@ -267,7 +305,10 @@ impl WorkspaceView {
     /// (Emacs save-buffer conflict help text), which-key style.
     pub(super) fn render_confirm_help(&self) -> gpui::AnyElement {
         if !self.confirm_help
-            || !matches!(self.pending_confirm, Some(ConfirmKind::SaveAnyway { .. }))
+            || !matches!(
+                self.pending_confirm,
+                Some(ConfirmKind::SaveAnyway { .. } | ConfirmKind::EditAnyway { .. })
+            )
         {
             return div().into_any_element();
         }

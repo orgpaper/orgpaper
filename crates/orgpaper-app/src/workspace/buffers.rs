@@ -961,6 +961,58 @@ impl WorkspaceView {
         }
     }
 
+    /// `(bid, name)` when `b` is dirty, its file changed on disk
+    /// since it was visited/saved (or since the change was last
+    /// confirmed for editing — confirming moves the visited
+    /// baseline in `saved_hash` to the disk content, see the
+    /// EditAnyway answer) — the next edit attempt must ask.
+    pub(super) fn edit_conflict(&self, b: &Buffer) -> Option<(usize, String)> {
+        if !b.is_dirty() {
+            return None;
+        }
+        let changed = b
+            .path
+            .as_deref()
+            .is_some_and(|p| self.buffer_changed_on_disk(p, b.saved_hash));
+        changed.then(|| (b.id, b.display_name()))
+    }
+
+    /// Open the changed-on-disk confirmation as an *edit* question:
+    /// yes allows editing (and acknowledges this disk content),
+    /// it does not save.
+    pub(super) fn open_edit_conflict_prompt(
+        &mut self,
+        bid: usize,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_confirm = Some(ConfirmKind::EditAnyway { bid });
+        self.open_confirm_yn(&external_change_prompt(name), window, cx);
+    }
+
+    /// If the focused editor buffer has an unconfirmed on-disk
+    /// conflict, prompt for it now and return true (the caller
+    /// swallows the pending edit).
+    pub(super) fn prompt_edit_conflict_if_any(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending_confirm.is_some()
+            || self.minibuffer.read(cx).is_open()
+            || (self.agenda.focused && self.agenda.open)
+        {
+            return false;
+        }
+        let ed = self.focused_editor();
+        let Some((bid, name)) = self.edit_conflict(&ed.read(cx).buffer) else {
+            return false;
+        };
+        self.open_edit_conflict_prompt(bid, &name, window, cx);
+        true
+    }
+
     pub(super) fn save_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ed = self.focused_editor();
         if ed.read(cx).buffer.path.is_none() {
@@ -997,6 +1049,9 @@ impl WorkspaceView {
             (
                 b.path.clone(),
                 b.display_name(),
+                // A disk change already confirmed at edit time
+                // moved `saved_hash` to the disk content, so this
+                // reads as unchanged and the save just writes.
                 b.path
                     .as_deref()
                     .map(|p| self.buffer_changed_on_disk(p, b.saved_hash))
@@ -1154,11 +1209,14 @@ impl WorkspaceView {
             .find(|ed| ed.read(cx).buffer.id == bid)
             .map(|ed| {
                 let b = &ed.read(cx).buffer;
-                (b.display_name(), b.is_dirty())
+                (b.display_name(), self.edit_conflict(b).is_some())
             });
         match info {
             Some((name, true)) => {
-                self.pending_confirm = Some(ConfirmKind::SaveAnyway { bid });
+                // An external change landing under a dirty buffer
+                // asks the *edit* question: yes acknowledges the
+                // new disk content without saving over it.
+                self.pending_confirm = Some(ConfirmKind::EditAnyway { bid });
                 self.open_confirm_yn(&external_change_prompt(&name), window, cx);
             }
             _ => {

@@ -17,6 +17,39 @@ pub(crate) fn make_keymap(service: &OrgService) -> (Keymap, KeybindingReport) {
     (Keymap::build(bindings, profile), report)
 }
 
+/// Commands whose execution edits the focused editor buffer's
+/// text (directly, or by opening a prompt that will). Used to
+/// guard editing past an unconfirmed on-disk change in
+/// `exec_command`. Agenda commands are excluded: they run through
+/// the service with their own save-first flow, and the focused
+/// agenda panel is read-only.
+fn cmd_may_edit_buffer(cmd: Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::CycleTodo
+            | Cmd::SetTodoState
+            | Cmd::SetPriority
+            | Cmd::ClockToggle
+            | Cmd::ClockIn
+            | Cmd::ClockOut
+            | Cmd::ClockCancel
+            | Cmd::InspectorScheduled
+            | Cmd::InspectorDeadline
+            | Cmd::OrgSetEffort
+            | Cmd::Refile
+            | Cmd::Archive
+            | Cmd::Undo
+            | Cmd::Redo
+            | Cmd::OrgIdNew
+            | Cmd::OrgIdGetCreate
+            | Cmd::TableRecalculate
+            | Cmd::CalcCurrentTblfm
+            | Cmd::TableIterate
+            | Cmd::ToggleHeading
+            | Cmd::OrgCtrlCCtrlC
+    )
+}
+
 /// Contextual C-c sequences for which-key, by caret context, each
 /// paired with the command it will actually run here: `C-c *` is
 /// `org-toggle-heading` on a plain line, `org-table-recalculate`
@@ -196,6 +229,13 @@ impl WorkspaceView {
     }
 
     pub(crate) fn exec_command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        // A command that would edit a dirty buffer whose file
+        // changed on disk asks first; the command is dropped and
+        // must be re-invoked after answering yes, like the
+        // swallowed keystroke in `mode_text`.
+        if cmd_may_edit_buffer(cmd) && self.prompt_edit_conflict_if_any(window, cx) {
+            return;
+        }
         match cmd {
             Cmd::OpenFile => self.open_find_file(MiniMode::FindFile, "Find file: ", window, cx),
             Cmd::OpenDirectory => {
@@ -611,6 +651,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if cmd_may_edit_buffer(cmd) && self.prompt_edit_conflict_if_any(window, cx) {
+            return;
+        }
         match (cmd, arg) {
             (Cmd::SetTodoState, Some(CmdArg::TodoState(keyword))) => {
                 self.apply_todo_state(&keyword, cx)
