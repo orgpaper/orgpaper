@@ -890,18 +890,8 @@ impl WorkspaceView {
                 }
             }
         }
-        // Removed status only when the path had a sidebar row.
-        for path in &removed {
-            let had_row = self.sidebar_rows.iter().any(|row| match row {
-                SidebarRow::File(p, _, _) | SidebarRow::Dir(p, _) => {
-                    canon_or(p.clone()) == canon_or(path.clone())
-                }
-            });
-            if had_row {
-                self.set_status(format!("Removed {}", path.display()), cx);
-                touched = true;
-            }
-        }
+        // No status line for removals (or creations): the Files
+        // tree losing/gaining the row below is the feedback.
         // Files tree: one rebuild per batch, only when a
         // created/removed path is visible under the Org root, or a
         // full rescan happened. ExternalChange never alters the
