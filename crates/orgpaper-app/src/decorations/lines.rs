@@ -154,17 +154,30 @@ pub(super) fn planning_segs(
         .planning_by_line
         .get(&ls)
         .and_then(|entry_start| store.heading_by_line.get(entry_start));
+    // Relative urgency (`Nd overdue`) belongs to the planning
+    // slots of an open entry only: a finished entry's dates are
+    // history, and CLOSED is a fact in the past by definition.
+    let owner_done = task.and_then(|t| t.todo_keyword()).is_some_and(|kw| {
+        doc.config().todo_kind(doc.slice(kw.range()).trim()) == Some(orgcst::TodoKind::Done)
+    });
     if let Some(pl) = task.and_then(|t| t.planning()) {
-        for ts in [pl.scheduled(), pl.deadline(), pl.closed()]
-            .into_iter()
-            .flatten()
+        for (ts, relative) in [
+            (pl.scheduled(), !owner_done),
+            (pl.deadline(), !owner_done),
+            (pl.closed(), false),
+        ]
+        .into_iter()
+        .filter_map(|(o, r)| o.map(|t| (t, r)))
         {
             let (s, e) = sz(ts.range());
             if let Some(data) = TimestampData::from_org(&ts) {
                 let display = if reveal.on_element(s, e) {
                     doc.slice(ts.range()).to_string()
                 } else {
-                    format!(" {} ", humanize_timestamp(&data, today, store.locale))
+                    format!(
+                        " {} ",
+                        humanize_timestamp(&data, today, store.locale, relative)
+                    )
                 };
                 specials.push(Seg {
                     src_start: s,
@@ -450,7 +463,10 @@ pub(super) fn clock_specials(
                     specials.push(Seg {
                         src_start: s,
                         src_end: e,
-                        display: format!(" {} ", humanize_timestamp(&data, today, store.locale)),
+                        display: format!(
+                            " {} ",
+                            humanize_timestamp(&data, today, store.locale, false)
+                        ),
                         style: RunStyle::TimestampChip,
                         widget: None,
                     });

@@ -296,7 +296,19 @@ fn sz(r: orgcst::TextRange) -> (usize, usize) {
 /// Human chip label for a timestamp, in the system locale's field
 /// order and month names: `Dec 20 · today +1w -2d`, uk: `20 груд. ·
 /// сьогодні …`. The raw source stamp is only shown unparsed.
-pub fn humanize_timestamp(ts: &TimestampData, today: Date, locale: DateLocale) -> String {
+///
+/// `relative` gates the `· overdue` / `· in Nd` / `· today` suffix:
+/// it is urgency language, so callers enable it only for the
+/// `SCHEDULED:`/`DEADLINE:` planning slots of an entry that is not
+/// done. Everywhere else (CLOSED, body and LOGBOOK stamps, CLOCK
+/// ranges, planning of a finished entry) the chip is a neutral
+/// localized date and time.
+pub fn humanize_timestamp(
+    ts: &TimestampData,
+    today: Date,
+    locale: DateLocale,
+    relative: bool,
+) -> String {
     let Some(d) = ts.date_parsed() else {
         return ts.date.clone();
     };
@@ -319,25 +331,30 @@ pub fn humanize_timestamp(ts: &TimestampData, today: Date, locale: DateLocale) -
             }
         }
     }
+    let mut suffix = String::new();
+    if let Some(r) = &ts.repeater {
+        suffix.push_str(&format!(" {}", r.format()));
+    }
+    if let Some(dl) = &ts.delay {
+        suffix.push_str(&format!(" {}", dl.format()));
+    }
+    if !relative {
+        return format!("{s}{timepart}{suffix}");
+    }
     let diff = d.diff_days(today);
     let rel = match diff {
         0 => "today",
         1 => "tomorrow",
         -1 => "yesterday",
         x if x < -1 => {
-            return format!("{s} · {}d overdue{timepart}", -x);
+            return format!("{s} · {}d overdue{timepart}{suffix}", -x);
         }
-        x => return format!("{s} · in {x}d{timepart}"),
+        x => return format!("{s} · in {x}d{timepart}{suffix}"),
     };
     s.push_str(" · ");
     s.push_str(rel);
     s.push_str(&timepart);
-    if let Some(r) = &ts.repeater {
-        s.push_str(&format!(" {}", r.format()));
-    }
-    if let Some(dl) = &ts.delay {
-        s.push_str(&format!(" {}", dl.format()));
-    }
+    s.push_str(&suffix);
     s
 }
 
@@ -1135,6 +1152,44 @@ mod tests {
             "{:?}",
             dec.lines[1].segs
         );
+    }
+
+    #[test]
+    fn relative_suffix_only_for_open_planning_slots() {
+        // `Nd overdue` is urgency for an open entry's SCHEDULED /
+        // DEADLINE. A finished entry's planning dates, CLOSED, and
+        // inactive body stamps (LOGBOOK state lines) stay neutral.
+        let cfg = CoreConfig::default();
+        let today = Date::new(2026, 12, 20).unwrap();
+        let src = "\
+* DONE Old\n\
+SCHEDULED: <2026-12-10 Thu> DEADLINE: <2026-12-12 Sat> CLOSED: [2026-12-11 Fri 10:00]\n\
+- State \"DONE\" from \"TODO\" [2026-12-11 Fri 09:00]\n\
+* TODO Open\n\
+SCHEDULED: <2026-12-10 Thu>\n";
+        let doc = orgcst::parse_with(src, &cfg.parse_config());
+        let (dec, _) = build_with_doc(
+            &doc,
+            src.len(),
+            (src.len(), src.len()),
+            today,
+            DateLocale::EN_US,
+            false,
+            &BTreeMap::new(),
+            None,
+            &mut TransReadCache::default(),
+        );
+        let done_planning = disp_of(&dec.lines[1]);
+        assert!(done_planning.contains("Dec 10"), "{done_planning}");
+        assert!(done_planning.contains("Dec 12"), "{done_planning}");
+        assert!(done_planning.contains("Dec 11"), "{done_planning}");
+        assert!(!done_planning.contains("overdue"), "{done_planning}");
+        assert!(!done_planning.contains("today"), "{done_planning}");
+        let state_line = disp_of(&dec.lines[2]);
+        assert!(state_line.contains("Dec 11"), "{state_line}");
+        assert!(!state_line.contains("overdue"), "{state_line}");
+        let open_planning = disp_of(&dec.lines[4]);
+        assert!(open_planning.contains("10d overdue"), "{open_planning}");
     }
 
     fn temp_trans_dir(tag: &str) -> std::path::PathBuf {

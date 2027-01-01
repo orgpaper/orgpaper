@@ -203,7 +203,10 @@ pub(super) fn drawer_body_segs(
             segs.push(Seg {
                 src_start: s,
                 src_end: e,
-                display: format!(" {} ", humanize_timestamp(&data, today, store.locale)),
+                display: format!(
+                    " {} ",
+                    humanize_timestamp(&data, today, store.locale, false)
+                ),
                 style: RunStyle::TimestampChip,
                 widget: None,
             });
